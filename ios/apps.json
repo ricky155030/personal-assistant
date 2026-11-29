@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.8.0",
+          "buildVersion": "192",
+          "date": "2026-11-29T00:53:53Z",
+          "localizedDescription": "Herdr 派工全面升級：輸入框 @ 選單支援指定專案直派新 OMP 子代理、督工卡片顯示品管打回原因與一鍵中止按鈕、結案歸檔自動關閉暫時分頁",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.0/MacMiniAssistant.ipa",
+          "size": 5063541,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.7.6",
           "buildVersion": "191",
           "date": "2026-11-28T00:40:07Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "test omp gateway quota card layout",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.6.0/MacMiniAssistant.ipa",
           "size": 4908720,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.5.1",
-          "buildVersion": "175",
-          "date": "2026-11-24T23:37:47Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.5.1/MacMiniAssistant.ipa",
-          "size": 4893630,
           "minOSVersion": "17.0"
         }
       ]
