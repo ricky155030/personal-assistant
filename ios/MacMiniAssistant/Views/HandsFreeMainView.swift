@@ -2225,7 +2225,8 @@ struct HandsFreeMainView: View {
                                 )
                         }
                         .accessibilityLabel("送出訊息")
-                        // 按鈕 2：((|)) Gemini Live 即時連續語音對談按鈕
+                    } else {
+                        // 無文字且無附件時：顯示 ((|)) Gemini Live 即時連續語音對談按鈕
                         Button(action: {
                             haptic.impactOccurred()
                             isInputFocused = false
@@ -2257,6 +2258,7 @@ struct HandsFreeMainView: View {
                                 )
                             }
                         }
+                        .accessibilityLabel("開啟或結束即時語音對談")
                     }
                 }
             }
