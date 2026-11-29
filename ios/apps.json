@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.8.5",
+          "buildVersion": "202",
+          "date": "2026-11-29T12:45:36Z",
+          "localizedDescription": "優化 @專案 選單高度至 380pt，點選帶入 @專案 文字並由主大腦先討論對齊需求再派工",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.5/MacMiniAssistant.ipa",
+          "size": 5101281,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.8.4",
           "buildVersion": "200",
           "date": "2026-11-29T11:48:49Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "統一 OMP 左上角模型名稱為短名稱搭配 Gateway 節點後綴，並同步思考深度上限防呆",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.3/MacMiniAssistant.ipa",
           "size": 4926151,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.7.2",
-          "buildVersion": "183",
-          "date": "2026-11-25T23:19:01Z",
-          "localizedDescription": "修復長對話 600 秒超時中斷：改用 3600 秒專用 SSE 連線與斷線自動接續進行中任務",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.2/MacMiniAssistant.ipa",
-          "size": 4923725,
           "minOSVersion": "17.0"
         }
       ]
