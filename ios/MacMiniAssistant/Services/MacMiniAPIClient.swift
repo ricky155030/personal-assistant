@@ -792,7 +792,62 @@ public final class MacMiniAPIClient {
         }
     }
 
-    /// 取得目前 Herdr 督工抽屜（目前派工 + 歷史歸檔紀錄）完整資料
+    /// 取得本機 Workspace 常用專案目錄（供輸入框 @ 選單直接開啟全新 OMP 子代理派工）
+    public func fetchHerdrProjects() async -> [HerdrProjectInfo] {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/herdr/projects") else { return [] }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return []
+            }
+            let decoded = try JSONDecoder().decode(HerdrProjectsResponse.self, from: data)
+            return decoded.projects
+        } catch {
+            return []
+        }
+    }
+
+    /// 於指定專案目錄原子化開啟全新 Herdr OMP 子代理並立即派發任務
+    public func spawnHerdrDispatch(
+        cwd: String,
+        prompt: String,
+        kind: String = "omp"
+    ) async -> (Bool, String?, [PendingActionItem], [PendingActionItem], String?) {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/herdr/spawn-dispatch") else {
+            return (false, nil, [], [], "無效的伺服器網址")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 75.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        let bodyObj: [String: Any] = [
+            "cwd": cwd,
+            "prompt": prompt,
+            "kind": kind,
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse else {
+                return (false, nil, [], [], "無回應")
+            }
+            if httpResp.statusCode != 200 {
+                let errText = String(data: data, encoding: .utf8) ?? "HTTP \(httpResp.statusCode)"
+                return (false, nil, [], [], errText)
+            }
+            let decoded = try JSONDecoder().decode(HerdrSpawnDispatchResponse.self, from: data)
+            return (true, decoded.agent, decoded.actions ?? [], decoded.history ?? [], nil)
+        } catch {
+            return (false, nil, [], [], error.localizedDescription)
+        }
+    }
     public func fetchPendingActionsPayload() async -> (actions: [PendingActionItem], history: [PendingActionItem]) {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(cleanBase)/api/actions/pending") else { return ([], []) }

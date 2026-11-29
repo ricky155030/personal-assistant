@@ -485,3 +485,50 @@ def test_pending_action_reject_reason_and_abort(tmp_path):
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
+
+
+def test_herdr_projects_and_spawn_dispatch_api(tmp_path):
+    """驗證 /api/herdr/projects 掃描工作區專案，以及 /api/herdr/spawn-dispatch 原子化派工端點。"""
+    import json
+    import subprocess
+    from config import settings
+
+    proj_a = tmp_path / "demo_alpha"
+    (proj_a / ".git").mkdir(parents=True)
+    (proj_a / "AGENTS.md").write_text("# Demo", encoding="utf-8")
+    proj_b = tmp_path / "plain_dir"
+    proj_b.mkdir()
+
+    orig_data_dir = settings.DATA_DIR
+    settings.DATA_DIR = tmp_path / "data"
+    settings.DATA_DIR.mkdir()
+    client = TestClient(main.app)
+    main.app.dependency_overrides[main.verify_token] = lambda: True
+    try:
+        with patch("main._get_herdr_workspace_root", return_value=tmp_path):
+            r_proj = client.get("/api/herdr/projects")
+        assert r_proj.status_code == 200
+        projs = r_proj.json()["projects"]
+        assert len(projs) == 1
+        assert projs[0]["name"] == "demo_alpha"
+        assert projs[0]["has_git"] is True
+        assert projs[0]["has_agents_md"] is True
+
+        fake_out = json.dumps({"success": True, "agent": "demo_alpha-omp-120000", "pane_id": "w30:p1"})
+        fake_proc = MagicMock(returncode=0, stdout=fake_out, stderr="")
+        with patch.object(subprocess, "run", return_value=fake_proc) as mock_run:
+            r_spawn = client.post("/api/herdr/spawn-dispatch", json={
+                "cwd": str(proj_a),
+                "prompt": "補齊 API 單元測試",
+                "kind": "omp",
+            })
+        assert r_spawn.status_code == 200
+        body = r_spawn.json()
+        assert body["status"] == "ok"
+        assert body["agent"] == "demo_alpha-omp-120000"
+        assert body["pane_id"] == "w30:p1"
+        cmd = mock_run.call_args[0][0]
+        assert "spawn-dispatch" in cmd and str(proj_a.resolve()) in cmd
+    finally:
+        main.app.dependency_overrides.pop(main.verify_token, None)
+        settings.DATA_DIR = orig_data_dir

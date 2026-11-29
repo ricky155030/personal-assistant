@@ -2071,6 +2071,135 @@ def list_herdr_agents(_authorized: bool = Depends(verify_token)):
         return {"agents": [], "error": str(ex)}
 
 
+class HerdrSpawnDispatchRequest(BaseModel):
+    cwd: str = ""
+    project: str = ""
+    prompt: str
+    label: str = ""
+    kind: str = "omp"
+    name: str = ""
+    criteria: str = ""
+    max_retries: int = 3
+    no_review: bool = False
+
+
+def _get_herdr_workspace_root() -> Path:
+    env_root = (os.getenv("HERDR_WORKSPACE_ROOT") or "").strip()
+    if env_root:
+        p = Path(env_root).expanduser()
+        if p.is_dir():
+            return p
+    return settings.BASE_DIR.parent
+
+
+@app.get("/api/herdr/projects")
+def list_herdr_projects(_authorized: bool = Depends(verify_token)):
+    """列出本機 Workspace 常用專案目錄，供 iOS 輸入框 @ 選單直接開啟新 OMP 子代理派工。"""
+    root = _get_herdr_workspace_root()
+    projects = []
+    if root.is_dir():
+        try:
+            entries = sorted(
+                (d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                key=lambda d: (d.name != settings.BASE_DIR.name, -d.stat().st_mtime),
+            )
+            for d in entries[:30]:
+                has_git = (d / ".git").exists()
+                has_agents_md = (d / "AGENTS.md").exists() or (d / "agent.md").exists()
+                if not (has_git or has_agents_md or (d / "pyproject.toml").exists() or (d / "package.json").exists()):
+                    continue
+                projects.append({
+                    "name": d.name,
+                    "cwd": str(d.resolve()),
+                    "has_git": has_git,
+                    "has_agents_md": has_agents_md,
+                })
+        except Exception as ex:
+            return {"projects": [], "error": str(ex)}
+    return {"projects": projects}
+
+
+@app.post("/api/herdr/spawn-dispatch")
+def spawn_herdr_dispatch_api(req: HerdrSpawnDispatchRequest, _authorized: bool = Depends(verify_token)):
+    """於指定專案目錄原子化開啟全新 Herdr OMP 子代理並直接派發任務。"""
+    import subprocess
+    import sys
+
+    prompt_clean = (req.prompt or "").strip()
+    if not prompt_clean:
+        raise HTTPException(status_code=400, detail="派工指令不可為空")
+
+    cwd_str = (req.cwd or "").strip()
+    if not cwd_str and (req.project or "").strip():
+        cand = _get_herdr_workspace_root() / req.project.strip()
+        cwd_str = str(cand)
+    cwd_path = Path(cwd_str).expanduser() if cwd_str else None
+    if not cwd_path or not cwd_path.is_dir():
+        raise HTTPException(status_code=400, detail=f"找不到專案目錄：{cwd_str}")
+
+    kind_val = (req.kind or "omp").strip().lower()
+    if kind_val not in ("omp", "agy"):
+        kind_val = "omp"
+
+    cmd = [
+        sys.executable,
+        "scripts/herdr_coordinator.py",
+        "spawn-dispatch",
+        "--cwd", str(cwd_path.resolve()),
+        "--prompt", prompt_clean,
+        "--kind", kind_val,
+        "--max-retries", str(max(0, int(req.max_retries))),
+        "--json",
+    ]
+    if (req.label or "").strip():
+        cmd.extend(["--label", req.label.strip()])
+    if (req.name or "").strip():
+        cmd.extend(["--name", req.name.strip()])
+    if (req.criteria or "").strip():
+        cmd.extend(["--criteria", req.criteria.strip()])
+    if req.no_review:
+        cmd.append("--no-review")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(settings.BASE_DIR),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=75,
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=504, detail="啟動新子代理逾時，請稍後再試")
+
+    if proc.returncode != 0:
+        err_detail = (proc.stderr or proc.stdout or "啟動新子代理失敗").strip()
+        raise HTTPException(status_code=502, detail=err_detail[:300])
+
+    sdata: dict = {}
+    try:
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if lines:
+            sdata = json.loads(lines[-1])
+    except Exception:
+        sdata = {}
+
+    with _PENDING_ACTIONS_LOCK:
+        remaining = _load_pending_actions()
+        history_out = _load_herdr_history()
+    attention_count, working_count = _compute_action_counts(remaining)
+    return {
+        "status": "ok",
+        "agent": sdata.get("agent", ""),
+        "pane_id": sdata.get("pane_id", ""),
+        "cwd": str(cwd_path.resolve()),
+        "actions": remaining,
+        "count": len(remaining),
+        "attention_count": attention_count,
+        "working_count": working_count,
+        "history": history_out,
+    }
+
 @app.get("/api/subagents/active")
 def list_active_subagents_api(_authorized: bool = Depends(verify_token)):
     """掃描並回傳目前正在工作中的 agy 子代理清單（已結束者自動排除）。"""

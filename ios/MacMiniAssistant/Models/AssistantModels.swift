@@ -896,6 +896,40 @@ public struct HerdrAgentsResponse: Codable, Sendable {
     public let agents: [HerdrAgentInfo]
 }
 
+public struct HerdrProjectInfo: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { cwd }
+    public let name: String
+    public let cwd: String
+    public let hasGit: Bool
+    public let hasAgentsMd: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case cwd
+        case hasGit = "has_git"
+        case hasAgentsMd = "has_agents_md"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        self.cwd = (try? c.decodeIfPresent(String.self, forKey: .cwd)) ?? ""
+        self.hasGit = (try? c.decodeIfPresent(Bool.self, forKey: .hasGit)) ?? false
+        self.hasAgentsMd = (try? c.decodeIfPresent(Bool.self, forKey: .hasAgentsMd)) ?? false
+    }
+}
+
+public struct HerdrProjectsResponse: Codable, Sendable {
+    public let projects: [HerdrProjectInfo]
+}
+
+public struct HerdrSpawnDispatchResponse: Codable, Sendable {
+    public let status: String
+    public let agent: String?
+    public let pane_id: String?
+    public let actions: [PendingActionItem]?
+    public let history: [PendingActionItem]?
+}
 public struct HerdrRoundRecord: Codable, Equatable, Sendable {
     public let roundNo: Int
     public let taskPrompt: String
