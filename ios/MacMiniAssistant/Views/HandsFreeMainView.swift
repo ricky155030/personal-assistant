@@ -2354,7 +2354,7 @@ struct HandsFreeMainView: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
                 }
-                .frame(maxHeight: 380)
+                .frame(minHeight: projectItems.count > 1 ? 260 : 54, idealHeight: min(CGFloat(projectItems.count) * 54 + 12, 380), maxHeight: 380)
             }
         }
         .background(
