@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.8.6",
+          "buildVersion": "204",
+          "date": "2026-11-29T12:59:49Z",
+          "localizedDescription": "修正 @專案 選單 minHeight 約束，展開至 260~380pt 一次顯示多個專案",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.6/MacMiniAssistant.ipa",
+          "size": 5102185,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.8.5",
           "buildVersion": "202",
           "date": "2026-11-29T12:45:36Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "助理氣泡改顯示回答完成時間，並於生成中顯示進行中狀態標籤",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.4/MacMiniAssistant.ipa",
           "size": 4939084,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.7.3",
-          "buildVersion": "185",
-          "date": "2026-11-26T09:55:31Z",
-          "localizedDescription": "統一 OMP 左上角模型名稱為短名稱搭配 Gateway 節點後綴，並同步思考深度上限防呆",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.3/MacMiniAssistant.ipa",
-          "size": 4926151,
           "minOSVersion": "17.0"
         }
       ]
