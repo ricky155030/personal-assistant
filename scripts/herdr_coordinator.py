@@ -56,7 +56,7 @@ ensure_venv()
 # 協調指令注入鐵律 (Prompt Injection Rule)
 COORDINATION_RULE = (
     "【協調指令規範】若執行過程中需要確認或有疑問，嚴禁使用 ask_question 等互動對話框工具；"
-    "請一律在文字輸出中條列問題（格式：Q1: ... / 選項 1: ... 選項 2: ...）並結束 turn 等待輸入。"
+    "請一律在文字輸出中逐題條列問題（格式：Q1: 問題標題 / - 選項 1: ... / - 選項 2: ...，多題則接續 Q2: ...）並結束 turn 等待輸入。"
 )
 
 # 提問與選項偵測正規表示式清單
@@ -992,6 +992,42 @@ def _parse_question_options(question_text: str) -> List[str]:
     return options[:6]
 
 
+def _parse_question_items(question_text: str) -> List[Dict[str, Any]]:
+    """從多題請示文字（如 Q1: ... 選項 1: ... / Q2: ...）解析出結構化題目與各自選項清單。"""
+    lines = (question_text or "").splitlines()
+    items: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    q_header_re = re.compile(r"^(?:Q|Question|問題)\s*(\d+)?\s*[:：]\s*(.+)$", re.IGNORECASE)
+    opt_re = re.compile(r"^(?:選項\s*[1-9１-９一二三四A-Za-z]|Option\s*[1-9A-Za-z])[:：.\s]\s*(.+)$", re.IGNORECASE)
+
+    for raw_ln in lines:
+        ln = raw_ln.strip().lstrip("•-*").strip()
+        if not ln:
+            continue
+        m_q = q_header_re.match(ln)
+        if m_q:
+            if current is not None:
+                items.append(current)
+            q_num = m_q.group(1) or str(len(items) + 1)
+            q_title = m_q.group(2).strip()[:120]
+            current = {
+                "id": f"Q{q_num}",
+                "title": f"Q{q_num}: {q_title}",
+                "options": [],
+            }
+            continue
+        m_opt = opt_re.match(ln)
+        if m_opt and current is not None:
+            full_opt = ln[:140]
+            current["options"].append(full_opt)
+
+    if current is not None:
+        items.append(current)
+
+    valid = [it for it in items if it.get("options")]
+    return valid[:6]
+
+
 def _compact_bullet_fallback(raw_clean: str, max_chars: int = 300) -> str:
     """將超時或無狀態 LLM 降級時的原文壓縮為精簡繁體中文條列重點（<=300字）。"""
     text = (raw_clean or "").strip()
@@ -1059,9 +1095,11 @@ def refine_question_for_action_queue(
     """
     raw_clean = (raw_question_context or "").strip()
     fallback_options = _parse_question_options(raw_clean)
+    fallback_items = _parse_question_items(raw_clean)
     fallback = {
         "formatted_question": _summarize_fallback_question(raw_clean),
         "options": fallback_options,
+        "question_items": fallback_items,
     }
     if not raw_clean:
         return fallback
@@ -1074,11 +1112,12 @@ def refine_question_for_action_queue(
         f"你是工程師的隨身技術秘書與現場監工。以下來自終端專案「{workspace_label}」的原始輸出中，"
         "Agent 停下來等待決策。請嚴格輸出精簡繁體中文條列摘要（不輸出冗長段落），回傳合法 JSON（不要加 markdown 圍欄）：\n"
         '{"summary": "- 進度重點1（20字內）\n- 進度重點2（20字內）", '
-        '"question": "- 核心請示問題（40字內）", '
+        '"question": "- 核心請示問題（若有多題請簡要列出 Q1、Q2 重點，80字內）", '
         '"options": ["選項 1：具體動作（25字內）", "選項 2：具體動作（25字內）"], '
+        '"question_items": [{"id": "Q1", "title": "Q1: 題目標題（25字內）", "options": ["選項 1: 簡明選項（30字內）", "選項 2: 簡明選項（30字內）"]}], '
         '"auto_answer": "若該提問僅為詢問是否執行標準無害工程驗證（如是否跑 pytest 測試、lint 檢查、格式化），請直接填入簡短肯定回覆代答；若涉及產品方向、功能抉擇、架構選型或有任何外部副作用，必須填寫空字串 \"\""}'
-        "注意：summary 與 question 必須為精簡條列（總字數 <= 200 字），嚴禁冗長段落；若無明確選項，options 可為空陣列 []；嚴禁編造未出現的選項。\n\n"
-        f"【終端原始內容】\n{raw_clean[-2000:]}"
+        "注意：若原始輸出包含多個問題（如 Q1、Q2），必須在 question_items 中逐題完整列出各題與對應選項，不可遺漏任何一題；若僅單一問題，question_items 可為 [] 或單元素陣列；嚴禁編造未出現的選項。\n\n"
+        f"【終端原始內容】\n{raw_clean[-2500:]}"
     )
 
     try:
@@ -1099,19 +1138,36 @@ def refine_question_for_action_queue(
             auto_answer = str(parsed.get("auto_answer") or "").strip()
             raw_opts = parsed.get("options")
             options = (
-                [str(o).strip()[:100] for o in raw_opts if str(o).strip()][:4]
+                [str(o).strip()[:100] for o in raw_opts if str(o).strip()][:6]
                 if isinstance(raw_opts, list)
                 else fallback_options
             )
             if not options and fallback_options:
                 options = fallback_options
+            raw_q_items = parsed.get("question_items")
+            q_items: List[Dict[str, Any]] = []
+            if isinstance(raw_q_items, list):
+                for idx, qi in enumerate(raw_q_items, 1):
+                    if not isinstance(qi, dict):
+                        continue
+                    qi_title = str(qi.get("title") or qi.get("question") or "").strip()[:120]
+                    qi_opts = [str(o).strip()[:120] for o in (qi.get("options") or []) if str(o).strip()][:6]
+                    if qi_title and qi_opts:
+                        qi_id = str(qi.get("id") or f"Q{idx}").strip() or f"Q{idx}"
+                        q_items.append({"id": qi_id, "title": qi_title, "options": qi_opts})
+            if len(fallback_items) > len(q_items):
+                q_items = fallback_items
             if summary and question:
                 formatted = f"【背景】{summary}\n{question}"
             elif question or summary:
                 formatted = question or summary
             else:
                 formatted = fallback["formatted_question"]
-            out_dict: Dict[str, Any] = {"formatted_question": formatted, "options": options}
+            out_dict: Dict[str, Any] = {
+                "formatted_question": formatted,
+                "options": options,
+                "question_items": q_items,
+            }
             if auto_answer:
                 out_dict["auto_answer"] = auto_answer
             return out_dict
@@ -1146,6 +1202,7 @@ def _push_pending_action(
     model_name: str = "",
     thinking_level: str = "",
     context_tokens: int = 0,
+    question_items: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """將 Agent 執行進度、請示或完工摘要同步登記到後端 Action Queue（Herdr 督工抽屜）。"""
     import urllib.request
@@ -1159,6 +1216,7 @@ def _push_pending_action(
         "title": title,
         "question": question_text.strip(),
         "options": options if options is not None else _parse_question_options(question_text),
+        "question_items": question_items if question_items is not None else _parse_question_items(question_text),
         "source": f"herdr:{agent}",
     }
     if status is not None:
@@ -1249,6 +1307,7 @@ def notify_question(
             title=workspace_label,
             question_text=refined["formatted_question"],
             options=refined["options"],
+            question_items=refined.get("question_items") or [],
             status="waiting_decision",
             **progress_kwargs,
         )
@@ -1258,6 +1317,7 @@ def notify_question(
             title=workspace_label,
             question_text=refined["formatted_question"],
             options=refined["options"],
+            question_items=refined.get("question_items") or [],
         )
     memo = (
         f"Herdr Agent「{display_title}」（目標：{agent}）執行到一半需要請示主人確認：\n\n"

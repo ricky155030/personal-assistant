@@ -232,6 +232,7 @@ class PendingActionCreateRequest(BaseModel):
     model_name: str = ""
     thinking_level: str = ""
     context_tokens: int = 0
+    question_items: List[dict] = []
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
@@ -356,6 +357,7 @@ def _upsert_pending_action(
     model_name: str = "",
     thinking_level: str = "",
     context_tokens: int = 0,
+    question_items: Optional[List[dict]] = None,
 ) -> dict:
     import uuid
     now_iso = datetime.now().isoformat()
@@ -407,6 +409,7 @@ def _upsert_pending_action(
             "title": title.strip() or (existing or {}).get("title", agent_clean),
             "question": question.strip(),
             "options": [o.strip() for o in (options or []) if o.strip()],
+            "question_items": [dict(q) for q in (question_items or []) if isinstance(q, dict)],
             "source": source,
             "context_prompt": (context_prompt or (existing or {}).get("context_prompt") or "").strip(),
             "created_at": (existing or {}).get("created_at") or now_iso,
@@ -2577,6 +2580,7 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["question"] = "🔨 續派任務已送出，工人執行中..."
                 updated_card["summary"] = ""
                 updated_card["options"] = []
+                updated_card["question_items"] = []
                 updated_card["live_preview"] = f"第 {prev_round_no + 1} 輪續派：{answer_text[:80]}"
                 updated_card["elapsed_seconds"] = 0
                 updated_card["tool_count"] = 0

@@ -955,12 +955,38 @@ public struct HerdrRoundRecord: Codable, Equatable, Sendable {
     }
 }
 
+public struct PendingQuestionItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let options: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case options
+    }
+
+    public init(id: String, title: String, options: [String]) {
+        self.id = id
+        self.title = title
+        self.options = options
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? UUID().uuidString
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        self.options = (try? c.decodeIfPresent([String].self, forKey: .options)) ?? []
+    }
+}
+
 public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let agent: String
     public let title: String
     public let question: String
     public let options: [String]
+    public let questionItems: [PendingQuestionItem]
     public let source: String
     public let createdAt: String
     public let updatedAt: String
@@ -1060,6 +1086,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case title
         case question
         case options
+        case questionItems = "question_items"
         case source
         case createdAt = "created_at"
         case updatedAt = "updated_at"
@@ -1092,6 +1119,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
         self.question = (try? c.decodeIfPresent(String.self, forKey: .question)) ?? ""
         self.options = (try? c.decodeIfPresent([String].self, forKey: .options)) ?? []
+        self.questionItems = (try? c.decodeIfPresent([PendingQuestionItem].self, forKey: .questionItems)) ?? []
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? "herdr"
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""

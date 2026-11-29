@@ -566,6 +566,7 @@ def test_resolve_workspace_label_and_refine_question_success():
         title="market-ticker · agy · w13:p1",
         question_text=refined["formatted_question"],
         options=refined["options"],
+        question_items=refined.get("question_items") or [],
     )
 
 
@@ -973,3 +974,53 @@ def test_backend_upsert_pending_action_summarizes_task_title(tmp_path):
             status="completed",
         )
         assert updated["task_title"] == short_title
+
+
+def test_parse_question_items_and_refine_multi_question(tmp_path):
+    import main as app_main
+    from scripts.herdr_coordinator import _parse_question_items, refine_question_for_action_queue
+
+    raw_multi = (
+        "在開始動手修改程式前，請確認以下設計方向：\n\n"
+        "Q1: Model 分線的呈現粒度\n"
+        " - 選項 1: 保留 model / effort（正規化去掉後綴）\n"
+        " - 選項 2: 只按純 model 名稱分線\n\n"
+        "Q2: Dashboard 重新設計的版面與功能重點\n"
+        " - 選項 1: 保持現有完整圖表與指標，修正分線正規化\n"
+        " - 選項 2: 大幅精簡並重組版面\n"
+    )
+    parsed_items = _parse_question_items(raw_multi)
+    assert len(parsed_items) == 2
+    assert parsed_items[0]["id"] == "Q1"
+    assert "Model 分線" in parsed_items[0]["title"]
+    assert len(parsed_items[0]["options"]) == 2
+    assert parsed_items[1]["id"] == "Q2"
+    assert len(parsed_items[1]["options"]) == 2
+
+    with patch("scripts.herdr_coordinator.get_agy_bin", return_value=None):
+        refined = refine_question_for_action_queue("gemini-ai-gateway · omp", raw_multi)
+    assert len(refined["question_items"]) == 2
+    assert refined["question_items"][0]["id"] == "Q1"
+    assert refined["question_items"][1]["id"] == "Q2"
+
+    with patch.object(app_main.settings, "DATA_DIR", tmp_path):
+        card = app_main._upsert_pending_action(
+            agent="omp-multi",
+            title="gemini-ai-gateway · omp",
+            question=refined["formatted_question"],
+            options=refined["options"],
+            question_items=refined["question_items"],
+            status="waiting_decision",
+        )
+        assert len(card["question_items"]) == 2
+        assert card["question_items"][1]["id"] == "Q2"
+
+        working_card = app_main._upsert_pending_action(
+            agent="omp-multi",
+            title="gemini-ai-gateway · omp",
+            question="🔨 繼續執行中...",
+            options=[],
+            question_items=[],
+            status="working",
+        )
+        assert working_card["question_items"] == []

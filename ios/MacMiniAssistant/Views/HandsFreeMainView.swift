@@ -5028,6 +5028,7 @@ private struct PendingActionsSheetView: View {
     @State private var selectedTab: HubTab = .active
     @State private var customReplies: [String: String] = [:]
     @State private var busyIds: Set<String> = []
+    @State private var selectedQuestionAnswers: [String: [String: String]] = [:]
     @State private var expandedTerminals: Set<String> = []
     @State private var expandedRounds: Set<String> = []
     @State private var expandedCardIds: Set<String> = []
@@ -5588,42 +5589,148 @@ private struct PendingActionsSheetView: View {
                 }
             }
 
-            // 7. 待決策選項按鈕（僅在 waiting_decision 時出現）
-            if !item.options.isEmpty && item.isWaitingDecision && !isHistoryTab {
-                VStack(spacing: 6) {
-                    ForEach(item.options, id: \.self) { opt in
-                        Button(action: {
-                            submit(item: item, answer: opt, dismiss: false, actionMode: nil, isFromHistory: false)
-                        }) {
-                            HStack {
-                                Text(opt)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .multilineTextAlignment(.leading)
-                                Spacer()
-                                Image(systemName: "paperplane.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.cyan)
+            // 7. 待決策選項按鈕（支援多題分組勾選合併送出，或單題一鍵直出）
+            if item.isWaitingDecision && !isHistoryTab {
+                if item.questionItems.count >= 2 {
+                    let itemAnswers = selectedQuestionAnswers[item.id] ?? [:]
+                    let answeredCount = item.questionItems.filter { !(itemAnswers[$0.id] ?? "").isEmpty }.count
+                    let extraNote = (customReplies[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let canSubmitCombined = !isBusy && (answeredCount > 0 || !extraNote.isEmpty)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(item.questionItems) { qItem in
+                            let chosen = itemAnswers[qItem.id] ?? ""
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text(qItem.title)
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .foregroundColor(.cyan)
+                                    Spacer()
+                                    if !chosen.isEmpty {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.green)
+                                    }
+                                }
+                                ForEach(qItem.options, id: \.self) { opt in
+                                    let isSelected = (chosen == opt)
+                                    Button(action: {
+                                        var currentMap = selectedQuestionAnswers[item.id] ?? [:]
+                                        if isSelected {
+                                            currentMap.removeValue(forKey: qItem.id)
+                                        } else {
+                                            currentMap[qItem.id] = opt
+                                        }
+                                        selectedQuestionAnswers[item.id] = currentMap
+                                    }) {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                                .font(.system(size: 13))
+                                                .foregroundColor(isSelected ? .cyan : .white.opacity(0.5))
+                                            Text(opt)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .multilineTextAlignment(.leading)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(isSelected ? Color.cyan.opacity(0.24) : Color.white.opacity(0.06))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .stroke(isSelected ? Color.cyan.opacity(0.75) : Color.white.opacity(0.14), lineWidth: 1)
+                                                )
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isBusy)
+                                }
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
+                            .padding(10)
                             .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.cyan.opacity(0.14))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
-                                    )
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.white.opacity(0.04))
                             )
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy)
+
+                        HStack(spacing: 8) {
+                            TextField("補充說明（選填）...", text: draftBinding)
+                                .font(.system(size: 13))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.white.opacity(0.07))
+                                )
+
+                            Button(action: {
+                                var lines: [String] = []
+                                for qItem in item.questionItems {
+                                    if let ans = itemAnswers[qItem.id], !ans.isEmpty {
+                                        lines.append("\(qItem.id): \(ans)")
+                                    }
+                                }
+                                if !extraNote.isEmpty {
+                                    lines.append("補充說明: \(extraNote)")
+                                }
+                                let combined = lines.joined(separator: "\n")
+                                guard !combined.isEmpty else { return }
+                                selectedQuestionAnswers.removeValue(forKey: item.id)
+                                submit(item: item, answer: combined, dismiss: false, actionMode: nil, isFromHistory: false)
+                            }) {
+                                Text(isBusy ? "送出中" : "送出回覆 (\(answeredCount)/\(item.questionItems.count))")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(canSubmitCombined ? Color.cyan.opacity(0.88) : Color.white.opacity(0.16)))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canSubmitCombined)
+                        }
+                    }
+                } else {
+                    let singleOptions = item.questionItems.first?.options ?? item.options
+                    if !singleOptions.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(singleOptions, id: \.self) { opt in
+                                Button(action: {
+                                    submit(item: item, answer: opt, dismiss: false, actionMode: nil, isFromHistory: false)
+                                }) {
+                                    HStack {
+                                        Text(opt)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(.white)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer()
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.cyan)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.cyan.opacity(0.14))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isBusy)
+                            }
+                        }
                     }
                 }
             }
 
-            // 8. 底部互動輸入框（待決策補充 / 完工原視窗續派修改 / 歷史紀錄喚醒續派）
-            if !item.isWorking || isHistoryTab {
+            // 8. 底部互動輸入框（單題補充 / 完工原視窗續派修改 / 歷史紀錄喚醒續派）
+            if (!item.isWorking && !(item.isWaitingDecision && !isHistoryTab && item.questionItems.count >= 2)) || isHistoryTab {
                 let placeholderText = isHistoryTab
                     ? "在此視窗繼續交辦新任務..."
                     : (item.isCompleted ? "不滿意或要加功能？輸入指令直接原視窗續派..." : "或輸入補充決策指令...")
