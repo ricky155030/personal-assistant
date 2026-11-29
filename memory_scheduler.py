@@ -40,53 +40,36 @@ def collect_recent_conversations(
     max_items: int = 60,
 ) -> List[Dict[str, str]]:
     """讀取過去 N 小時（或指定日期）的有效對話紀錄供夜間記憶沉澱"""
-    history_path = settings.HISTORY_LOG_PATH
-    if not history_path.exists():
-        return []
+    from history_store import get_history_store
 
     cutoff = datetime.now() - timedelta(hours=hours)
     items: List[Dict[str, str]] = []
 
     try:
-        with open(history_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except Exception:
-                    continue
+        rows = get_history_store().get_turns_since(
+            since_iso=None if date_filter else cutoff.isoformat(),
+            date_prefix=date_filter,
+        )
+        for entry in rows:
+            ts_str = str(entry.get("timestamp", ""))
+            if not ts_str:
+                continue
+            actions = entry.get("actions") or []
+            if "interrupted_error" in actions:
+                continue
 
-                ts_str = str(entry.get("timestamp", ""))
-                if not ts_str:
-                    continue
-                try:
-                    if date_filter:
-                        if not ts_str.startswith(date_filter):
-                            continue
-                    else:
-                        if datetime.fromisoformat(ts_str) < cutoff:
-                            continue
-                except Exception:
-                    continue
+            query = str(entry.get("query", "")).strip()
+            reply = str(entry.get("reply", "")).strip()
+            if not query or query.startswith("/") or query in _IGNORED_QUERIES:
+                continue
+            if len(query) <= 2 and not reply:
+                continue
 
-                actions = entry.get("actions") or []
-                if "interrupted_error" in actions:
-                    continue
-
-                query = str(entry.get("query", "")).strip()
-                reply = str(entry.get("reply", "")).strip()
-                if not query or query.startswith("/") or query in _IGNORED_QUERIES:
-                    continue
-                if len(query) <= 2 and not reply:
-                    continue
-
-                items.append({
-                    "timestamp": ts_str[:16],
-                    "query": query[:300],
-                    "reply": reply[:400],
-                })
+            items.append({
+                "timestamp": ts_str[:16],
+                "query": query[:300],
+                "reply": reply[:400],
+            })
     except Exception as e:
         print(f"[MemoryScheduler] ⚠️ 讀取歷史對話紀錄失敗: {e}")
         return []

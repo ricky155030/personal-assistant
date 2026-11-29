@@ -156,6 +156,11 @@ app.add_middleware(
 @app.on_event("startup")
 async def startup_event():
     """服務啟動時預熱啟動 agy 守護進程，實現零冷啟動，並啟動 Telegram 與記憶庫排程監聽"""
+    try:
+        from history_store import get_history_store
+        get_history_store().ensure_ready()
+    except Exception as ex:
+        print(f"[Boot] ⚠️ history_store 初始化失敗: {ex}")
     if settings.AGENT_ENGINE == "agy":
         brain_router.start()
     def _warm_omp_resident() -> None:
@@ -1474,42 +1479,29 @@ def chat_history(
     before: Optional[str] = None,
     _authorized: bool = Depends(verify_token),
 ):
-    """回傳統一時間軸對話紀錄（data/history.jsonl，支援 since/before 增量與分頁拉取）"""
+    """回傳統一時間軸對話紀錄（SQLite history.db，支援 since/before 增量與分頁拉取）"""
+    from history_store import get_history_store
+
     limit = max(1, min(limit, 200))
+    raw_items = get_history_store().get_history(limit=limit, since=since, before=before)
     entries = []
-    try:
-        with open(settings.HISTORY_LOG_PATH, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except Exception:
-                    continue
-                ts = item.get("timestamp", "")
-                if since and ts <= since:
-                    continue
-                if before and ts >= before:
-                    continue
-                raw_q = item.get("query", "")
-                clean_q = "" if raw_q.startswith(("[背景任務 · ", "[系統排程] ")) else _clean_history_query(raw_q)
-                meta_obj = item.get("metadata")
-                qr_list = (meta_obj.get("quick_replies") if isinstance(meta_obj, dict) else None) or item.get("quick_replies") or []
-                entries.append({
-                    "timestamp": ts,
-                    "query": clean_q,
-                    "reply": item.get("reply", ""),
-                    "source": item.get("source") or _infer_history_source(raw_q, item.get("actions")),
-                    "actions": item.get("actions", []),
-                    "metadata": meta_obj,
-                    "images": item.get("images", []),
-                    "quick_replies": qr_list,
-                })
-    except FileNotFoundError:
-        pass
+    for item in raw_items:
+        raw_q = item.get("query", "") or ""
+        clean_q = "" if raw_q.startswith(("[背景任務 · ", "[系統排程] ")) else _clean_history_query(raw_q)
+        meta_obj = item.get("metadata")
+        qr_list = (meta_obj.get("quick_replies") if isinstance(meta_obj, dict) else None) or item.get("quick_replies") or []
+        entries.append({
+            "timestamp": item.get("timestamp", ""),
+            "query": clean_q,
+            "reply": item.get("reply", ""),
+            "source": item.get("source") or _infer_history_source(raw_q, item.get("actions")),
+            "actions": item.get("actions", []),
+            "metadata": meta_obj,
+            "images": item.get("images", []),
+            "quick_replies": qr_list,
+        })
     return {
-        "history": entries[-limit:],
+        "history": entries,
         "active_turn": _get_active_turn_snapshot(),
         "pending_queue": _get_pending_queue_snapshot(),
     }
@@ -1522,7 +1514,9 @@ def search_chat_history(
     limit: int = 50,
     _authorized: bool = Depends(verify_token),
 ):
-    """全文搜尋對話紀錄（同時搜尋提問與助理回覆，由新到舊回傳）"""
+    """全文搜尋對話紀錄（SQLite FTS5，同時搜尋提問與助理回覆，由新到舊回傳）"""
+    from history_store import get_history_store
+
     terms = [t.strip().lower() for t in (q or "").split() if t.strip()]
     if not terms:
         return {"results": [], "total": 0}
@@ -1532,49 +1526,18 @@ def search_chat_history(
         role_norm = "all"
     limit = max(1, min(limit, 100))
 
-    raw_lines: list[str] = []
-    try:
-        with open(settings.HISTORY_LOG_PATH, encoding="utf-8") as f:
-            raw_lines = f.readlines()
-    except FileNotFoundError:
-        return {"results": [], "total": 0}
-
+    hits = get_history_store().search(q=q, role=role_norm, limit=limit)
     results = []
-    for line in reversed(raw_lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-        except Exception:
-            continue
-
+    for item in hits:
         raw_q = item.get("query", "") or ""
         clean_q = "" if raw_q.startswith("[背景任務 · ") else _clean_history_query(raw_q)
-        reply = item.get("reply", "") or ""
-
-        q_lower = clean_q.lower()
-        r_lower = reply.lower()
-        user_match = bool(clean_q) and all(t in q_lower for t in terms)
-        ast_match = bool(reply) and all(t in r_lower for t in terms)
-
-        if role_norm == "user" and not user_match:
-            continue
-        if role_norm == "assistant" and not ast_match:
-            continue
-        if role_norm == "all" and not (user_match or ast_match):
-            continue
-
-        matched_in = "both" if (user_match and ast_match) else ("user" if user_match else "assistant")
         results.append({
             "timestamp": item.get("timestamp", ""),
             "query": clean_q,
-            "reply": reply,
-            "matched_in": matched_in,
+            "reply": item.get("reply", "") or "",
+            "matched_in": item.get("matched_in", "assistant"),
             "source": item.get("source") or _infer_history_source(raw_q, item.get("actions")),
         })
-        if len(results) >= limit:
-            break
 
     return {"results": results, "total": len(results)}
 

@@ -274,17 +274,14 @@ class MemoryManager:
         images: Optional[List[str]] = None,
     ):
         """記錄每筆語音對話紀錄與執行的動作及花費 Metadata"""
-        record = {
-            "timestamp": datetime.now().isoformat(),
-            "query": query,
-            "reply": reply,
-            "actions": actions or [],
-        }
-        if metadata:
-            record["metadata"] = metadata
-        if images:
-            record["images"] = list(images)
-        self._append_jsonl_locked(settings.HISTORY_LOG_PATH, record)
+        from history_store import get_history_store
+        get_history_store().append_turn(
+            query=query,
+            reply=reply,
+            actions=actions or [],
+            metadata=metadata,
+            images=list(images) if images else [],
+        )
         if reply:
             try:
                 from artifacts_store import register_artifacts_from_reply

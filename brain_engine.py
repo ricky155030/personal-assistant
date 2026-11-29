@@ -281,18 +281,15 @@ class BrainRouter:
             return self.get_catalog()
 
     def _build_recent_handoff_context(self, from_engine: str, to_engine: str, max_turns: int = 6) -> str:
-        """Read the latest N turns from history.jsonl so the newly selected engine continues seamlessly."""
+        """Read the latest N turns from history store so the newly selected engine continues seamlessly."""
         try:
-            if not self._history_path.exists():
-                return ""
-            lines = [ln.strip() for ln in self._history_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            recent = lines[-max_turns:]
+            from history_store import get_history_store
+            recent = get_history_store(history_path=self._history_path).get_recent_turns(
+                limit=max_turns,
+                exclude_sources=("background_report", "memory_distill"),
+            )
             snippets: List[str] = []
-            for raw in recent:
-                try:
-                    rec = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
+            for rec in recent:
                 q = str(rec.get("query") or "").strip()
                 r = str(rec.get("reply") or "").strip()
                 if not q and not r:

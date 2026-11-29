@@ -71,10 +71,10 @@ def test_save_compressed_history_images_and_log_interaction(tmp_path):
 
         mm.log_interaction("看這張圖", "這是一張紅圖", images=saved)
 
-    lines = history_file.read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 1
-    rec = json.loads(lines[0])
-    assert rec["images"] == saved
+    from history_store import get_history_store
+    records = get_history_store(history_path=history_file).get_history(limit=10)
+    assert len(records) == 1
+    assert records[0]["images"] == saved
 
 
 def test_get_history_image_endpoint_security_and_serving(tmp_path):

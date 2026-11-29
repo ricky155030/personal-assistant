@@ -82,6 +82,7 @@ class Settings(BaseModel):
     REPORTS_DIR: Path = BASE_DIR / "reports"
     DEMANDS_LOG_PATH: Path = BASE_DIR / "data" / "demands.jsonl"
     HISTORY_LOG_PATH: Path = BASE_DIR / "data" / "history.jsonl"
+    HISTORY_DB_PATH: Path = BASE_DIR / "data" / "history.db"
 
     def get_report_url(self, filename: str) -> str:
         return f"http://{self.TAILSCALE_DOMAIN}:{self.PORT}/reports/{filename}"

@@ -56,7 +56,7 @@ class _DummyEngine(BaseBrainEngine):
 
 def test_brain_router_switch_and_persistence(tmp_path):
     prefs = tmp_path / "brain_prefs.json"
-    router = BrainRouter(prefs_path=prefs)
+    router = BrainRouter(prefs_path=prefs, history_path=tmp_path / "history.jsonl")
     agy = _DummyEngine("agy", True, [{"id": "hydrogen", "label": "Hydrogen"}])
     omp = _DummyEngine("omp", False, [{"id": "m1", "label": "Model 1"}, {"id": "m2", "label": "Model 2"}])
     router.register_engine(agy)
@@ -77,7 +77,7 @@ def test_brain_router_switch_and_persistence(tmp_path):
     assert omp.last_model_override == "m2"
 
     # Reload from disk preserves selection
-    router2 = BrainRouter(prefs_path=prefs)
+    router2 = BrainRouter(prefs_path=prefs, history_path=tmp_path / "history.jsonl")
     router2.register_engine(agy)
     router2.register_engine(omp)
     assert router2.active_engine_id == "omp"

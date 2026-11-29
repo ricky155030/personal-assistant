@@ -383,12 +383,15 @@ class ClaudeWorker:
         return full_doc
 
     def _synthesize_fallback_handoff(self) -> str:
-        """從 history.jsonl 提取最近幾筆對話作為 Fallback 備忘"""
+        """從 history store 提取最近幾筆對話作為 Fallback 備忘"""
         try:
-            if not settings.HISTORY_LOG_PATH.exists():
+            from history_store import get_history_store
+            recent = get_history_store().get_recent_turns(
+                limit=4,
+                exclude_sources=("background_report", "memory_distill"),
+            )
+            if not recent:
                 return "無近期對話紀錄。"
-            lines = settings.HISTORY_LOG_PATH.read_text(encoding="utf-8").strip().split("\n")
-            recent = [json.loads(l) for l in lines[-4:] if l.strip()]
             summary = ["## 1. 最近對話歷程 (Recent Interaction History)"]
             for item in recent:
                 ts = item.get("timestamp", "")

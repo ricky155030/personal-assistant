@@ -41,48 +41,32 @@ class PerformanceReviewer:
             min_latency: 門檻秒數 (預設 15.0s)
             date_filter: 指定日期前綴，如 '2026-10-12'，若有指定則以此日期優先
         """
-        if not self.history_file.exists():
-            return []
+        from history_store import get_history_store
 
         cutoff_time = datetime.now() - timedelta(hours=hours)
         slow_records = []
 
         try:
-            with open(self.history_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                        ts_str = entry.get("timestamp", "")
-                        if not ts_str:
-                            continue
-                        
-                        if date_filter:
-                            if not ts_str.startswith(date_filter):
-                                continue
-                            entry_dt = datetime.fromisoformat(ts_str)
-                        else:
-                            entry_dt = datetime.fromisoformat(ts_str)
-                            if entry_dt < cutoff_time:
-                                continue
-
-                        # 解析延遲數據
-                        actions_str = " ".join(entry.get("actions", []))
-                        m_total = re.search(r"total:\s*([\d\.]+)s", actions_str)
-                        m_ttft = re.search(r"ttft:\s*([\d\.]+)s", actions_str)
-
-                        total_lat = float(m_total.group(1)) if m_total else 0.0
-                        ttft = float(m_ttft.group(1)) if m_ttft else 0.0
-
-                        if total_lat >= min_latency:
-                            entry["latency"] = total_lat
-                            entry["ttft"] = ttft
-                            entry["datetime"] = entry_dt
-                            slow_records.append(entry)
-                    except Exception:
-                        continue
+            rows = get_history_store(history_path=self.history_file).get_turns_since(
+                since_iso=None if date_filter else cutoff_time.isoformat(),
+                date_prefix=date_filter,
+                min_total_sec=min_latency,
+            )
+            for entry in rows:
+                ts_str = entry.get("timestamp", "")
+                if not ts_str:
+                    continue
+                try:
+                    entry_dt = datetime.fromisoformat(ts_str)
+                except Exception:
+                    continue
+                total_lat = float(entry.get("total_sec") or 0.0)
+                ttft = float(entry.get("ttft_sec") or 0.0)
+                if total_lat >= min_latency:
+                    entry["latency"] = total_lat
+                    entry["ttft"] = ttft
+                    entry["datetime"] = entry_dt
+                    slow_records.append(entry)
         except Exception as e:
             print(f"[PerformanceReviewer] 讀取歷史日誌錯誤: {e}")
 
