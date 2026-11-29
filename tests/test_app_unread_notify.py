@@ -434,3 +434,54 @@ def test_pending_action_ephemeral_auto_close_and_respawn_followup(tmp_path):
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
+
+
+def test_pending_action_reject_reason_and_abort(tmp_path):
+    """驗證品管打回原因欄位持久化，以及一鍵中止派工 (action='abort') 歸檔並關窗。"""
+    import json
+    import subprocess
+    from config import settings
+
+    orig_data_dir = settings.DATA_DIR
+    settings.DATA_DIR = tmp_path
+    client = TestClient(main.app)
+    main.app.dependency_overrides[main.verify_token] = lambda: True
+    try:
+        r1 = client.post("/api/actions/pending", json={
+            "agent": "proj-omp-111111",
+            "title": "proj · omp · w26:p1",
+            "question": "🔁 監工品管未過，第 1/3 次打回重修中...",
+            "status": "retrying",
+            "task_prompt": "新增功能",
+            "retry_count": 1,
+            "max_retries": 3,
+            "reject_reason": "缺少邊界條件單元測試",
+            "pane_id": "w26:p1",
+            "ephemeral": True,
+            "watch_task_id": "task_20261129_111111",
+        })
+        assert r1.status_code == 200
+        act = r1.json()["action"]
+        assert act["reject_reason"] == "缺少邊界條件單元測試"
+        assert act["watch_task_id"] == "task_20261129_111111"
+
+        abort_stdout = json.dumps({"success": True, "pane_closed": True})
+        abort_proc = MagicMock(returncode=0, stdout=abort_stdout, stderr="")
+        with patch.object(subprocess, "run", return_value=abort_proc) as mock_abort:
+            r_abort = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
+                "answer": "",
+                "dismiss": False,
+                "action": "abort",
+            })
+        assert r_abort.status_code == 200
+        body = r_abort.json()
+        assert body["dispatched_to"] == "aborted"
+        assert body["pane_closed"] is True
+        assert body["count"] == 0
+        assert len(body["history"]) == 1
+        assert body["history"][0]["aborted"] is True
+        abort_cmd = mock_abort.call_args[0][0]
+        assert "abort" in abort_cmd and "--watch-task-id" in abort_cmd and "--close-pane" in abort_cmd
+    finally:
+        main.app.dependency_overrides.pop(main.verify_token, None)
+        settings.DATA_DIR = orig_data_dir

@@ -200,6 +200,46 @@ def close_herdr_pane(pane_id: str) -> Dict[str, Any]:
     return {"success": True, "pane_id": target}
 
 
+def abort_herdr_task(
+    agent: str,
+    pane_id: str = "",
+    watch_task_id: str = "",
+    close_pane: bool = False,
+) -> Dict[str, Any]:
+    """中止進行中的 Herdr 派工：終止背景監工進程、對終端送出 Ctrl+C，並視需要關閉暫時分頁。"""
+    watch_killed = False
+    if watch_task_id:
+        try:
+            from task_manager import TaskManager
+            kill_res = TaskManager().kill_task(watch_task_id)
+            watch_killed = bool(kill_res.get("success"))
+        except Exception:
+            watch_killed = False
+
+    interrupted = False
+    target_agent = (agent or "").strip()
+    target_pane = (pane_id or "").strip()
+    if target_agent:
+        interrupted = bool(send_herdr_keys(target_agent, "C-c").get("success"))
+    if not interrupted and target_pane:
+        r = run_herdr_cmd(["pane", "send-keys", target_pane, "C-c"], timeout=10.0)
+        interrupted = (r.returncode == 0)
+
+    pane_closed = False
+    if close_pane:
+        if not target_pane and target_agent:
+            info = get_herdr_agent(target_agent)
+            target_pane = str((info or {}).get("pane_id") or "").strip()
+        if target_pane:
+            pane_closed = bool(close_herdr_pane(target_pane).get("success"))
+
+    return {
+        "success": True,
+        "agent": target_agent,
+        "watch_killed": watch_killed,
+        "interrupted": interrupted,
+        "pane_closed": pane_closed,
+    }
 def _sanitize_agent_label(raw: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", (raw or "").strip()).strip("-_")
     return (cleaned or "task")[:40]
@@ -937,6 +977,7 @@ def _push_pending_action(
     ephemeral: Optional[bool] = None,
     cwd: str = "",
     watch_task_id: str = "",
+    reject_reason: str = "",
 ) -> None:
     """將 Agent 執行進度、請示或完工摘要同步登記到後端 Action Queue（Herdr 督工抽屜）。"""
     import urllib.request
@@ -980,6 +1021,8 @@ def _push_pending_action(
         payload["cwd"] = cwd
     if watch_task_id:
         payload["watch_task_id"] = watch_task_id
+    if reject_reason:
+        payload["reject_reason"] = reject_reason
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/actions/pending",
@@ -1093,6 +1136,28 @@ def collect_workspace_evidence(cwd: Optional[str]) -> str:
     return "\n\n".join(parts)
 
 
+REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_REVIEW_TIMEOUT", "35.0"))
+
+_OBJECTIVE_FAIL_RE = re.compile(
+    r"(Traceback \(most recent call last\)|\bBUILD FAILED\b|\bAssertionError\b|\d+\s+failed\b|EXIT CODE:\s*[1-9])",
+    re.IGNORECASE,
+)
+
+
+def _objective_review_precheck(worker_reply: str) -> Optional[str]:
+    """客觀檢核優先：若回覆中明顯包含未修復的測試/編譯失敗訊號，直接回傳失敗摘要。"""
+    text = (worker_reply or "").strip()
+    if not text:
+        return None
+    # 若明確宣告 0 failed / 0 error / 全部通過，不誤判
+    if re.search(r"(0\s+failed|0\s+error|全部通過|BUILD SUCCEEDED)", text, re.IGNORECASE):
+        return None
+    m = _OBJECTIVE_FAIL_RE.search(text)
+    if m:
+        return f"偵測到未排除的客觀錯誤訊號（{m.group(0)}），請確認修正並重新驗證通過。"
+    return None
+
+
 def review_worker_output(
     task_prompt: str,
     criteria: Optional[str],
@@ -1101,24 +1166,32 @@ def review_worker_output(
     fallback_summary: str = "",
 ) -> Dict[str, Any]:
     """
-    透過無狀態 `agy -p` 對工人產出進行品管驗收：
+    客觀檢核優先 + 輕量無狀態 `agy -p` 品管驗收（快速超時降級，避免反覆卡死）：
     回傳 {"verdict": "PASS"|"REJECT", "feedback": str, "summary": str}
     """
     worker_reply = (turn_data.get("latest_reply") or fallback_summary or "").strip()
-    tool_list = ", ".join(turn_data.get("tool_calls") or []) or "無紀錄"
+    tool_list = ", ".join((turn_data.get("tool_calls") or [])[-12:]) or "無紀錄"
     criteria_block = criteria.strip() if criteria else "確認任務需求已完成、無明顯錯誤且有實際驗證結果。"
 
+    obj_err = _objective_review_precheck(worker_reply)
+    if obj_err:
+        return {
+            "verdict": "REJECT",
+            "summary": worker_reply[:1200] or "任務尚未通過客觀檢核。",
+            "feedback": obj_err,
+        }
+
     review_prompt = (
-        "你是嚴謹的技術協調者與品管審查員。請根據以下資訊判斷底層工程 Agent 是否已確實完成任務：\n\n"
-        f"【原始任務需求】\n{task_prompt}\n\n"
-        f"【驗收標準】\n{criteria_block}\n\n"
-        f"【工人呼叫的工具紀錄】\n{tool_list}\n\n"
-        f"【工人最後回覆內容】\n{worker_reply[:3000]}\n\n"
-        + (f"【工作區 Git 異動證據】\n{git_evidence}\n\n" if git_evidence else "")
-        + "請嚴格以 JSON 格式回覆（不要加 markdown 圍欄），格式如下：\n"
+        "你是務實的技術品管審查員。請快速判斷工程 Agent 是否已完成核心需求（若已實作且有驗證通過證據即判 PASS，勿吹毛求疵）：\n\n"
+        f"【任務需求】\n{task_prompt[:1200]}\n\n"
+        f"【驗收標準】\n{criteria_block[:600]}\n\n"
+        f"【最近工具】\n{tool_list}\n\n"
+        f"【工人回覆】\n{worker_reply[:2000]}\n\n"
+        + (f"【Git 異動】\n{git_evidence[:800]}\n\n" if git_evidence else "")
+        + "嚴格以 JSON 回覆（無 markdown 圍欄）：\n"
         '{"verdict": "PASS" 或 "REJECT", '
-        '"summary": "給主人的繁體中文結構化完工摘要（嚴禁列出異動檔案清單），格式固定為：\\n✅ 完成項目\\n- 簡述完成重點 1\\n- 簡述完成重點 2\\n🧪 驗證結果\\n- 測試或驗證通過狀況", '
-        '"feedback": "若 REJECT，請給工人具體可執行的修正指示；若 PASS 則留空"}'
+        '"summary": "繁體中文結構化完工摘要（不列檔名）：\n✅ 完成項目\n- 重點 1\n🧪 驗證結果\n- 驗證狀況", '
+        '"feedback": "若 REJECT 給具體簡短修正指示；若 PASS 留空"}'
     )
 
     agy_bin = shutil.which("agy") or "/opt/homebrew/bin/agy"
@@ -1136,10 +1209,9 @@ def review_worker_output(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=90.0,
+            timeout=REVIEW_TIMEOUT_SECONDS,
         )
         raw_out = (proc.stdout or "").strip()
-        # 嘗試抽取 JSON 區塊
         m = re.search(r"\{[\s\S]*\}", raw_out)
         if m:
             parsed = json.loads(m.group(0))
@@ -1152,7 +1224,7 @@ def review_worker_output(
                 "feedback": str(parsed.get("feedback") or "").strip(),
             }
     except Exception as e:
-        print(f"[HerdrCoordinator] ⚠️ 驗收評審異常，降級為直接回報: {e}", file=sys.stderr)
+        print(f"[HerdrCoordinator] ⚠️ 驗收評審逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為直接回報: {e}", file=sys.stderr)
 
     return {
         "verdict": "PASS",
@@ -1565,9 +1637,10 @@ def _finalize_watch_completion(
                 terminal_tail=terminal_tail,
                 retry_count=attempt_no,
                 max_retries=max_retries,
+                reject_reason=feedback.strip()[:300],
             )
             print(f"[HerdrCoordinator] 🔁 【{display_title}】未通過驗收，已打回第 {attempt_no}/{max_retries} 次重修。")
-            return {"action": "retry", "new_baseline": new_baseline}
+            return {"action": "retry", "new_baseline": new_baseline, "reject_reason": feedback.strip()[:300]}
 
         if verdict == "REJECT":
             final_text = f"⚠️ 已達最大重修次數 ({max_retries} 次) 仍未完全通過驗收：\n{feedback}\n\n最後摘要：\n{reviewed_summary}"
@@ -1659,6 +1732,7 @@ def watch_agent(
     last_question_content: Optional[str] = None
     iteration = 0
     retries_used = 0
+    last_reject_reason = ""
     current_baseline = baseline_lines
 
     display_title = resolve_agent_display_name(agent, custom_name=name)
@@ -1715,6 +1789,7 @@ def watch_agent(
                     terminal_tail=prog["terminal_tail"],
                     retry_count=retries_used,
                     max_retries=max_retries,
+                    reject_reason=last_reject_reason if retries_used > 0 else "",
                 )
             time.sleep(interval)
             continue
@@ -1779,6 +1854,7 @@ def watch_agent(
         )
         if outcome["action"] == "retry":
             retries_used += 1
+            last_reject_reason = str(outcome.get("reject_reason") or "")
             current_baseline = outcome["new_baseline"]
             has_seen_working = False
             waiting_input = False
@@ -1887,6 +1963,13 @@ def main():
     sub_close.add_argument("--pane", default=None, help="目標 Pane ID")
     sub_close.add_argument("--agent", "-a", default=None, help="目標 Agent 名稱（自動反查 Pane ID）")
 
+    # abort
+    sub_abort = subparsers.add_parser("abort", help="中止進行中的 Herdr 派工與背景守護")
+    sub_abort.add_argument("--agent", "-a", default="", help="目標 Agent 名稱")
+    sub_abort.add_argument("--pane", default="", help="目標 Pane ID")
+    sub_abort.add_argument("--watch-task-id", default="", help="背景守護 Task ID")
+    sub_abort.add_argument("--close-pane", action="store_true", help="中止後一併關閉暫時分頁")
+    sub_abort.add_argument("--json", action="store_true", help="以 JSON 輸出結果")
     args = parser.parse_args()
 
     if args.subcommand == "list":
@@ -1969,6 +2052,17 @@ def main():
             print(f"❌ 關閉分頁失敗: {res.get('error')}", file=sys.stderr)
             sys.exit(1)
         print(f"✅ 已關閉 Herdr 分頁 {pane_target}")
+    elif args.subcommand == "abort":
+        res = abort_herdr_task(
+            agent=args.agent,
+            pane_id=args.pane,
+            watch_task_id=args.watch_task_id,
+            close_pane=args.close_pane,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(f"⏹️ 已中止 Herdr 任務 {args.agent or args.pane} (pane_closed={res.get('pane_closed')})")
     elif args.subcommand == "watch":
         res = watch_agent(
             agent=args.agent,

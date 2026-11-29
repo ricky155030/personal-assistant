@@ -319,7 +319,7 @@ struct HandsFreeMainView: View {
                         if ok {
                             self.pendingActions = updated
                             self.herdrHistoryActions = updatedHistory
-                            if !dismiss {
+                            if !dismiss && actionMode != "abort" {
                                 self.coordinator.recordAndSyncActionDecision(
                                     title: item.title,
                                     answer: answer,
@@ -5100,10 +5100,28 @@ private struct PendingActionsSheetView: View {
 
                 Spacer(minLength: 4)
 
+                if item.isWorking && !isHistoryTab {
+                    Button(action: {
+                        submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
+                    }) {
+                        Text("⏹️ 中止")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.red.opacity(0.95))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.red.opacity(0.16)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+
                 Button(action: {
                     submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
                 }) {
-                    Text(isHistoryTab ? "刪除" : (item.isCompleted ? "✅ 結案歸檔" : "歸檔"))
+                    let archiveTitle = isHistoryTab
+                        ? "刪除"
+                        : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
+                    Text(archiveTitle)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(item.isCompleted && !isHistoryTab ? .cyan : .white.opacity(0.55))
                         .padding(.horizontal, item.isCompleted && !isHistoryTab ? 8 : 4)
@@ -5185,7 +5203,29 @@ private struct PendingActionsSheetView: View {
                 )
             }
 
-            // 4. 即時工具軌跡與最新動態預覽（執行中或有工具紀錄時）
+            // 3.5 品管打回原因（重修時醒目呈現）
+            if item.isRetrying && !item.rejectReason.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Text("⚠️ 打回原因：")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.yellow)
+                    Text(item.rejectReason)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.yellow.opacity(0.92))
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.yellow.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.yellow.opacity(0.32), lineWidth: 1)
+                        )
+                )
+            }
             if item.toolCount > 0 || !item.toolCalls.isEmpty || (!item.livePreview.isEmpty && item.isWorking) {
                 VStack(alignment: .leading, spacing: 5) {
                     if item.toolCount > 0 || !item.toolCalls.isEmpty {

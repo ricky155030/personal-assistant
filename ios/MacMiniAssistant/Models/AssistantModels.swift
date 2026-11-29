@@ -940,9 +940,11 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let terminalTail: String
     public let retryCount: Int
     public let maxRetries: Int
+    public let rejectReason: String
+    public let ephemeral: Bool
+    public let paneClosed: Bool
     public let roundNo: Int
     public let rounds: [HerdrRoundRecord]
-
     public var isWaitingDecision: Bool {
         status == "waiting_decision"
     }
@@ -982,6 +984,9 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case terminalTail = "terminal_tail"
         case retryCount = "retry_count"
         case maxRetries = "max_retries"
+        case rejectReason = "reject_reason"
+        case ephemeral
+        case paneClosed = "pane_closed"
         case roundNo = "round_no"
         case rounds
     }
@@ -1006,6 +1011,9 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.terminalTail = (try? c.decodeIfPresent(String.self, forKey: .terminalTail)) ?? ""
         self.retryCount = (try? c.decodeIfPresent(Int.self, forKey: .retryCount)) ?? 0
         self.maxRetries = (try? c.decodeIfPresent(Int.self, forKey: .maxRetries)) ?? 3
+        self.rejectReason = (try? c.decodeIfPresent(String.self, forKey: .rejectReason)) ?? ""
+        self.ephemeral = (try? c.decodeIfPresent(Bool.self, forKey: .ephemeral)) ?? false
+        self.paneClosed = (try? c.decodeIfPresent(Bool.self, forKey: .paneClosed)) ?? false
         self.roundNo = (try? c.decodeIfPresent(Int.self, forKey: .roundNo)) ?? 1
         self.rounds = (try? c.decodeIfPresent([HerdrRoundRecord].self, forKey: .rounds)) ?? []
     }

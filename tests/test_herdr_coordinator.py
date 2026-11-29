@@ -781,3 +781,44 @@ def test_spawn_and_dispatch_marks_ephemeral_and_cleans_up_on_dispatch_error(tmp_
         res_err = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試")
     assert res_err["success"] is False
     mock_close.assert_called_once_with("w21:p2")
+
+
+def test_objective_review_precheck_and_fast_reject():
+    from scripts.herdr_coordinator import _objective_review_precheck, review_worker_output
+
+    assert _objective_review_precheck("pytest: 2 failed, 10 passed") is not None
+    assert _objective_review_precheck("pytest: 0 failed, 12 passed") is None
+    assert _objective_review_precheck("BUILD SUCCEEDED") is None
+    assert _objective_review_precheck("BUILD FAILED with exit code 65") is not None
+
+    # 客觀檢核失敗時不呼叫 agy -p，直接快速 REJECT
+    with patch("scripts.herdr_coordinator.subprocess.run") as mock_run:
+        res = review_worker_output(
+            task_prompt="修復單元測試",
+            criteria="pytest 全綠",
+            turn_data={"latest_reply": "Traceback (most recent call last):\nAssertionError: boom", "tool_calls": ["bash"]},
+        )
+    assert res["verdict"] == "REJECT"
+    assert "客觀錯誤訊號" in res["feedback"]
+    mock_run.assert_not_called()
+
+
+def test_abort_herdr_task_kills_watch_interrupts_and_closes_pane():
+    from scripts.herdr_coordinator import abort_herdr_task
+
+    with patch("task_manager.TaskManager.kill_task", return_value={"success": True}) as mock_kill, \
+         patch("scripts.herdr_coordinator.send_herdr_keys", return_value={"success": True}) as mock_keys, \
+         patch("scripts.herdr_coordinator.close_herdr_pane", return_value={"success": True}) as mock_close:
+        res = abort_herdr_task(
+            agent="demo-omp-101010",
+            pane_id="w25:p1",
+            watch_task_id="task_20261129_101010",
+            close_pane=True,
+        )
+    assert res["success"] is True
+    assert res["watch_killed"] is True
+    assert res["interrupted"] is True
+    assert res["pane_closed"] is True
+    mock_kill.assert_called_once_with("task_20261129_101010")
+    mock_keys.assert_called_once_with("demo-omp-101010", "C-c")
+    mock_close.assert_called_once_with("w25:p1")

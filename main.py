@@ -226,7 +226,7 @@ class PendingActionCreateRequest(BaseModel):
     ephemeral: Optional[bool] = None
     cwd: str = ""
     watch_task_id: str = ""
-
+    reject_reason: str = ""
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
@@ -327,6 +327,7 @@ def _upsert_pending_action(
     ephemeral: Optional[bool] = None,
     cwd: str = "",
     watch_task_id: str = "",
+    reject_reason: str = "",
 ) -> dict:
     import uuid
     now_iso = datetime.now().isoformat()
@@ -390,6 +391,7 @@ def _upsert_pending_action(
             "ephemeral": bool(ephemeral) if ephemeral is not None else bool((existing or {}).get("ephemeral", False)),
             "cwd": (cwd or "").strip() or ((existing or {}).get("cwd") or ""),
             "watch_task_id": (watch_task_id or "").strip() or ((existing or {}).get("watch_task_id") or ""),
+            "reject_reason": (reject_reason or "").strip() if effective_status == "retrying" or (reject_reason or "").strip() else ("" if effective_status in ("completed", "working") else ((existing or {}).get("reject_reason") or "")),
             "round_no": round_no,
             "rounds": rounds,
         }
@@ -2133,6 +2135,7 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
         ephemeral=req.ephemeral,
         cwd=req.cwd,
         watch_task_id=req.watch_task_id,
+        reject_reason=req.reject_reason,
     )
     with _PENDING_ACTIONS_LOCK:
         items = _load_pending_actions()
@@ -2170,6 +2173,61 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
     now_iso = datetime.now().isoformat()
     target_status = (target.get("status") or "waiting_decision").strip().lower()
     is_tracked_lifecycle = bool(target.get("task_prompt") or target.get("rounds") or target_status in ("working", "retrying", "completed", "archived"))
+    if (req.action or "").strip().lower() == "abort":
+        pane_closed = False
+        pane_id_val = (target.get("pane_id") or "").strip()
+        agent_val = (target.get("agent") or "").strip()
+        watch_id_val = (target.get("watch_task_id") or "").strip()
+        should_close = req.close_pane if req.close_pane is not None else bool(target.get("ephemeral"))
+        abort_cmd = [sys.executable, "scripts/herdr_coordinator.py", "abort", "--json"]
+        if agent_val:
+            abort_cmd.extend(["--agent", agent_val])
+        if pane_id_val:
+            abort_cmd.extend(["--pane", pane_id_val])
+        if watch_id_val:
+            abort_cmd.extend(["--watch-task-id", watch_id_val])
+        if should_close:
+            abort_cmd.append("--close-pane")
+        try:
+            aproc = subprocess.run(
+                abort_cmd,
+                cwd=str(settings.BASE_DIR),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if aproc.returncode == 0:
+                lines = [ln.strip() for ln in (aproc.stdout or "").splitlines() if ln.strip()]
+                if lines:
+                    adata = json.loads(lines[-1])
+                    pane_closed = bool(adata.get("pane_closed"))
+        except Exception:
+            pane_closed = False
+
+        with _PENDING_ACTIONS_LOCK:
+            archived_target = dict(target)
+            archived_target["aborted"] = True
+            if pane_closed:
+                archived_target["pane_closed"] = True
+            if not archived_target.get("summary"):
+                archived_target["summary"] = "⏹️ 已由主人手動中止任務"
+            _archive_herdr_action(archived_target)
+            remaining = [x for x in _load_pending_actions() if x.get("id") != action_id]
+            _save_pending_actions(remaining)
+            history_out = _load_herdr_history()
+        attention_count, working_count = _compute_action_counts(remaining)
+        return {
+            "status": "ok",
+            "relayed": True,
+            "dispatched_to": "aborted",
+            "pane_closed": pane_closed,
+            "actions": remaining,
+            "count": len(remaining),
+            "attention_count": attention_count,
+            "working_count": working_count,
+            "history": history_out,
+        }
 
     if req.dismiss:
         pane_closed = False
