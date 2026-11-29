@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.8.2",
+          "buildVersion": "196",
+          "date": "2026-11-29T10:13:37Z",
+          "localizedDescription": "Herdr 督工中心卡片摺疊階層、需求短標題摘要與時間標記",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.2/MacMiniAssistant.ipa",
+          "size": 5109104,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.8.1",
-          "buildVersion": "194",
-          "date": "2026-11-29T08:06:53Z",
-          "localizedDescription": "Herdr 督工卡片支援完整 Markdown 渲染與模型/思考強度/Context Token 膠囊列",
+          "buildVersion": "195",
+          "date": "2026-11-29T10:12:09Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.1/MacMiniAssistant.ipa",
-          "size": 5079534,
+          "size": 5109105,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.0/MacMiniAssistant.ipa",
           "size": 4919522,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.6.1",
-          "buildVersion": "179",
-          "date": "2026-11-25T03:19:59Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.6.1/MacMiniAssistant.ipa",
-          "size": 4915814,
           "minOSVersion": "17.0"
         }
       ]
