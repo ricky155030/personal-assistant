@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.8.4",
+          "buildVersion": "200",
+          "date": "2026-11-29T11:48:49Z",
+          "localizedDescription": "Herdr 督工卡片三段式排版、LLM 需求提煉與水平終端機",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.4/MacMiniAssistant.ipa",
+          "size": 5182855,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.8.3",
-          "buildVersion": "198",
-          "date": "2026-11-29T11:24:44Z",
-          "localizedDescription": "Herdr 督工中心多題決策分組勾選與合併送出",
+          "buildVersion": "199",
+          "date": "2026-11-29T11:47:32Z",
+          "localizedDescription": "Herdr 督工卡片三段式排版、LLM 需求提煉與水平終端機預檢",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.3/MacMiniAssistant.ipa",
-          "size": 5153406,
+          "size": 5182858,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "修復長對話 600 秒超時中斷：改用 3600 秒專用 SSE 連線與斷線自動接續進行中任務",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.2/MacMiniAssistant.ipa",
           "size": 4923725,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.7.1",
-          "buildVersion": "182",
-          "date": "2026-11-25T10:35:58Z",
-          "localizedDescription": "顯示 OMP 單輪思考深度與估算花費摘要",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.1/MacMiniAssistant.ipa",
-          "size": 4919522,
           "minOSVersion": "17.0"
         }
       ]
