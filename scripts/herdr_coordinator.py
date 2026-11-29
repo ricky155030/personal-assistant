@@ -1051,6 +1051,64 @@ def _compact_bullet_fallback(raw_clean: str, max_chars: int = 300) -> str:
         joined = joined[: max_chars - 3].rstrip() + "..."
     return joined
 
+
+def refine_task_requirement_for_action_queue(
+    workspace_label: str,
+    task_prompt: str,
+    timeout_sec: float = 15.0,
+) -> Dict[str, str]:
+    """
+    透過無狀態 `agy -p` 解析交辦需求，萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
+    失敗或超時時自動降級為本地精簡標題與條列摘要。
+    """
+    raw_clean = (task_prompt or "").strip()
+    fallback_title = summarize_task_title(raw_clean, max_len=28)
+    fallback_summary = _compact_bullet_fallback(raw_clean, max_chars=220)
+    fallback = {
+        "task_title": fallback_title,
+        "task_summary": fallback_summary,
+    }
+    if not raw_clean:
+        return fallback
+
+    agy_bin = get_agy_bin()
+    if not agy_bin:
+        return fallback
+
+    req_prompt = (
+        f"你是技術專案秘書。請從以下派發給專案「{workspace_label}」的原始任務需求中，"
+        "提煉一個精簡標題與條列化需求重點。嚴格輸出合法 JSON（勿加 markdown 圍欄）：\n"
+        '{"task_title": "精簡動作+目標短標題（18字內，繁體中文）", '
+        '"task_summary": "- 核心需求重點 1（25字內）\n- 核心需求重點 2（25字內）"}\n'
+        "規則：最多 3 點條列，每點 25 字內；只保留真正要做的需求，忽略客套語與系統指令。\n\n"
+        f"【原始交辦需求】\n{raw_clean[:1500]}"
+    )
+
+    try:
+        proc = subprocess.run(
+            [agy_bin, "-p", req_prompt],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+        raw_out = (proc.stdout or "").strip()
+        m = re.search(r"\{[\s\S]*\}", raw_out)
+        if m:
+            parsed = json.loads(m.group(0))
+            t_title = str(parsed.get("task_title") or "").strip()[:36]
+            t_summary = str(parsed.get("task_summary") or "").strip()[:280]
+            if t_title or t_summary:
+                return {
+                    "task_title": t_title or fallback_title,
+                    "task_summary": t_summary or fallback_summary,
+                }
+    except Exception as e:
+        print(f"[HerdrCoordinator] ℹ️ 需求標題精煉降級: {e}", file=sys.stderr)
+
+    return fallback
+
 def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
     """從交辦任務需求萃取出精簡單行短標題，供 iOS 督工卡片標頭顯示。"""
     raw = (task_prompt or "").strip()
@@ -1195,6 +1253,7 @@ def _push_pending_action(
     pane_id: str = "",
     ephemeral: Optional[bool] = None,
     cwd: str = "",
+    task_summary: str = "",
     watch_task_id: str = "",
     reject_reason: str = "",
     task_title: str = "",
@@ -1226,6 +1285,8 @@ def _push_pending_action(
     eff_task_title = (task_title or "").strip() or (summarize_task_title(task_prompt) if task_prompt else "")
     if eff_task_title:
         payload["task_title"] = eff_task_title
+    if task_summary:
+        payload["task_summary"] = task_summary
     if summary:
         payload["summary"] = summary
     if elapsed_seconds > 0:
@@ -1680,6 +1741,7 @@ def dispatch_task(
             print(f"[HerdrCoordinator] ⚠️ 啟動 TaskManager 守護進程失敗: {e}", file=sys.stderr)
             res["watch_task_error"] = str(e)
 
+        req_meta = refine_task_requirement_for_action_queue(workspace_label, prompt)
         ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
         _push_pending_action(
             agent=agent,
@@ -1688,6 +1750,8 @@ def dispatch_task(
             options=[],
             status="working",
             task_prompt=prompt,
+            task_title=req_meta["task_title"],
+            task_summary=req_meta["task_summary"],
             live_preview="已送出任務指令，等待工人回應...",
             max_retries=max_retries,
             pane_id=resolved_pane_id,

@@ -993,6 +993,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let status: String
     public let taskPrompt: String
     public let taskTitle: String
+    public let taskSummary: String
     public let summary: String
     public let elapsedSeconds: Int
     public let toolCount: Int
@@ -1093,6 +1094,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case status
         case taskPrompt = "task_prompt"
         case taskTitle = "task_title"
+        case taskSummary = "task_summary"
         case summary
         case elapsedSeconds = "elapsed_seconds"
         case toolCount = "tool_count"
@@ -1126,6 +1128,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "waiting_decision"
         self.taskPrompt = (try? c.decodeIfPresent(String.self, forKey: .taskPrompt)) ?? ""
         self.taskTitle = (try? c.decodeIfPresent(String.self, forKey: .taskTitle)) ?? ""
+        self.taskSummary = (try? c.decodeIfPresent(String.self, forKey: .taskSummary)) ?? ""
         self.summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? ""
         self.elapsedSeconds = (try? c.decodeIfPresent(Int.self, forKey: .elapsedSeconds)) ?? 0
         self.toolCount = (try? c.decodeIfPresent(Int.self, forKey: .toolCount)) ?? 0

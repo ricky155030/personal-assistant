@@ -228,6 +228,7 @@ class PendingActionCreateRequest(BaseModel):
     watch_task_id: str = ""
     reject_reason: str = ""
     task_title: str = ""
+    task_summary: str = ""
     session_id: str = ""
     model_name: str = ""
     thinking_level: str = ""
@@ -353,6 +354,7 @@ def _upsert_pending_action(
     watch_task_id: str = "",
     reject_reason: str = "",
     task_title: str = "",
+    task_summary: str = "",
     session_id: str = "",
     model_name: str = "",
     thinking_level: str = "",
@@ -391,13 +393,22 @@ def _upsert_pending_action(
             round_no += 1
 
         effective_task_prompt = clean_task_prompt or prev_task_prompt
+        prompt_changed = bool(clean_task_prompt and clean_task_prompt != prev_task_prompt)
         clean_task_title = (task_title or "").strip()
         if clean_task_title:
             effective_task_title = clean_task_title
-        elif clean_task_prompt and clean_task_prompt != prev_task_prompt:
+        elif prompt_changed:
             effective_task_title = _summarize_task_title(clean_task_prompt)
         else:
             effective_task_title = ((existing or {}).get("task_title") or "").strip() or _summarize_task_title(effective_task_prompt)
+
+        clean_task_summary = (task_summary or "").strip()
+        if clean_task_summary:
+            effective_task_summary = clean_task_summary
+        elif prompt_changed:
+            effective_task_summary = ""
+        else:
+            effective_task_summary = ((existing or {}).get("task_summary") or "").strip()
         effective_summary = (summary or "").strip()
         if not effective_summary and effective_status == "completed":
             effective_summary = question.strip()
@@ -417,6 +428,7 @@ def _upsert_pending_action(
             "status": effective_status,
             "task_prompt": effective_task_prompt,
             "task_title": effective_task_title,
+            "task_summary": effective_task_summary,
             "summary": effective_summary,
             "tool_count": int(tool_count if tool_count > 0 else ((existing or {}).get("tool_count") or 0 if effective_status != "working" else 0)),
             "tool_calls": [str(t).strip() for t in (tool_calls or []) if str(t).strip()] or ((existing or {}).get("tool_calls") or [] if effective_status != "working" else []),
@@ -2577,6 +2589,7 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["rounds"] = prev_rounds
                 updated_card["task_prompt"] = answer_text
                 updated_card["task_title"] = _summarize_task_title(answer_text)
+                updated_card["task_summary"] = ""
                 updated_card["question"] = "🔨 續派任務已送出，工人執行中..."
                 updated_card["summary"] = ""
                 updated_card["options"] = []

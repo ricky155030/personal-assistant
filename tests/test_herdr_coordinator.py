@@ -1024,3 +1024,48 @@ def test_parse_question_items_and_refine_multi_question(tmp_path):
             status="working",
         )
         assert working_card["question_items"] == []
+
+
+def test_refine_task_requirement_and_persist_summary(tmp_path):
+    import main as app_main
+    from scripts.herdr_coordinator import refine_task_requirement_for_action_queue
+
+    mock_proc = MagicMock(
+        returncode=0,
+        stdout=json.dumps({
+            "task_title": "重構 Dashboard 模型分線與佈局",
+            "task_summary": "- 正規化圖表模型分線，移除後綴\n- 精簡雙欄卡片版面佈局",
+        }),
+    )
+    with patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
+         patch("scripts.herdr_coordinator.subprocess.run", return_value=mock_proc):
+        req_meta = refine_task_requirement_for_action_queue(
+            "gemini-ai-gateway · omp",
+            "幫我重新檢視並重新設計 dashboard 我的 model 分線不需要後面有 retry 或 from medium 這種",
+        )
+
+    assert req_meta["task_title"] == "重構 Dashboard 模型分線與佈局"
+    assert "正規化圖表模型分線" in req_meta["task_summary"]
+
+    with patch.object(app_main.settings, "DATA_DIR", tmp_path):
+        card = app_main._upsert_pending_action(
+            agent="omp-req",
+            title="gemini-ai-gateway · omp",
+            question="執行中",
+            status="working",
+            task_prompt="原始長需求字串",
+            task_title=req_meta["task_title"],
+            task_summary=req_meta["task_summary"],
+        )
+        assert card["task_title"] == "重構 Dashboard 模型分線與佈局"
+        assert card["task_summary"] == req_meta["task_summary"]
+
+        # 後續狀態更新未帶 task_summary 時保留既有精煉結果
+        updated = app_main._upsert_pending_action(
+            agent="omp-req",
+            title="gemini-ai-gateway · omp",
+            question="✅ 完成",
+            status="completed",
+        )
+        assert updated["task_title"] == "重構 Dashboard 模型分線與佈局"
+        assert updated["task_summary"] == req_meta["task_summary"]

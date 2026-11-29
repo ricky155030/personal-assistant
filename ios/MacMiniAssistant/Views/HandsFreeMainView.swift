@@ -5289,306 +5289,343 @@ private struct PendingActionsSheetView: View {
              set: { customReplies[item.id] = $0 }
          )
         let primaryTitle = item.displayTaskTitle
-        let hasSeparateWorkspaceSubtitle = !item.title.isEmpty && item.title != primaryTitle
+        let workspaceSubtitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showWorkspaceSubtitle = !workspaceSubtitle.isEmpty && workspaceSubtitle != primaryTitle
         let timeLabel = item.formattedTimestamp
- 
-         return VStack(alignment: .leading, spacing: 10) {
-            // 1. 精簡標頭列（收合態主視覺：任務需求短標題 + 狀態膠囊 + 時間標記 + 副標專案視窗 + 收合態快捷操作）
-            HStack(alignment: .top, spacing: 8) {
-                Button(action: {
-                    toggleCardExpansion(item, isHistoryTab: isHistoryTab)
-                }) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Circle().fill(st.color).frame(width: 8, height: 8)
+        let shortModel = item.modelName.split(separator: "/").last.map(String.init) ?? item.modelName
+        let shortSid = String(item.sessionId.prefix(8))
+        let hasMetaPills = !shortModel.isEmpty || !item.thinkingLevel.isEmpty || item.contextTokens > 0 || !shortSid.isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // 1. 雙層標頭列（第 1 層：LLM 提煉任務短標題 + 操作按鈕；第 2 層：狀態膠囊 + 時間 + 專案視窗）
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Button(action: {
+                        toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                    }) {
+                        HStack(alignment: .top, spacing: 7) {
+                            Circle()
+                                .fill(st.color)
+                                .frame(width: 8, height: 8)
+                                .padding(.top, 5)
                             Text(primaryTitle)
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 14.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .lineLimit(isExpanded ? 2 : 1)
                                 .multilineTextAlignment(.leading)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
-                        HStack(spacing: 6) {
-                            Text(st.label)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(st.color)
-                                .padding(.horizontal, 7)
+                    if item.isWorking && !isHistoryTab {
+                        Button(action: {
+                            submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
+                        }) {
+                            Text("中止")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.red.opacity(0.95))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(Color.red.opacity(0.16)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusy)
+                    }
+
+                    Button(action: {
+                        submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
+                    }) {
+                        let archiveTitle = isHistoryTab
+                            ? "刪除"
+                            : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
+                        Text(archiveTitle)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(item.isCompleted && !isHistoryTab ? .cyan : .white.opacity(0.6))
+                            .padding(.horizontal, item.isCompleted && !isHistoryTab ? 8 : 5)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule().fill(item.isCompleted && !isHistoryTab ? Color.cyan.opacity(0.16) : Color.white.opacity(0.06))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+
+                    Button(action: {
+                        toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                    }) {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white.opacity(0.6))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.white.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: {
+                    toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                }) {
+                    HStack(spacing: 6) {
+                        Text(st.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(st.color)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(st.color.opacity(0.16)))
+
+                        if item.roundNo > 1 {
+                            Text("第 \(item.roundNo) 輪")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.cyan)
+                                .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Capsule().fill(st.color.opacity(0.15)))
+                                .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                        }
 
-                            if item.roundNo > 1 {
-                                Text("第 \(item.roundNo) 輪")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(.cyan)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                        if !timeLabel.isEmpty {
+                            HStack(spacing: 3) {
+                                Image(systemName: "clock")
+                                    .font(.system(size: 9.5))
+                                Text(timeLabel)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             }
+                            .foregroundColor(.white.opacity(0.6))
+                        }
 
-                            if !timeLabel.isEmpty {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "clock")
-                                        .font(.system(size: 9.5))
-                                    Text(timeLabel)
-                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                }
-                                .foregroundColor(.white.opacity(0.55))
-                            }
-
-                            if hasSeparateWorkspaceSubtitle {
-                                Text("· \(item.title)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(.white.opacity(0.48))
-                                    .lineLimit(1)
-                            }
+                        if showWorkspaceSubtitle {
+                            Text("· \(workspaceSubtitle)")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.white.opacity(0.5))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
- 
-                 if item.isWorking && !isHistoryTab {
-                     Button(action: {
-                         submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
-                     }) {
-                         Text("⏹️ 中止")
-                             .font(.system(size: 11, weight: .semibold))
-                             .foregroundColor(.red.opacity(0.95))
-                             .padding(.horizontal, 8)
-                             .padding(.vertical, 4)
-                             .background(Capsule().fill(Color.red.opacity(0.16)))
-                     }
-                     .buttonStyle(.plain)
-                     .disabled(isBusy)
-                 }
- 
-                 Button(action: {
-                     submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
-                 }) {
-                     let archiveTitle = isHistoryTab
-                         ? "刪除"
-                         : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
-                     Text(archiveTitle)
-                         .font(.system(size: 11.5, weight: .semibold))
-                         .foregroundColor(item.isCompleted && !isHistoryTab ? .cyan : .white.opacity(0.55))
-                         .padding(.horizontal, item.isCompleted && !isHistoryTab ? 8 : 4)
-                         .padding(.vertical, item.isCompleted && !isHistoryTab ? 4 : 2)
-                         .background(
-                             Capsule().fill(item.isCompleted && !isHistoryTab ? Color.cyan.opacity(0.16) : Color.clear)
-                         )
-                 }
-                 .buttonStyle(.plain)
-                 .disabled(isBusy)
+            }
 
-                Button(action: {
-                    toggleCardExpansion(item, isHistoryTab: isHistoryTab)
-                }) {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white.opacity(0.55))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.07)))
-                }
-                .buttonStyle(.plain)
-             }
- 
-            if isExpanded {
-                // 1.5 模型 / 思考強度 / Context Token / 短 Session ID 膠囊資訊列
-                let shortModel = item.modelName.split(separator: "/").last.map(String.init) ?? item.modelName
-                let shortSid = String(item.sessionId.prefix(8))
-                let hasMetaPills = !shortModel.isEmpty || !item.thinkingLevel.isEmpty || item.contextTokens > 0 || !shortSid.isEmpty
-                if hasMetaPills {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            if !shortModel.isEmpty {
-                                Label(shortModel, systemImage: "cpu")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.purple.opacity(0.95))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.purple.opacity(0.16)))
-                            }
-                            if !item.thinkingLevel.isEmpty {
-                                Label(item.thinkingLevel, systemImage: "brain.head.profile")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.orange.opacity(0.95))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.orange.opacity(0.16)))
-                            }
-                            if item.contextTokens > 0 {
-                                let tokText = item.contextTokens >= 1000
-                                    ? String(format: "%.1fk tok", Double(item.contextTokens) / 1000.0)
-                                    : "\(item.contextTokens) tok"
-                                Label(tokText, systemImage: "gauge.with.dots.needle.33percent")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.cyan.opacity(0.95))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.15)))
-                            }
-                            if !shortSid.isEmpty {
-                                Label("#\(shortSid)", systemImage: "number")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.72))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.white.opacity(0.09)))
-                            }
+            // 1.5 模型 / 思考強度 / Token / Session ID 自動換行規格膠囊列（防截斷）
+            if hasMetaPills {
+                let tokText = item.contextTokens >= 1000
+                    ? String(format: "%.1fk tok", Double(item.contextTokens) / 1000.0)
+                    : "\(item.contextTokens) tok"
+                let metaBadges: [(id: String, icon: String, text: String, color: Color, mono: Bool)] = [
+                    !shortModel.isEmpty ? ("model", "cpu", shortModel, .purple, false) : nil,
+                    !item.thinkingLevel.isEmpty ? ("think", "brain.head.profile", item.thinkingLevel, .orange, false) : nil,
+                    item.contextTokens > 0 ? ("tok", "gauge.with.dots.needle.33percent", tokText, .cyan, true) : nil,
+                    (isExpanded && !shortSid.isEmpty) ? ("sid", "number", "#\(shortSid)", .white, true) : nil
+                ].compactMap { $0 }
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        ForEach(metaBadges, id: \.id) { b in
+                            Label(b.text, systemImage: b.icon)
+                                .font(.system(size: 10.5, weight: .semibold, design: b.mono ? .monospaced : .default))
+                                .foregroundColor(b.color.opacity(0.95))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(b.color.opacity(0.15)))
                         }
                     }
-                }
-
-                // 2. 前幾輪歷史紀錄摺疊區（多輪蓋樓）
-                VStack(alignment: .leading, spacing: 6) {
-                    Button(action: {
-                        if showRounds {
-                            expandedRounds.remove(item.id)
-                        } else {
-                            expandedRounds.insert(item.id)
-                        }
-                    }) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
-                            Image(systemName: showRounds ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 10, weight: .bold))
-                            Text("📂 查看前 \(item.rounds.count) 輪派工與驗收紀錄")
-                                .font(.system(size: 12, weight: .semibold))
-                            Spacer()
+                            ForEach(Array(metaBadges.prefix(2)), id: \.id) { b in
+                                Label(b.text, systemImage: b.icon)
+                                    .font(.system(size: 10.5, weight: .semibold, design: b.mono ? .monospaced : .default))
+                                    .foregroundColor(b.color.opacity(0.95))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(b.color.opacity(0.15)))
+                            }
                         }
-                        .foregroundColor(.cyan.opacity(0.88))
-                    }
-                    .buttonStyle(.plain)
-
-                    if showRounds {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(item.rounds, id: \.roundNo) { r in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("第 \(r.roundNo) 輪 · \(r.taskPrompt)")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundColor(.white.opacity(0.88))
-                                        .textSelection(.enabled)
-                                    if !r.summary.isEmpty {
-                                        MarkdownMessageView(content: r.summary)
-                                    }
+                        if metaBadges.count > 2 {
+                            HStack(spacing: 5) {
+                                ForEach(Array(metaBadges.dropFirst(2)), id: \.id) { b in
+                                    Label(b.text, systemImage: b.icon)
+                                        .font(.system(size: 10.5, weight: .semibold, design: b.mono ? .monospaced : .default))
+                                        .foregroundColor(b.color.opacity(0.95))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(Capsule().fill(b.color.opacity(0.15)))
                                 }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color.white.opacity(0.05))
-                                )
                             }
                         }
                     }
                 }
             }
 
-            // 3. 本輪交辦任務需求
-            if !item.taskPrompt.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Text("📋 交辦：")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.6))
-                    Text(item.taskPrompt)
+            if isExpanded {
+                // 2. 前幾輪歷史紀錄摺疊區（多輪蓋樓）
+                if !item.rounds.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(action: {
+                            if showRounds {
+                                expandedRounds.remove(item.id)
+                            } else {
+                                expandedRounds.insert(item.id)
+                            }
+                        }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: showRounds ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("📂 查看前 \(item.rounds.count) 輪派工與驗收紀錄")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Spacer()
+                            }
+                            .foregroundColor(.cyan.opacity(0.88))
+                        }
+                        .buttonStyle(.plain)
+
+                        if showRounds {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(item.rounds, id: \.roundNo) { r in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("第 \(r.roundNo) 輪 · \(r.taskPrompt)")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(.white.opacity(0.88))
+                                            .textSelection(.enabled)
+                                        if !r.summary.isEmpty {
+                                            MarkdownMessageView(content: r.summary)
+                                        }
+                                    }
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.white.opacity(0.05))
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. 三段式區塊 A：📋 需求（優先顯示 LLM 解析精煉後的需求重點）
+                let requirementBody = item.taskSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? item.taskPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : item.taskSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !requirementBody.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("📋 需求")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(Color(red: 0.58, green: 0.77, blue: 0.99))
+                        MarkdownMessageView(content: requirementBody)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.045))
+                    )
+                }
+
+                // 4. 三段式區塊 B：⏳ 進度（移除冗雜工具流水帳，僅保留高價值階段動態與打回資訊）
+                let progressText: String = {
+                    if item.isRetrying && !item.rejectReason.isEmpty {
+                        return "⚠️ 品管打回第 \(item.retryCount)/\(item.maxRetries) 次重修：\(item.rejectReason)"
+                    }
+                    if item.isWorking {
+                        let preview = item.livePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return preview.isEmpty ? "工人正在執行任務中..." : preview
+                    }
+                    if item.elapsedSeconds > 0 {
+                        let mins = item.elapsedSeconds / 60
+                        let secs = item.elapsedSeconds % 60
+                        let durStr = mins > 0 ? "\(mins)m \(secs)s" : "\(secs)s"
+                        return item.isWaitingDecision
+                            ? "已執行 \(durStr)，暫停等待主人決策拍板"
+                            : "已完成驗收（總耗時 \(durStr)）"
+                    }
+                    return item.isWaitingDecision ? "暫停等待主人決策拍板" : "已完成驗收"
+                }()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("⏳ 進度")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(item.isRetrying ? .yellow : Color(red: 0.43, green: 0.91, blue: 0.72))
+                    Text(progressText)
                         .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.82))
-                        .lineLimit(3)
+                        .foregroundColor(item.isRetrying ? .yellow.opacity(0.95) : .white.opacity(0.84))
                         .textSelection(.enabled)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.05))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(item.isRetrying ? Color.yellow.opacity(0.11) : Color.white.opacity(0.045))
                 )
-            }
 
-            // 3.5 品管打回原因（重修時醒目呈現）
-            if item.isRetrying && !item.rejectReason.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Text("⚠️ 打回原因：")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(.yellow)
-                    Text(item.rejectReason)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.yellow.opacity(0.92))
-                        .textSelection(.enabled)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.yellow.opacity(0.12))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.yellow.opacity(0.32), lineWidth: 1)
-                        )
+                // 5. 三段式區塊 C：✅ 結果（待決策問題 / 完工結構化摘要 / 執行中可橫向滑動終端機）
+                let rawResultBody = (item.isCompleted || isHistoryTab) && !item.summary.isEmpty ? item.summary : item.question
+                let isPlaceholderQuestion = item.isWorking && (
+                    rawResultBody.hasPrefix("🔨") || rawResultBody.hasPrefix("🔁") || rawResultBody == "工人正在執行任務..."
                 )
-            }
-            if item.toolCount > 0 || !item.toolCalls.isEmpty || (!item.livePreview.isEmpty && item.isWorking) {
-                VStack(alignment: .leading, spacing: 5) {
-                    if item.toolCount > 0 || !item.toolCalls.isEmpty {
-                        let chain = item.toolCalls.suffix(5).joined(separator: " ➔ ")
-                        Text("🔧 已呼叫 \(max(item.toolCount, item.toolCalls.count)) 次工具\(chain.isEmpty ? "" : "：\(chain)")")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(.green.opacity(0.9))
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-                    }
-                    if !item.livePreview.isEmpty && item.isWorking {
-                        Text("💬 \(item.livePreview)")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.75))
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
+                let resultBody = isPlaceholderQuestion ? "" : rawResultBody
 
-            // 5. 主要內容（待決策問題 / 完工結構化摘要 / 執行中狀態）
-            let displayBody = (item.isCompleted || isHistoryTab) && !item.summary.isEmpty ? item.summary : item.question
-            if !displayBody.isEmpty {
-                MarkdownMessageView(content: displayBody)
-            }
-
-            // 6. 可展開的即時終端機畫面預覽
-            if !item.terminalTail.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button(action: {
-                        if showTerminal {
-                            expandedTerminals.remove(item.id)
-                        } else {
-                            expandedTerminals.insert(item.id)
+                if !resultBody.isEmpty || !item.terminalTail.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("✅ 結果")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(Color(red: 0.99, green: 0.83, blue: 0.30))
+                            Spacer()
+                            if !item.terminalTail.isEmpty {
+                                Button(action: {
+                                    if showTerminal {
+                                        expandedTerminals.remove(item.id)
+                                    } else {
+                                        expandedTerminals.insert(item.id)
+                                    }
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "terminal.fill")
+                                            .font(.system(size: 10.5))
+                                        Text(showTerminal ? "收合終端機" : "終端機實況")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .foregroundColor(.cyan.opacity(0.85))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "terminal.fill")
-                                .font(.system(size: 11))
-                            Text(showTerminal ? "收合終端機實況" : "展開終端機實況")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundColor(.white.opacity(0.65))
-                    }
-                    .buttonStyle(.plain)
 
-                    if showTerminal {
-                        Text(item.terminalTail)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(Color(red: 0.65, green: 0.95, blue: 0.72))
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        if !resultBody.isEmpty {
+                            MarkdownMessageView(content: resultBody)
+                        }
+
+                        if showTerminal && !item.terminalTail.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: true) {
+                                Text(item.terminalTail)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(Color(red: 0.65, green: 0.95, blue: 0.72))
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(10)
+                                    .textSelection(.enabled)
+                            }
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.black.opacity(0.6))
+                                    .fill(Color.black.opacity(0.68))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                                    )
                             )
+                        }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.045))
+                    )
                 }
             }
-
             // 7. 待決策選項按鈕（支援多題分組勾選合併送出，或單題一鍵直出）
             if item.isWaitingDecision && !isHistoryTab {
                 if item.questionItems.count >= 2 {
