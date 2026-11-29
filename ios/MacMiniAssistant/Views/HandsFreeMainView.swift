@@ -188,11 +188,7 @@ struct HandsFreeMainView: View {
     @State private var showAttachmentSheet: Bool = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var quotedMessage: ChatMessage? = nil
-    @State private var herdrAgents: [HerdrAgentInfo] = []
     @State private var herdrProjects: [HerdrProjectInfo] = []
-    @State private var selectedSpawnProject: HerdrProjectInfo? = nil
-    @State private var isSpawningHerdrTask: Bool = false
-    @State private var herdrSpawnError: String? = nil
     @State private var showMentionPicker: Bool = false
     @State private var mentionQuery: String = ""
     @State private var isLoadingHerdrAgents: Bool = false
@@ -2089,75 +2085,6 @@ struct HandsFreeMainView: View {
                         .fill(Color(red: 0.13, green: 0.15, blue: 0.20))
                 )
             }
-            if let spawnProj = selectedSpawnProject {
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.horizontal.circle.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.cyan)
-                    Text("直派新 OMP · \(spawnProj.name)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text("結案自動關窗")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.cyan.opacity(0.9))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                    Spacer(minLength: 4)
-                    if isSpawningHerdrTask {
-                        ProgressView()
-                            .scaleEffect(0.72)
-                            .tint(.cyan)
-                    } else {
-                        Button(action: {
-                            selectedSpawnProject = nil
-                            herdrSpawnError = nil
-                        }) {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 15))
-                                .foregroundColor(.white.opacity(0.6))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.cyan.opacity(0.14))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.cyan.opacity(0.38), lineWidth: 1)
-                        )
-                )
-            }
-
-            if let spawnErr = herdrSpawnError, !spawnErr.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.orange)
-                    Text(spawnErr)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.orange.opacity(0.95))
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
-                    Button(action: { herdrSpawnError = nil }) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white.opacity(0.6))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.orange.opacity(0.14))
-                )
-            }
-
             if showMentionPicker {
                 herdrMentionPickerOverlay
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -2265,36 +2192,10 @@ struct HandsFreeMainView: View {
                         || coordinator.pendingImageData != nil
                         || !coordinator.pendingFiles.isEmpty
                         || coordinator.pendingLocationLabel != nil {
-                        // 有文字或已附加照片時：顯示藍色 ↑ 送出按鈕（若已選定直派專案，則直派新 OMP 子代理）
+                        // 有文字或已附加照片時：顯示藍色 ↑ 送出按鈕（若輸入框含 @已知專案，自動夾帶專案路徑與派工討論標記送交主大腦）
                         Button(action: {
                             haptic.impactOccurred()
                             isInputFocused = false
-                            if let spawnProj = selectedSpawnProject {
-                                let promptText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !promptText.isEmpty, !isSpawningHerdrTask else { return }
-                                isSpawningHerdrTask = true
-                                herdrSpawnError = nil
-                                Task {
-                                    let (ok, _, updatedActions, updatedHistory, errMsg) = await MacMiniAPIClient.shared.spawnHerdrDispatch(
-                                        cwd: spawnProj.cwd,
-                                        prompt: promptText,
-                                        kind: "omp"
-                                    )
-                                    await MainActor.run {
-                                        self.isSpawningHerdrTask = false
-                                        if ok {
-                                            self.pendingActions = updatedActions
-                                            self.herdrHistoryActions = updatedHistory
-                                            self.coordinator.textInput = ""
-                                            self.selectedSpawnProject = nil
-                                            self.showPendingActionsSheet = true
-                                        } else {
-                                            self.herdrSpawnError = errMsg ?? "開新子代理派工失敗"
-                                        }
-                                    }
-                                }
-                                return
-                            }
                             if let quoted = quotedMessage {
                                 let snippet = quoted.content
                                     .replacingOccurrences(of: "\n", with: " ")
@@ -2302,31 +2203,28 @@ struct HandsFreeMainView: View {
                                 let truncated = snippet.count > 160 ? String(snippet.prefix(160)) + "..." : snippet
                                 let roleLabel = quoted.role == .user ? "我先前提問" : "助理先前回覆"
                                 let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                coordinator.textInput = "【引用\(roleLabel)：「\(truncated)」】\n\(userText)"
+                                coordinator.textInput = "【引用\(roleLabel)：『\(truncated)』】\n\(userText)"
                                 quotedMessage = nil
+                            }
+                            let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let mentionedProjects = matchedHerdrProjects(in: userText)
+                            if !mentionedProjects.isEmpty {
+                                let projLines = mentionedProjects.map { "@\($0.name)（目錄：\($0.cwd)）" }.joined(separator: "、")
+                                let header = "【指定派工專案：\(projLines)｜主人透過 @ 指定此專案準備派工，請先與主人討論確認需求與驗收標準，待確認後再由主大腦透過 herdr_coordinator.py 派工】"
+                                coordinator.textInput = userText.isEmpty ? header : "\(header)\n\(userText)"
                             }
                             coordinator.sendTextMessage()
                         }) {
                             Circle()
-                                .fill(selectedSpawnProject != nil ? Color.cyan : Color(red: 0.20, green: 0.45, blue: 0.95))
+                                .fill(Color(red: 0.20, green: 0.45, blue: 0.95))
                                 .frame(width: 44, height: 44)
                                 .overlay(
-                                    Group {
-                                        if isSpawningHerdrTask {
-                                            ProgressView()
-                                                .tint(.white)
-                                                .scaleEffect(0.85)
-                                        } else {
-                                            Image(systemName: selectedSpawnProject != nil ? "bolt.fill" : "arrow.up")
-                                                .font(.system(size: 18, weight: .bold))
-                                                .foregroundColor(.white)
-                                        }
-                                    }
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 18, weight: .bold))
+                                        .foregroundColor(.white)
                                 )
                         }
-                        .disabled(isSpawningHerdrTask)
-                        .accessibilityLabel(selectedSpawnProject != nil ? "直派新 OMP 子代理" : "送出訊息")
-                    } else {
+                        .accessibilityLabel("送出訊息")
                         // 按鈕 2：((|)) Gemini Live 即時連續語音對談按鈕
                         Button(action: {
                             haptic.impactOccurred()
@@ -2374,18 +2272,17 @@ struct HandsFreeMainView: View {
         .animation(.easeOut(duration: 0.18), value: showMentionPicker)
     }
 
-    // MARK: - @ Herdr 專案直派與既有 Agent 浮動選單
+    // MARK: - @ 已知專案協作選單（僅選取已知專案並帶入 @專案名稱 文字，送交主大腦討論確認後派工）
     private var herdrMentionPickerOverlay: some View {
-        let agentItems = filteredHerdrAgents
         let projectItems = filteredHerdrProjects
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Image(systemName: "terminal.fill")
-                    .font(.system(size: 11, weight: .bold))
+                Image(systemName: "folder.fill.badge.person.crop")
+                    .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(.cyan)
-                Text("直派新 OMP 專案 / 指定線上視窗")
+                Text("選擇專案（帶入 @專案 與主大腦討論派工）")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(.white.opacity(0.88))
                 Spacer()
                 if isLoadingHerdrAgents {
                     ProgressView()
@@ -2402,127 +2299,67 @@ struct HandsFreeMainView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
 
-            if projectItems.isEmpty && agentItems.isEmpty && !isLoadingHerdrAgents {
-                Text(herdrProjects.isEmpty && herdrAgents.isEmpty ? "目前沒有可用的專案或線上 Herdr Agent" : "找不到符合「@\(mentionQuery)」的專案或 Agent")
+            if projectItems.isEmpty && !isLoadingHerdrAgents {
+                Text(herdrProjects.isEmpty ? "目前 Workspace 沒有可用的已知專案" : "找不到符合「@\(mentionQuery)」的專案")
                     .font(.system(size: 12.5))
                     .foregroundColor(.white.opacity(0.55))
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 12)
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !projectItems.isEmpty {
-                            Text("🚀 開新 OMP 子代理直派（結案自動關窗）")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(.cyan.opacity(0.88))
-                                .padding(.horizontal, 4)
-                                .padding(.top, 2)
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(projectItems) { project in
+                            Button(action: {
+                                haptic.impactOccurred()
+                                applyProjectSpawnSelection(project)
+                            }) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.cyan)
+                                        .frame(width: 18)
 
-                            ForEach(projectItems) { project in
-                                Button(action: {
-                                    haptic.impactOccurred()
-                                    applyProjectSpawnSelection(project)
-                                }) {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "plus.rectangle.on.folder.fill")
-                                            .font(.system(size: 13))
-                                            .foregroundColor(.cyan)
-                                            .frame(width: 18)
-
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(project.name)
-                                                .font(.system(size: 13.5, weight: .bold))
-                                                .foregroundColor(.white)
-                                            Text(project.hasAgentsMd ? "自動載入專案 Skills / AGENTS.md · 全新 OMP" : "於該目錄開新 Herdr 分頁 · 全新 OMP")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(.white.opacity(0.62))
-                                                .lineLimit(1)
-                                        }
-
-                                        Spacer()
-
-                                        Text("直派")
-                                            .font(.system(size: 10.5, weight: .bold))
-                                            .foregroundColor(.cyan)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 3)
-                                            .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        Text("@\(project.name)")
+                                            .font(.system(size: 13.5, weight: .bold))
+                                            .foregroundColor(.white)
+                                        Text(project.hasAgentsMd ? "已知專案 · 含 AGENTS.md 規範" : "已知專案 · Workspace 目錄")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(.white.opacity(0.58))
+                                            .lineLimit(1)
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(Color.cyan.opacity(0.08))
-                                    )
+
+                                    Spacer()
+
+                                    Text("討論派工")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                        .foregroundColor(.cyan)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
                                 }
-                                .buttonStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(Color.cyan.opacity(0.08))
+                                )
                             }
-                        }
-
-                        if !agentItems.isEmpty {
-                            Text("🖥️ 沿用既有線上 Herdr 視窗")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(.white.opacity(0.55))
-                                .padding(.horizontal, 4)
-                                .padding(.top, projectItems.isEmpty ? 2 : 4)
-
-                            ForEach(agentItems) { agent in
-                                Button(action: {
-                                    haptic.impactOccurred()
-                                    applyMentionSelection(agent)
-                                }) {
-                                    HStack(spacing: 10) {
-                                        Circle()
-                                            .fill(agent.status == "idle" ? Color.green : Color.orange)
-                                            .frame(width: 8, height: 8)
-
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text("@\(agent.project)")
-                                                    .font(.system(size: 13.5, weight: .bold))
-                                                    .foregroundColor(.white)
-                                                if !agent.name.isEmpty && agent.name != agent.project {
-                                                    Text("(\(agent.name))")
-                                                        .font(.system(size: 11.5))
-                                                        .foregroundColor(.white.opacity(0.6))
-                                                }
-                                            }
-                                            let modelTag = (agent.model?.isEmpty == false) ? " · \(agent.model!)" : ""
-                                            Text("\(agent.engine.uppercased())\(modelTag) · \(agent.status == "idle" ? "閒置待機" : agent.status)")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(.white.opacity(0.62))
-                                                .lineLimit(1)
-                                        }
-
-                                        Spacer()
-
-                                        Image(systemName: "arrow.up.left")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundColor(.cyan.opacity(0.85))
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(Color.white.opacity(0.06))
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
                 }
-                .frame(maxHeight: 240)
+                .frame(maxHeight: 380)
             }
         }
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(red: 0.11, green: 0.14, blue: 0.21).opacity(0.96))
+                .fill(Color(red: 0.11, green: 0.14, blue: 0.21).opacity(0.97))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .stroke(Color.cyan.opacity(0.32), lineWidth: 1)
@@ -2531,21 +2368,28 @@ struct HandsFreeMainView: View {
         )
     }
 
-    private var filteredHerdrAgents: [HerdrAgentInfo] {
-        let q = mentionQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return herdrAgents }
-        return herdrAgents.filter {
-            $0.project.lowercased().contains(q)
-                || $0.name.lowercased().contains(q)
-                || $0.engine.lowercased().contains(q)
-        }
-    }
-
     private var filteredHerdrProjects: [HerdrProjectInfo] {
         let q = mentionQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return herdrProjects }
         return herdrProjects.filter {
             $0.name.lowercased().contains(q)
+        }
+    }
+
+    private func matchedHerdrProjects(in text: String) -> [HerdrProjectInfo] {
+        guard !herdrProjects.isEmpty else { return [] }
+        let lower = text.lowercased()
+        return herdrProjects.filter { proj in
+            let token = "@\(proj.name.lowercased())"
+            guard let range = lower.range(of: token) else { return false }
+            let afterOk = range.upperBound == lower.endIndex
+                || lower[range.upperBound].isWhitespace
+                || lower[range.upperBound].isNewline
+                || "，。、！？：；,.!?:;)）]" .contains(lower[range.upperBound])
+            let beforeOk = range.lowerBound == lower.startIndex
+                || lower[lower.index(before: range.lowerBound)].isWhitespace
+                || lower[lower.index(before: range.lowerBound)].isNewline
+            return beforeOk && afterOk
         }
     }
 
@@ -2566,40 +2410,24 @@ struct HandsFreeMainView: View {
     private func refreshHerdrAgentsForMention() {
         isLoadingHerdrAgents = true
         Task {
-            async let agentsTask = MacMiniAPIClient.shared.fetchHerdrAgents()
-            async let projectsTask = MacMiniAPIClient.shared.fetchHerdrProjects()
-            let (fetchedAgents, fetchedProjects) = await (agentsTask, projectsTask)
+            let fetchedProjects = await MacMiniAPIClient.shared.fetchHerdrProjects()
             await MainActor.run {
-                self.herdrAgents = fetchedAgents
                 self.herdrProjects = fetchedProjects
                 self.isLoadingHerdrAgents = false
             }
         }
     }
 
-    private func applyMentionSelection(_ agent: HerdrAgentInfo) {
-        selectedSpawnProject = nil
-        herdrSpawnError = nil
-        if let (range, _) = activeMentionToken(in: coordinator.textInput) {
-            coordinator.textInput.replaceSubrange(range, with: "@\(agent.project) ")
-        } else {
-            coordinator.textInput += "@\(agent.project) "
-        }
-        showMentionPicker = false
-        mentionQuery = ""
-    }
-
     private func applyProjectSpawnSelection(_ project: HerdrProjectInfo) {
-        selectedSpawnProject = project
-        herdrSpawnError = nil
         if let (range, _) = activeMentionToken(in: coordinator.textInput) {
-            coordinator.textInput.replaceSubrange(range, with: "")
+            coordinator.textInput.replaceSubrange(range, with: "@\(project.name) ")
+        } else {
+            coordinator.textInput += "@\(project.name) "
         }
         showMentionPicker = false
         mentionQuery = ""
         isInputFocused = true
     }
-
     // MARK: - Gemini Live 浮動聲波狀態列 (支援點擊打斷、立即送出、暫停麥克風)
     private var liveVoiceFloatingBar: some View {
         HStack(spacing: 12) {

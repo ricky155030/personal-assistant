@@ -31,6 +31,19 @@ def test_clean_history_query_strips_expanded_file_preview():
     assert cleaned == "整理這份投資報告並告訴我值得投資的產業\n\n📎 Report_2026Q4.pdf"
 
 
+
+def test_clean_history_query_strips_project_collaboration_header():
+    from agent import build_ios_voice_query
+    from brain_engine import clean_query_for_history
+    raw = (
+        "【指定派工專案：@demo-proj（目錄：/tmp/demo-proj）｜主人透過 @ 指定此專案準備派工，請先與主人討論確認需求與驗收標準，待確認後再由主大腦透過 herdr_coordinator.py 派工】\n"
+        "@demo-proj 幫我重構登入流程"
+    )
+    assert main._clean_history_query(raw) == "@demo-proj 幫我重構登入流程"
+    assert clean_query_for_history(raw) == "@demo-proj 幫我重構登入流程"
+    wrapped = build_ios_voice_query(f"【回覆長度約束：細節模式】重點。\n\n{raw}")
+    assert main._clean_history_query(wrapped) == "@demo-proj 幫我重構登入流程"
+    assert clean_query_for_history(wrapped) == "@demo-proj 幫我重構登入流程"
 def test_tts_sanitizes_markdown_file_links():
     import sys
     from unittest.mock import MagicMock

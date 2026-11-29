@@ -1405,17 +1405,23 @@ def _clean_history_query(raw_query: str) -> str:
                 return f"已決策（{title_match.group(1).strip()}）：{ans_text}"
             return f"已決策：{ans_text}"
 
+    if q.startswith("【指定派工專案：") and "】" in q:
+        q = q.split("】", 1)[1].lstrip()
+
     prefix_markers = (
         "[來源管道:",
         "[跨大腦記憶交接提要",
         "【語音輸出嚴格規範】",
         "【回覆長度約束",
+        "【指定派工專案：",
     )
     if any(marker in q for marker in prefix_markers):
         parts = q.split("\n\n")
         while len(parts) > 1 and any(marker in parts[0] for marker in prefix_markers):
             parts.pop(0)
         q = "\n\n".join(parts).strip()
+        if q.startswith("【指定派工專案：") and "】" in q:
+            q = q.split("】", 1)[1].lstrip()
 
     # 若包含由上傳檔案展開的「📎 檔案：<檔名>（本機路徑：...）」與全文預覽，僅保留精簡的「📎 <檔名>」標籤
     file_marker = "📎 檔案："

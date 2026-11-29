@@ -20,17 +20,23 @@ def clean_query_for_history(raw_query: str) -> str:
     handoff_end = "[交接結束，以下為主人本次新訊息]"
     if handoff_end in q:
         q = q.split(handoff_end, 1)[1].strip()
+    if q.startswith("【指定派工專案：") and "】" in q:
+        q = q.split("】", 1)[1].lstrip()
+
     markers = (
         "[跨大腦記憶交接提要",
         "[來源管道:",
         "【語音輸出嚴格規範】",
         "【回覆長度約束",
+        "【指定派工專案：",
     )
     if any(m in q for m in markers):
         parts = q.split("\n\n")
         while len(parts) > 1 and any(m in parts[0] for m in markers):
             parts.pop(0)
         q = "\n\n".join(parts).strip()
+        if q.startswith("【指定派工專案：") and "】" in q:
+            q = q.split("】", 1)[1].lstrip()
     return q
 
 
