@@ -109,6 +109,21 @@ def get_herdr_bin() -> str:
     return "herdr"
 
 
+def get_agy_bin() -> Optional[str]:
+    """解析 agy 執行檔路徑，優先使用 PATH 與 ~/.local/bin/agy。"""
+    bin_path = shutil.which("agy")
+    if bin_path:
+        return bin_path
+    for candidate in [
+        Path(os.path.expanduser("~/.local/bin/agy")),
+        Path("/usr/local/bin/agy"),
+        Path("/opt/homebrew/bin/agy"),
+    ]:
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def run_herdr_cmd(cmd_args: List[str], timeout: float = 30.0) -> subprocess.CompletedProcess:
     """執行 herdr CLI 指令封裝"""
     herdr_bin = get_herdr_bin()
@@ -483,6 +498,116 @@ def resolve_session_log_path(agent_info: Optional[Dict[str, Any]]) -> Tuple[str,
         return (agent_kind or "omp", p if p.exists() else None)
 
     return (agent_kind, None)
+
+
+def extract_session_context_metadata(
+    agent: str = "",
+    agent_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """從 agent_info 與底層 OMP/AGY JSONL 日誌解析 session_id、model_name、thinking_level 與 context_tokens。"""
+    info = agent_info if agent_info is not None else (get_herdr_agent(agent) if agent else None)
+    session_id = ""
+    model_name = ""
+    thinking_level = ""
+    context_tokens = 0
+
+    if isinstance(info, dict):
+        session_obj = info.get("agent_session") or {}
+        if isinstance(session_obj, dict):
+            raw_val = str(session_obj.get("value") or "").strip()
+            if raw_val:
+                p = Path(raw_val)
+                stem = p.stem if p.suffix == ".jsonl" else raw_val
+                if "_" in stem and len(stem.split("_", 1)[-1]) >= 6:
+                    session_id = stem.split("_", 1)[-1]
+                else:
+                    session_id = stem
+        model_name = str(info.get("model") or info.get("model_name") or "").strip()
+        thinking_level = str(info.get("thinking") or info.get("thinking_level") or "").strip()
+
+    agent_kind, log_path = resolve_session_log_path(info)
+    if log_path and log_path.exists():
+        last_total_tokens = 0
+        total_chars = 0
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    rec_type = str(data.get("type") or "")
+                    if rec_type == "session" and data.get("id"):
+                        session_id = str(data["id"]).strip()
+                    elif rec_type == "model_change":
+                        prov = str(data.get("provider") or "").strip()
+                        mid = str(data.get("modelId") or data.get("model") or "").strip()
+                        if mid:
+                            model_name = f"{prov}/{mid}" if prov and "/" not in mid else mid
+                    elif rec_type == "thinking_level_change":
+                        tl = str(data.get("thinkingLevel") or data.get("thinking_level") or data.get("level") or "").strip()
+                        if tl:
+                            thinking_level = tl
+                    elif rec_type == "message":
+                        msg = data.get("message")
+                        if isinstance(msg, dict):
+                            if msg.get("model") and not model_name:
+                                prov = str(msg.get("provider") or "").strip()
+                                mid = str(msg.get("model") or "").strip()
+                                model_name = f"{prov}/{mid}" if prov and "/" not in mid else mid
+                            usage = msg.get("usage")
+                            if isinstance(usage, dict):
+                                tt = usage.get("totalTokens") or usage.get("total_tokens") or 0
+                                try:
+                                    tt_int = int(tt)
+                                    if tt_int > 0:
+                                        last_total_tokens = tt_int
+                                except Exception:
+                                    pass
+                            content = msg.get("content")
+                            if isinstance(content, str):
+                                total_chars += len(content)
+                            elif isinstance(content, list):
+                                for blk in content:
+                                    if isinstance(blk, dict):
+                                        total_chars += len(str(blk.get("text") or blk.get("thinking") or blk.get("arguments") or ""))
+                                    elif isinstance(blk, str):
+                                        total_chars += len(blk)
+                    elif agent_kind == "agy":
+                        if data.get("model"):
+                            model_name = str(data["model"]).strip()
+                        usage = data.get("usage")
+                        if isinstance(usage, dict):
+                            tt = usage.get("totalTokens") or usage.get("total_tokens") or 0
+                            try:
+                                tt_int = int(tt)
+                                if tt_int > 0:
+                                    last_total_tokens = tt_int
+                            except Exception:
+                                pass
+                        if data.get("content"):
+                            total_chars += len(str(data["content"]))
+        except Exception:
+            pass
+        if last_total_tokens > 0:
+            context_tokens = last_total_tokens
+        elif total_chars > 0:
+            context_tokens = max(1, total_chars // 3)
+
+    if len(session_id) > 8:
+        session_id = session_id[:8]
+
+    return {
+        "session_id": session_id,
+        "model_name": model_name,
+        "thinking_level": thinking_level,
+        "context_tokens": int(context_tokens),
+    }
 
 
 def count_session_log_lines(agent: str, agent_info: Optional[Dict[str, Any]] = None) -> int:
@@ -867,22 +992,43 @@ def _parse_question_options(question_text: str) -> List[str]:
     return options[:6]
 
 
+def _compact_bullet_fallback(raw_clean: str, max_chars: int = 300) -> str:
+    """將超時或無狀態 LLM 降級時的原文壓縮為精簡繁體中文條列重點（<=300字）。"""
+    text = (raw_clean or "").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    bullets: List[str] = []
+    for ln in lines:
+        clean_ln = re.sub(r"^[#>*\-•\d.、\s]+", "", ln).strip()
+        if not clean_ln or len(clean_ln) < 2:
+            continue
+        if clean_ln.startswith("```"):
+            continue
+        bullets.append(f"- {clean_ln[:90]}")
+        if len(bullets) >= 4:
+            break
+    if not bullets:
+        bullets = [f"- {text[:max_chars - 2]}"]
+    joined = "\n".join(bullets)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 3].rstrip() + "..."
+    return joined
+
+
 def _summarize_fallback_question(raw_clean: str) -> str:
-    """當無狀態 LLM 精煉超時或不可用時，從尾端萃取 1~2 句簡短核心問題（細節留待展開終端機實況檢視）。"""
+    """當無狀態 LLM 精煉超時或不可用時，從尾端萃取 1~2 句精簡核心問題並壓縮為條列重點（<=300字）。"""
     lines = [ln.strip() for ln in raw_clean.splitlines() if ln.strip()]
     if not lines:
         return ""
-    if len(raw_clean) <= 140:
-        return raw_clean
     tail = lines[-12:]
     q_indices = [idx for idx, ln in enumerate(tail) if ("?" in ln or "？" in ln or re.search(r"^(?:Q\d+|請問|請選擇|是否)", ln))]
     if q_indices:
         q_idx = q_indices[-1]
-        picked = tail[max(0, q_idx - 1):q_idx + 1]
+        picked = tail[max(0, q_idx - 2):q_idx + 1]
     else:
-        picked = tail[-2:]
-    summary = "\n".join(picked).strip()
-    return (summary[:137] + "...") if len(summary) > 140 else summary
+        picked = tail[-3:]
+    return _compact_bullet_fallback("\n".join(picked), max_chars=300)
 
 
 def refine_question_for_action_queue(
@@ -891,8 +1037,8 @@ def refine_question_for_action_queue(
     timeout_sec: float = 25.0,
 ) -> Dict[str, Any]:
     """
-    透過無狀態 `agy -p` 將終端機原始請示訊息精煉為極簡、易懂的繁體中文決策卡片內容。
-    失敗或超時時自動降級為精簡尾端摘要與正則選項解析，確保卡片永遠簡潔不冗長。
+    透過無狀態 `agy -p` 將終端機原始請示訊息精煉為極簡、易懂的繁體中文條列決策卡片內容。
+    失敗或超時時自動降級為精簡條列摘要（<=300字）與正則選項解析。
     """
     raw_clean = (raw_question_context or "").strip()
     fallback_options = _parse_question_options(raw_clean)
@@ -903,18 +1049,18 @@ def refine_question_for_action_queue(
     if not raw_clean:
         return fallback
 
-    agy_bin = shutil.which("agy") or "/opt/homebrew/bin/agy"
-    if not Path(agy_bin).exists() and not shutil.which("agy"):
+    agy_bin = get_agy_bin()
+    if not agy_bin:
         return fallback
 
     refine_prompt = (
         f"你是工程師的隨身技術秘書與現場監工。以下來自終端專案「{workspace_label}」的原始輸出中，"
-        "Agent 停下來等待決策。請精煉成手機上 2 秒就能看懂的繁體中文 JSON（不要加 markdown 圍欄）：\n"
-        '{"summary": "一句話說明目前進度與為何停下請示（35字內）", '
-        '"question": "核心請示問題（45字內）", '
-        '"options": ["選項 1：具體代表什麼動作（30字內）", "選項 2：具體代表什麼動作（30字內）"], '
-        '"auto_answer": "若該提問僅為詢問是否執行標準無害工程驗證（如是否跑 pytest 測試、lint 檢查、格式化），請直接填入簡短肯定回覆代答；若涉及產品方向、功能抉擇、架構選型或有任何外部副作用，必須填寫空字串 \\"\\""}\n'
-        "注意：若無明確選項，options 可為空陣列 []；嚴禁編造未出現的選項。\n\n"
+        "Agent 停下來等待決策。請嚴格輸出精簡繁體中文條列摘要（不輸出冗長段落），回傳合法 JSON（不要加 markdown 圍欄）：\n"
+        '{"summary": "- 進度重點1（20字內）\n- 進度重點2（20字內）", '
+        '"question": "- 核心請示問題（40字內）", '
+        '"options": ["選項 1：具體動作（25字內）", "選項 2：具體動作（25字內）"], '
+        '"auto_answer": "若該提問僅為詢問是否執行標準無害工程驗證（如是否跑 pytest 測試、lint 檢查、格式化），請直接填入簡短肯定回覆代答；若涉及產品方向、功能抉擇、架構選型或有任何外部副作用，必須填寫空字串 \"\""}'
+        "注意：summary 與 question 必須為精簡條列（總字數 <= 200 字），嚴禁冗長段落；若無明確選項，options 可為空陣列 []；嚴禁編造未出現的選項。\n\n"
         f"【終端原始內容】\n{raw_clean[-2000:]}"
     )
 
@@ -978,6 +1124,10 @@ def _push_pending_action(
     cwd: str = "",
     watch_task_id: str = "",
     reject_reason: str = "",
+    session_id: str = "",
+    model_name: str = "",
+    thinking_level: str = "",
+    context_tokens: int = 0,
 ) -> None:
     """將 Agent 執行進度、請示或完工摘要同步登記到後端 Action Queue（Herdr 督工抽屜）。"""
     import urllib.request
@@ -1023,6 +1173,14 @@ def _push_pending_action(
         payload["watch_task_id"] = watch_task_id
     if reject_reason:
         payload["reject_reason"] = reject_reason
+    if session_id:
+        payload["session_id"] = session_id
+    if model_name:
+        payload["model_name"] = model_name
+    if thinking_level:
+        payload["thinking_level"] = thinking_level
+    if context_tokens > 0:
+        payload["context_tokens"] = int(context_tokens)
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/actions/pending",
@@ -1188,17 +1346,18 @@ def review_worker_output(
         f"【最近工具】\n{tool_list}\n\n"
         f"【工人回覆】\n{worker_reply[:2000]}\n\n"
         + (f"【Git 異動】\n{git_evidence[:800]}\n\n" if git_evidence else "")
-        + "嚴格以 JSON 回覆（無 markdown 圍欄）：\n"
+        + "嚴格以 JSON 回覆（無 markdown 圍欄），summary 必須為精簡繁體中文條列摘要（<= 280 字，嚴禁長段落與檔名）：\n"
         '{"verdict": "PASS" 或 "REJECT", '
-        '"summary": "繁體中文結構化完工摘要（不列檔名）：\n✅ 完成項目\n- 重點 1\n🧪 驗證結果\n- 驗證狀況", '
+        '"summary": "✅ 完成項目\n- 精簡重點 1（25字內）\n- 精簡重點 2（25字內）\n🧪 驗證結果\n- 驗證結論（25字內）", '
         '"feedback": "若 REJECT 給具體簡短修正指示；若 PASS 留空"}'
     )
 
-    agy_bin = shutil.which("agy") or "/opt/homebrew/bin/agy"
-    if not Path(agy_bin).exists() and not shutil.which("agy"):
+    fallback_bullet_summary = _compact_bullet_fallback(worker_reply, max_chars=300) or "- 任務已完成。"
+    agy_bin = get_agy_bin()
+    if not agy_bin:
         return {
             "verdict": "PASS",
-            "summary": worker_reply[:1500] or "任務已完成。",
+            "summary": fallback_bullet_summary,
             "feedback": "",
         }
 
@@ -1218,17 +1377,18 @@ def review_worker_output(
             verdict = str(parsed.get("verdict", "PASS")).upper()
             if verdict not in {"PASS", "REJECT"}:
                 verdict = "PASS"
+            raw_sum = str(parsed.get("summary") or "").strip()
             return {
                 "verdict": verdict,
-                "summary": str(parsed.get("summary") or worker_reply[:1500]).strip(),
+                "summary": raw_sum if raw_sum else fallback_bullet_summary,
                 "feedback": str(parsed.get("feedback") or "").strip(),
             }
     except Exception as e:
-        print(f"[HerdrCoordinator] ⚠️ 驗收評審逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為直接回報: {e}", file=sys.stderr)
+        print(f"[HerdrCoordinator] ⚠️ 驗收評審逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為精簡條列回報: {e}", file=sys.stderr)
 
     return {
         "verdict": "PASS",
-        "summary": worker_reply[:1500] or "任務已完成。",
+        "summary": fallback_bullet_summary,
         "feedback": "",
     }
 
@@ -1439,6 +1599,7 @@ def dispatch_task(
             print(f"[HerdrCoordinator] ⚠️ 啟動 TaskManager 守護進程失敗: {e}", file=sys.stderr)
             res["watch_task_error"] = str(e)
 
+        ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
         _push_pending_action(
             agent=agent,
             title=workspace_label,
@@ -1452,8 +1613,11 @@ def dispatch_task(
             ephemeral=ephemeral,
             cwd=resolved_cwd,
             watch_task_id=watch_task_id,
+            session_id=ctx_meta["session_id"],
+            model_name=ctx_meta["model_name"],
+            thinking_level=ctx_meta["thinking_level"],
+            context_tokens=ctx_meta["context_tokens"],
         )
-    else:
         print(f"🚀 任務已成功派發給 Herdr Agent [{agent}] (略過背景守護)。")
 
     return res
@@ -1599,6 +1763,7 @@ def _finalize_watch_completion(
     tool_calls = [str(t) for t in (turn_data.get("tool_calls") or []) if str(t).strip()]
     cleaned_term = clean_terminal_text(visible_text)
     terminal_tail = "\n".join(cleaned_term.splitlines()[-18:]).strip()
+    ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
 
     if auto_review and task_prompt:
         cwd = agent_info.get("cwd") or agent_info.get("foreground_cwd")
@@ -1611,7 +1776,7 @@ def _finalize_watch_completion(
             fallback_summary=raw_summary,
         )
         verdict = review.get("verdict", "PASS")
-        reviewed_summary = review.get("summary") or raw_summary
+        reviewed_summary = review.get("summary") or _compact_bullet_fallback(raw_summary, max_chars=300)
         feedback = review.get("feedback") or ""
 
         if verdict == "REJECT" and retries_used < max_retries:
@@ -1638,6 +1803,10 @@ def _finalize_watch_completion(
                 retry_count=attempt_no,
                 max_retries=max_retries,
                 reject_reason=feedback.strip()[:300],
+                session_id=ctx_meta["session_id"],
+                model_name=ctx_meta["model_name"],
+                thinking_level=ctx_meta["thinking_level"],
+                context_tokens=ctx_meta["context_tokens"],
             )
             print(f"[HerdrCoordinator] 🔁 【{display_title}】未通過驗收，已打回第 {attempt_no}/{max_retries} 次重修。")
             return {"action": "retry", "new_baseline": new_baseline, "reject_reason": feedback.strip()[:300]}
@@ -1647,7 +1816,7 @@ def _finalize_watch_completion(
         else:
             final_text = reviewed_summary
     else:
-        final_text = raw_summary
+        final_text = _compact_bullet_fallback(raw_summary, max_chars=300) or raw_summary
 
     if task_prompt:
         _push_pending_action(
@@ -1665,8 +1834,11 @@ def _finalize_watch_completion(
             terminal_tail=terminal_tail,
             retry_count=retries_used,
             max_retries=max_retries,
+            session_id=ctx_meta["session_id"],
+            model_name=ctx_meta["model_name"],
+            thinking_level=ctx_meta["thinking_level"],
+            context_tokens=ctx_meta["context_tokens"],
         )
-
     notify_completion(agent, final_text, name=name, agent_info=agent_info)
     if task_prompt:
         record_task_to_history_and_memory(
@@ -1775,6 +1947,7 @@ def watch_agent(
                     if retries_used > 0
                     else "🔨 工人正在執行任務..."
                 )
+                ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
                 _push_pending_action(
                     agent=agent,
                     title=workspace_label,
@@ -1790,6 +1963,10 @@ def watch_agent(
                     retry_count=retries_used,
                     max_retries=max_retries,
                     reject_reason=last_reject_reason if retries_used > 0 else "",
+                    session_id=ctx_meta["session_id"],
+                    model_name=ctx_meta["model_name"],
+                    thinking_level=ctx_meta["thinking_level"],
+                    context_tokens=ctx_meta["context_tokens"],
                 )
             time.sleep(interval)
             continue
@@ -1806,6 +1983,7 @@ def watch_agent(
             if not waiting_input or question_text != last_question_content:
                 waiting_input = True
                 last_question_content = question_text
+                ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
                 if task_prompt:
                     prog = _extract_live_progress(
                         agent=agent,
@@ -1826,9 +2004,22 @@ def watch_agent(
                         terminal_tail=prog["terminal_tail"],
                         retry_count=retries_used,
                         max_retries=max_retries,
+                        session_id=ctx_meta["session_id"],
+                        model_name=ctx_meta["model_name"],
+                        thinking_level=ctx_meta["thinking_level"],
+                        context_tokens=ctx_meta["context_tokens"],
                     )
                 else:
-                    notify_question(agent, question_text, name=name, agent_info=agent_info)
+                    notify_question(
+                        agent,
+                        question_text,
+                        name=name,
+                        agent_info=agent_info,
+                        session_id=ctx_meta["session_id"],
+                        model_name=ctx_meta["model_name"],
+                        thinking_level=ctx_meta["thinking_level"],
+                        context_tokens=ctx_meta["context_tokens"],
+                    )
             time.sleep(interval)
             continue
 

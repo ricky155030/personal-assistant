@@ -5322,6 +5322,52 @@ private struct PendingActionsSheetView: View {
                 .disabled(isBusy)
             }
 
+            // 1.5 模型 / 思考強度 / Context Token / 短 Session ID 膠囊資訊列
+            let shortModel = item.modelName.split(separator: "/").last.map(String.init) ?? item.modelName
+            let shortSid = String(item.sessionId.prefix(8))
+            let hasMetaPills = !shortModel.isEmpty || !item.thinkingLevel.isEmpty || item.contextTokens > 0 || !shortSid.isEmpty
+            if hasMetaPills {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if !shortModel.isEmpty {
+                            Label(shortModel, systemImage: "cpu")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.purple.opacity(0.95))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.purple.opacity(0.16)))
+                        }
+                        if !item.thinkingLevel.isEmpty {
+                            Label(item.thinkingLevel, systemImage: "brain.head.profile")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.orange.opacity(0.95))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.orange.opacity(0.16)))
+                        }
+                        if item.contextTokens > 0 {
+                            let tokText = item.contextTokens >= 1000
+                                ? String(format: "%.1fk tok", Double(item.contextTokens) / 1000.0)
+                                : "\(item.contextTokens) tok"
+                            Label(tokText, systemImage: "gauge.with.dots.needle.33percent")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan.opacity(0.95))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                        }
+                        if !shortSid.isEmpty {
+                            Label("#\(shortSid)", systemImage: "number")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.72))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.white.opacity(0.09)))
+                        }
+                    }
+                }
+            }
+
             // 2. 前幾輪歷史紀錄摺疊區（多輪蓋樓）
             if !item.rounds.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -5352,10 +5398,7 @@ private struct PendingActionsSheetView: View {
                                         .foregroundColor(.white.opacity(0.88))
                                         .textSelection(.enabled)
                                     if !r.summary.isEmpty {
-                                        Text(r.summary)
-                                            .font(.system(size: 11.5))
-                                            .foregroundColor(.white.opacity(0.68))
-                                            .textSelection(.enabled)
+                                        MarkdownMessageView(content: r.summary)
                                     }
                                 }
                                 .padding(8)
@@ -5437,11 +5480,7 @@ private struct PendingActionsSheetView: View {
             // 5. 主要內容（待決策問題 / 完工結構化摘要 / 執行中狀態）
             let displayBody = (item.isCompleted || isHistoryTab) && !item.summary.isEmpty ? item.summary : item.question
             if !displayBody.isEmpty {
-                Text(displayBody)
-                    .font(.system(size: 13.5))
-                    .foregroundColor(.white.opacity(0.92))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                MarkdownMessageView(content: displayBody)
             }
 
             // 6. 可展開的即時終端機畫面預覽

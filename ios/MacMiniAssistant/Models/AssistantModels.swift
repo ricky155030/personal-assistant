@@ -979,6 +979,10 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let paneClosed: Bool
     public let roundNo: Int
     public let rounds: [HerdrRoundRecord]
+    public let sessionId: String
+    public let modelName: String
+    public let thinkingLevel: String
+    public let contextTokens: Int
     public var isWaitingDecision: Bool {
         status == "waiting_decision"
     }
@@ -1023,6 +1027,10 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case paneClosed = "pane_closed"
         case roundNo = "round_no"
         case rounds
+        case sessionId = "session_id"
+        case modelName = "model_name"
+        case thinkingLevel = "thinking_level"
+        case contextTokens = "context_tokens"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1050,6 +1058,10 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.paneClosed = (try? c.decodeIfPresent(Bool.self, forKey: .paneClosed)) ?? false
         self.roundNo = (try? c.decodeIfPresent(Int.self, forKey: .roundNo)) ?? 1
         self.rounds = (try? c.decodeIfPresent([HerdrRoundRecord].self, forKey: .rounds)) ?? []
+        self.sessionId = (try? c.decodeIfPresent(String.self, forKey: .sessionId)) ?? ""
+        self.modelName = (try? c.decodeIfPresent(String.self, forKey: .modelName)) ?? ""
+        self.thinkingLevel = (try? c.decodeIfPresent(String.self, forKey: .thinkingLevel)) ?? ""
+        self.contextTokens = (try? c.decodeIfPresent(Int.self, forKey: .contextTokens)) ?? 0
     }
 }
 

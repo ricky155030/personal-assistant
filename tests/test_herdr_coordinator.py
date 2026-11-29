@@ -26,6 +26,8 @@ from scripts.herdr_coordinator import (
     notify_completion,
 )
 
+from scripts.herdr_coordinator import _push_pending_action as _REAL_PUSH_PENDING_ACTION
+
 
 @pytest.fixture(autouse=True)
 def _isolate_pending_actions():
@@ -822,3 +824,123 @@ def test_abort_herdr_task_kills_watch_interrupts_and_closes_pane():
     mock_kill.assert_called_once_with("task_20261129_101010")
     mock_keys.assert_called_once_with("demo-omp-101010", "C-c")
     mock_close.assert_called_once_with("w25:p1")
+
+
+def test_get_agy_bin_prefers_local_bin(tmp_path):
+    from scripts.herdr_coordinator import get_agy_bin
+
+    fake_home = tmp_path / "home"
+    local_agy = fake_home / ".local" / "bin" / "agy"
+    local_agy.parent.mkdir(parents=True)
+    local_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    local_agy.chmod(0o755)
+
+    with patch("scripts.herdr_coordinator.shutil.which", return_value=None), \
+         patch.dict("os.environ", {"HOME": str(fake_home)}):
+        assert get_agy_bin() == str(local_agy)
+
+
+def test_extract_session_context_metadata_and_push_fields(tmp_path):
+    from scripts.herdr_coordinator import extract_session_context_metadata
+
+    omp_log = tmp_path / "2026-11-29T12-00-00_abcd1234efgh.jsonl"
+    records = [
+        {"type": "session", "id": "abcd1234efgh5678"},
+        {"type": "model_change", "provider": "Gemini-GW-LB", "modelId": "gemini-4-hydrogen"},
+        {"type": "thinking_level_change", "thinkingLevel": "high"},
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "已完成三層升級驗證"}],
+                "usage": {"totalTokens": 18500},
+            },
+        },
+    ]
+    omp_log.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+
+    agent_info = {
+        "agent": "omp-worker",
+        "agent_session": {"agent": "omp", "kind": "path", "value": str(omp_log)},
+    }
+    meta = extract_session_context_metadata(agent="omp-worker", agent_info=agent_info)
+    assert meta["session_id"] == "abcd1234"
+    assert meta["model_name"] == "Gemini-GW-LB/gemini-4-hydrogen"
+    assert meta["thinking_level"] == "high"
+    assert meta["context_tokens"] == 18500
+
+    # usage.totalTokens 為 0 時依字元數估算 (~total_chars // 3)
+    omp_log_zero = tmp_path / "2026-11-29T12-10-00_99887766aabb.jsonl"
+    records_zero = [
+        {"type": "message", "message": {"role": "user", "content": "x" * 300, "usage": {"totalTokens": 0}}},
+    ]
+    omp_log_zero.write_text(json.dumps(records_zero[0]) + "\n", encoding="utf-8")
+    meta_zero = extract_session_context_metadata(
+        agent="omp-worker2",
+        agent_info={"agent": "omp", "agent_session": {"agent": "omp", "kind": "path", "value": str(omp_log_zero)}},
+    )
+    assert meta_zero["session_id"] == "99887766"
+    assert meta_zero["context_tokens"] == 100
+
+    # 驗證 _push_pending_action 將四個新欄位送往後端
+    captured_payloads = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b'{"status":"ok"}'
+
+    def _fake_urlopen(req, timeout=5.0):
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        _REAL_PUSH_PENDING_ACTION(
+            agent="omp-worker",
+            title="prod · omp",
+            question_text="已完成",
+            status="completed",
+            session_id=meta["session_id"],
+            model_name=meta["model_name"],
+            thinking_level=meta["thinking_level"],
+            context_tokens=meta["context_tokens"],
+        )
+    assert len(captured_payloads) == 1
+    sent = captured_payloads[0]
+    assert sent["session_id"] == "abcd1234"
+    assert sent["model_name"] == "Gemini-GW-LB/gemini-4-hydrogen"
+    assert sent["thinking_level"] == "high"
+    assert sent["context_tokens"] == 18500
+
+
+def test_backend_upsert_pending_action_preserves_metadata(tmp_path):
+    import main as app_main
+
+    with patch.object(app_main.settings, "DATA_DIR", tmp_path):
+        first = app_main._upsert_pending_action(
+            agent="omp-test",
+            title="demo",
+            question="執行中",
+            status="working",
+            session_id="deadbeef",
+            model_name="Gemini-GW-LB/gemini-4-hydrogen",
+            thinking_level="medium",
+            context_tokens=12345,
+        )
+        assert first["session_id"] == "deadbeef"
+        assert first["context_tokens"] == 12345
+
+        # 後續更新未帶 metadata 時保留既有紀錄值
+        second = app_main._upsert_pending_action(
+            agent="omp-test",
+            title="demo",
+            question="✅ 完成",
+            status="completed",
+        )
+        assert second["session_id"] == "deadbeef"
+        assert second["model_name"] == "Gemini-GW-LB/gemini-4-hydrogen"
+        assert second["thinking_level"] == "medium"
+        assert second["context_tokens"] == 12345

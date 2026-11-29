@@ -227,6 +227,10 @@ class PendingActionCreateRequest(BaseModel):
     cwd: str = ""
     watch_task_id: str = ""
     reject_reason: str = ""
+    session_id: str = ""
+    model_name: str = ""
+    thinking_level: str = ""
+    context_tokens: int = 0
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
@@ -328,6 +332,10 @@ def _upsert_pending_action(
     cwd: str = "",
     watch_task_id: str = "",
     reject_reason: str = "",
+    session_id: str = "",
+    model_name: str = "",
+    thinking_level: str = "",
+    context_tokens: int = 0,
 ) -> dict:
     import uuid
     now_iso = datetime.now().isoformat()
@@ -394,6 +402,10 @@ def _upsert_pending_action(
             "reject_reason": (reject_reason or "").strip() if effective_status == "retrying" or (reject_reason or "").strip() else ("" if effective_status in ("completed", "working") else ((existing or {}).get("reject_reason") or "")),
             "round_no": round_no,
             "rounds": rounds,
+            "session_id": (session_id or "").strip() or ((existing or {}).get("session_id") or ""),
+            "model_name": (model_name or "").strip() or ((existing or {}).get("model_name") or ""),
+            "thinking_level": (thinking_level or "").strip() or ((existing or {}).get("thinking_level") or ""),
+            "context_tokens": int(context_tokens) if int(context_tokens or 0) > 0 else int((existing or {}).get("context_tokens") or 0),
         }
         items = [x for x in items if x.get("agent") != agent_clean]
         items.insert(0, item)
@@ -2265,6 +2277,10 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
         cwd=req.cwd,
         watch_task_id=req.watch_task_id,
         reject_reason=req.reject_reason,
+        session_id=req.session_id,
+        model_name=req.model_name,
+        thinking_level=req.thinking_level,
+        context_tokens=req.context_tokens,
     )
     with _PENDING_ACTIONS_LOCK:
         items = _load_pending_actions()
