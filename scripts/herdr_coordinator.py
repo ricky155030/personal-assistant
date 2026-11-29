@@ -119,7 +119,7 @@ def get_agy_bin() -> Optional[str]:
         Path("/usr/local/bin/agy"),
         Path("/opt/homebrew/bin/agy"),
     ]:
-        if candidate.exists() and os.access(candidate, os.X_OK):
+        if candidate.exists() and (os.name == "nt" or os.access(candidate, os.X_OK)):
             return str(candidate)
     return None
 
