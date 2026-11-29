@@ -836,7 +836,7 @@ def test_get_agy_bin_prefers_local_bin(tmp_path):
     local_agy.chmod(0o755)
 
     with patch("scripts.herdr_coordinator.shutil.which", return_value=None), \
-         patch.dict("os.environ", {"HOME": str(fake_home)}):
+         patch.dict("os.environ", {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
         assert get_agy_bin() == str(local_agy)
 
 
