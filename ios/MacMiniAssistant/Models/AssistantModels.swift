@@ -966,6 +966,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let updatedAt: String
     public let status: String
     public let taskPrompt: String
+    public let taskTitle: String
     public let summary: String
     public let elapsedSeconds: Int
     public let toolCount: Int
@@ -1002,6 +1003,56 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public var isArchived: Bool {
         status == "archived"
     }
+    public var displayTaskTitle: String {
+        let trimmedTitle = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTitle.isEmpty {
+            return trimmedTitle
+        }
+        let raw = taskPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty {
+            let firstLine = raw
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty && !$0.hasPrefix("【協調指令規範】") } ?? raw
+            if firstLine.count > 36 {
+                return String(firstLine.prefix(35)) + "…"
+            }
+            return firstLine
+        }
+        return title
+    }
+
+    public var formattedTimestamp: String {
+        let raw = updatedAt.isEmpty ? createdAt : updatedAt
+        guard !raw.isEmpty else { return "" }
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoStd = ISO8601DateFormatter()
+        isoStd.formatOptions = [.withInternetDateTime]
+        let localFrac = DateFormatter()
+        localFrac.locale = Locale(identifier: "en_US_POSIX")
+        localFrac.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"
+        let localStd = DateFormatter()
+        localStd.locale = Locale(identifier: "en_US_POSIX")
+        localStd.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+
+        guard let date = isoFrac.date(from: raw)
+            ?? isoStd.date(from: raw)
+            ?? localFrac.date(from: raw)
+            ?? localStd.date(from: raw) else {
+            if raw.count >= 16, let tIdx = raw.firstIndex(of: "T") {
+                let start = raw.index(after: tIdx)
+                if let end = raw.index(start, offsetBy: 5, limitedBy: raw.endIndex) {
+                    return String(raw[start..<end])
+                }
+            }
+            return ""
+        }
+        let out = DateFormatter()
+        out.locale = Locale(identifier: "zh_TW")
+        out.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "MM/dd HH:mm"
+        return out.string(from: date)
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1014,6 +1065,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case updatedAt = "updated_at"
         case status
         case taskPrompt = "task_prompt"
+        case taskTitle = "task_title"
         case summary
         case elapsedSeconds = "elapsed_seconds"
         case toolCount = "tool_count"
@@ -1045,6 +1097,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
         self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "waiting_decision"
         self.taskPrompt = (try? c.decodeIfPresent(String.self, forKey: .taskPrompt)) ?? ""
+        self.taskTitle = (try? c.decodeIfPresent(String.self, forKey: .taskTitle)) ?? ""
         self.summary = (try? c.decodeIfPresent(String.self, forKey: .summary)) ?? ""
         self.elapsedSeconds = (try? c.decodeIfPresent(Int.self, forKey: .elapsedSeconds)) ?? 0
         self.toolCount = (try? c.decodeIfPresent(Int.self, forKey: .toolCount)) ?? 0

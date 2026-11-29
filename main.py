@@ -227,6 +227,7 @@ class PendingActionCreateRequest(BaseModel):
     cwd: str = ""
     watch_task_id: str = ""
     reject_reason: str = ""
+    task_title: str = ""
     session_id: str = ""
     model_name: str = ""
     thinking_level: str = ""
@@ -310,6 +311,24 @@ def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
     return attention, working
 
 
+def _summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
+    """從原始交辦需求萃取精簡單行短標題供督工卡片標頭顯示。"""
+    raw = (task_prompt or "").strip()
+    if not raw:
+        return ""
+    first_line = ""
+    for ln in raw.splitlines():
+        cleaned = re.sub(r"^[#>*\-•\d.、\s]+", "", ln).strip()
+        if cleaned and not cleaned.startswith("【協調指令規範】"):
+            first_line = cleaned
+            break
+    if not first_line:
+        first_line = re.sub(r"\s+", " ", raw).strip()
+    if len(first_line) > max_len:
+        return first_line[: max_len - 1].rstrip() + "…"
+    return first_line
+
+
 def _upsert_pending_action(
     agent: str,
     title: str,
@@ -332,6 +351,7 @@ def _upsert_pending_action(
     cwd: str = "",
     watch_task_id: str = "",
     reject_reason: str = "",
+    task_title: str = "",
     session_id: str = "",
     model_name: str = "",
     thinking_level: str = "",
@@ -369,12 +389,18 @@ def _upsert_pending_action(
             round_no += 1
 
         effective_task_prompt = clean_task_prompt or prev_task_prompt
+        clean_task_title = (task_title or "").strip()
+        if clean_task_title:
+            effective_task_title = clean_task_title
+        elif clean_task_prompt and clean_task_prompt != prev_task_prompt:
+            effective_task_title = _summarize_task_title(clean_task_prompt)
+        else:
+            effective_task_title = ((existing or {}).get("task_title") or "").strip() or _summarize_task_title(effective_task_prompt)
         effective_summary = (summary or "").strip()
         if not effective_summary and effective_status == "completed":
             effective_summary = question.strip()
         elif not effective_summary and existing and effective_status != "working":
             effective_summary = (existing.get("summary") or "").strip()
-
         item = {
             "id": (existing or {}).get("id") or f"act_{int(time.time())}_{uuid.uuid4().hex[:6]}",
             "agent": agent_clean,
@@ -387,8 +413,8 @@ def _upsert_pending_action(
             "updated_at": now_iso,
             "status": effective_status,
             "task_prompt": effective_task_prompt,
+            "task_title": effective_task_title,
             "summary": effective_summary,
-            "elapsed_seconds": int(elapsed_seconds if elapsed_seconds > 0 else ((existing or {}).get("elapsed_seconds") or 0 if effective_status != "working" else 0)),
             "tool_count": int(tool_count if tool_count > 0 else ((existing or {}).get("tool_count") or 0 if effective_status != "working" else 0)),
             "tool_calls": [str(t).strip() for t in (tool_calls or []) if str(t).strip()] or ((existing or {}).get("tool_calls") or [] if effective_status != "working" else []),
             "live_preview": (live_preview or "").strip(),
@@ -2277,6 +2303,7 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
         cwd=req.cwd,
         watch_task_id=req.watch_task_id,
         reject_reason=req.reject_reason,
+        task_title=req.task_title,
         session_id=req.session_id,
         model_name=req.model_name,
         thinking_level=req.thinking_level,
@@ -2546,6 +2573,7 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["round_no"] = prev_round_no + 1
                 updated_card["rounds"] = prev_rounds
                 updated_card["task_prompt"] = answer_text
+                updated_card["task_title"] = _summarize_task_title(answer_text)
                 updated_card["question"] = "🔨 續派任務已送出，工人執行中..."
                 updated_card["summary"] = ""
                 updated_card["options"] = []

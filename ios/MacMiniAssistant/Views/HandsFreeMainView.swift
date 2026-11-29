@@ -5030,6 +5030,8 @@ private struct PendingActionsSheetView: View {
     @State private var busyIds: Set<String> = []
     @State private var expandedTerminals: Set<String> = []
     @State private var expandedRounds: Set<String> = []
+    @State private var expandedCardIds: Set<String> = []
+    @State private var collapsedCardIds: Set<String> = []
     @State private var selectedSubagentForLog: ActiveSubagentItem? = nil
     @State private var selectableTextItem: SelectableTextItem? = nil
     @State private var isRefreshing: Bool = false
@@ -5249,127 +5251,195 @@ private struct PendingActionsSheetView: View {
         return ("執行中\(suffix)", .green)
     }
 
-    private func actionCard(for item: PendingActionItem, isHistoryTab: Bool) -> some View {
-        let isBusy = busyIds.contains(item.id)
-        let st = statusInfo(for: item, isHistoryTab: isHistoryTab)
-        let showTerminal = expandedTerminals.contains(item.id)
-        let showRounds = expandedRounds.contains(item.id)
-        let draftBinding = Binding<String>(
-            get: { customReplies[item.id] ?? "" },
-            set: { customReplies[item.id] = $0 }
-        )
+    private func isCardExpanded(_ item: PendingActionItem, isHistoryTab: Bool) -> Bool {
+        if expandedCardIds.contains(item.id) {
+            return true
+        }
+        if collapsedCardIds.contains(item.id) {
+            return false
+        }
+        if isHistoryTab || item.isArchived {
+            return false
+        }
+        return item.isWaitingDecision || item.isRetrying
+    }
 
-        return VStack(alignment: .leading, spacing: 10) {
-            // 1. 標題列：狀態圓點 + 專案視窗名稱 + 輪次標籤 + 狀態膠囊 + 結案/忽略按鈕
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Circle().fill(st.color).frame(width: 8, height: 8)
-                    Text(item.title)
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                }
+    private func toggleCardExpansion(_ item: PendingActionItem, isHistoryTab: Bool) {
+        let currentlyExpanded = isCardExpanded(item, isHistoryTab: isHistoryTab)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if currentlyExpanded {
+                expandedCardIds.remove(item.id)
+                collapsedCardIds.insert(item.id)
+            } else {
+                collapsedCardIds.remove(item.id)
+                expandedCardIds.insert(item.id)
+            }
+        }
+    }
 
-                if item.roundNo > 1 {
-                    Text("第 \(item.roundNo) 輪")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                }
-
-                Text(st.label)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(st.color)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(st.color.opacity(0.15)))
-
-                Spacer(minLength: 4)
-
-                if item.isWorking && !isHistoryTab {
-                    Button(action: {
-                        submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
-                    }) {
-                        Text("⏹️ 中止")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.red.opacity(0.95))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.red.opacity(0.16)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
-                }
-
+     private func actionCard(for item: PendingActionItem, isHistoryTab: Bool) -> some View {
+         let isBusy = busyIds.contains(item.id)
+         let st = statusInfo(for: item, isHistoryTab: isHistoryTab)
+        let isExpanded = isCardExpanded(item, isHistoryTab: isHistoryTab)
+         let showTerminal = expandedTerminals.contains(item.id)
+         let showRounds = expandedRounds.contains(item.id)
+         let draftBinding = Binding<String>(
+             get: { customReplies[item.id] ?? "" },
+             set: { customReplies[item.id] = $0 }
+         )
+        let primaryTitle = item.displayTaskTitle
+        let hasSeparateWorkspaceSubtitle = !item.title.isEmpty && item.title != primaryTitle
+        let timeLabel = item.formattedTimestamp
+ 
+         return VStack(alignment: .leading, spacing: 10) {
+            // 1. 精簡標頭列（收合態主視覺：任務需求短標題 + 狀態膠囊 + 時間標記 + 副標專案視窗 + 收合態快捷操作）
+            HStack(alignment: .top, spacing: 8) {
                 Button(action: {
-                    submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
+                    toggleCardExpansion(item, isHistoryTab: isHistoryTab)
                 }) {
-                    let archiveTitle = isHistoryTab
-                        ? "刪除"
-                        : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
-                    Text(archiveTitle)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(item.isCompleted && !isHistoryTab ? .cyan : .white.opacity(0.55))
-                        .padding(.horizontal, item.isCompleted && !isHistoryTab ? 8 : 4)
-                        .padding(.vertical, item.isCompleted && !isHistoryTab ? 4 : 2)
-                        .background(
-                            Capsule().fill(item.isCompleted && !isHistoryTab ? Color.cyan.opacity(0.16) : Color.clear)
-                        )
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Circle().fill(st.color).frame(width: 8, height: 8)
+                            Text(primaryTitle)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(isExpanded ? 2 : 1)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        HStack(spacing: 6) {
+                            Text(st.label)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(st.color)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(st.color.opacity(0.15)))
+
+                            if item.roundNo > 1 {
+                                Text("第 \(item.roundNo) 輪")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                            }
+
+                            if !timeLabel.isEmpty {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 9.5))
+                                    Text(timeLabel)
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                }
+                                .foregroundColor(.white.opacity(0.55))
+                            }
+
+                            if hasSeparateWorkspaceSubtitle {
+                                Text("· \(item.title)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.white.opacity(0.48))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isBusy)
-            }
+ 
+                 if item.isWorking && !isHistoryTab {
+                     Button(action: {
+                         submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
+                     }) {
+                         Text("⏹️ 中止")
+                             .font(.system(size: 11, weight: .semibold))
+                             .foregroundColor(.red.opacity(0.95))
+                             .padding(.horizontal, 8)
+                             .padding(.vertical, 4)
+                             .background(Capsule().fill(Color.red.opacity(0.16)))
+                     }
+                     .buttonStyle(.plain)
+                     .disabled(isBusy)
+                 }
+ 
+                 Button(action: {
+                     submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
+                 }) {
+                     let archiveTitle = isHistoryTab
+                         ? "刪除"
+                         : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
+                     Text(archiveTitle)
+                         .font(.system(size: 11.5, weight: .semibold))
+                         .foregroundColor(item.isCompleted && !isHistoryTab ? .cyan : .white.opacity(0.55))
+                         .padding(.horizontal, item.isCompleted && !isHistoryTab ? 8 : 4)
+                         .padding(.vertical, item.isCompleted && !isHistoryTab ? 4 : 2)
+                         .background(
+                             Capsule().fill(item.isCompleted && !isHistoryTab ? Color.cyan.opacity(0.16) : Color.clear)
+                         )
+                 }
+                 .buttonStyle(.plain)
+                 .disabled(isBusy)
 
-            // 1.5 模型 / 思考強度 / Context Token / 短 Session ID 膠囊資訊列
-            let shortModel = item.modelName.split(separator: "/").last.map(String.init) ?? item.modelName
-            let shortSid = String(item.sessionId.prefix(8))
-            let hasMetaPills = !shortModel.isEmpty || !item.thinkingLevel.isEmpty || item.contextTokens > 0 || !shortSid.isEmpty
-            if hasMetaPills {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if !shortModel.isEmpty {
-                            Label(shortModel, systemImage: "cpu")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(.purple.opacity(0.95))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(Color.purple.opacity(0.16)))
-                        }
-                        if !item.thinkingLevel.isEmpty {
-                            Label(item.thinkingLevel, systemImage: "brain.head.profile")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(.orange.opacity(0.95))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(Color.orange.opacity(0.16)))
-                        }
-                        if item.contextTokens > 0 {
-                            let tokText = item.contextTokens >= 1000
-                                ? String(format: "%.1fk tok", Double(item.contextTokens) / 1000.0)
-                                : "\(item.contextTokens) tok"
-                            Label(tokText, systemImage: "gauge.with.dots.needle.33percent")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.cyan.opacity(0.95))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(Color.cyan.opacity(0.15)))
-                        }
-                        if !shortSid.isEmpty {
-                            Label("#\(shortSid)", systemImage: "number")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.72))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(Color.white.opacity(0.09)))
+                Button(action: {
+                    toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                }) {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white.opacity(0.55))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
+             }
+ 
+            if isExpanded {
+                // 1.5 模型 / 思考強度 / Context Token / 短 Session ID 膠囊資訊列
+                let shortModel = item.modelName.split(separator: "/").last.map(String.init) ?? item.modelName
+                let shortSid = String(item.sessionId.prefix(8))
+                let hasMetaPills = !shortModel.isEmpty || !item.thinkingLevel.isEmpty || item.contextTokens > 0 || !shortSid.isEmpty
+                if hasMetaPills {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            if !shortModel.isEmpty {
+                                Label(shortModel, systemImage: "cpu")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(.purple.opacity(0.95))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(Color.purple.opacity(0.16)))
+                            }
+                            if !item.thinkingLevel.isEmpty {
+                                Label(item.thinkingLevel, systemImage: "brain.head.profile")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(.orange.opacity(0.95))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+                            }
+                            if item.contextTokens > 0 {
+                                let tokText = item.contextTokens >= 1000
+                                    ? String(format: "%.1fk tok", Double(item.contextTokens) / 1000.0)
+                                    : "\(item.contextTokens) tok"
+                                Label(tokText, systemImage: "gauge.with.dots.needle.33percent")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.cyan.opacity(0.95))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                            }
+                            if !shortSid.isEmpty {
+                                Label("#\(shortSid)", systemImage: "number")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.72))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(Color.white.opacity(0.09)))
+                            }
                         }
                     }
                 }
-            }
 
-            // 2. 前幾輪歷史紀錄摺疊區（多輪蓋樓）
-            if !item.rounds.isEmpty {
+                // 2. 前幾輪歷史紀錄摺疊區（多輪蓋樓）
                 VStack(alignment: .leading, spacing: 6) {
                     Button(action: {
                         if showRounds {

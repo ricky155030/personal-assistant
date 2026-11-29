@@ -1015,6 +1015,23 @@ def _compact_bullet_fallback(raw_clean: str, max_chars: int = 300) -> str:
         joined = joined[: max_chars - 3].rstrip() + "..."
     return joined
 
+def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
+    """從交辦任務需求萃取出精簡單行短標題，供 iOS 督工卡片標頭顯示。"""
+    raw = (task_prompt or "").strip()
+    if not raw:
+        return ""
+    first_line = ""
+    for ln in raw.splitlines():
+        cleaned = re.sub(r"^[#>*\-•\d.、\s]+", "", ln).strip()
+        if cleaned and not cleaned.startswith("【協調指令規範】"):
+            first_line = cleaned
+            break
+    if not first_line:
+        first_line = re.sub(r"\s+", " ", raw).strip()
+    if len(first_line) > max_len:
+        return first_line[: max_len - 1].rstrip() + "…"
+    return first_line
+
 
 def _summarize_fallback_question(raw_clean: str) -> str:
     """當無狀態 LLM 精煉超時或不可用時，從尾端萃取 1~2 句精簡核心問題並壓縮為條列重點（<=300字）。"""
@@ -1124,6 +1141,7 @@ def _push_pending_action(
     cwd: str = "",
     watch_task_id: str = "",
     reject_reason: str = "",
+    task_title: str = "",
     session_id: str = "",
     model_name: str = "",
     thinking_level: str = "",
@@ -1147,6 +1165,9 @@ def _push_pending_action(
         payload["status"] = status
     if task_prompt:
         payload["task_prompt"] = task_prompt
+    eff_task_title = (task_title or "").strip() or (summarize_task_title(task_prompt) if task_prompt else "")
+    if eff_task_title:
+        payload["task_title"] = eff_task_title
     if summary:
         payload["summary"] = summary
     if elapsed_seconds > 0:

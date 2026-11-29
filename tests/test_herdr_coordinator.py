@@ -944,3 +944,32 @@ def test_backend_upsert_pending_action_preserves_metadata(tmp_path):
         assert second["model_name"] == "Gemini-GW-LB/gemini-4-hydrogen"
         assert second["thinking_level"] == "medium"
         assert second["context_tokens"] == 12345
+
+
+def test_backend_upsert_pending_action_summarizes_task_title(tmp_path):
+    import main as app_main
+    from scripts.herdr_coordinator import summarize_task_title
+
+    long_prompt = "請完成 Herdr 督工抽屜卡片摺疊與需求短標題自動提煉功能，並驗證 iOS 編譯通過"
+    short_title = summarize_task_title(long_prompt)
+    assert short_title.endswith("…")
+    assert len(short_title) <= 36
+
+    with patch.object(app_main.settings, "DATA_DIR", tmp_path):
+        card = app_main._upsert_pending_action(
+            agent="omp-title",
+            title="personal-assistant-prod · omp",
+            question="執行中",
+            status="working",
+            task_prompt=long_prompt,
+        )
+        assert card["task_title"] == short_title
+
+        # 後續狀態更新未帶 task_prompt 時保留既有 task_title
+        updated = app_main._upsert_pending_action(
+            agent="omp-title",
+            title="personal-assistant-prod · omp",
+            question="✅ 完成",
+            status="completed",
+        )
+        assert updated["task_title"] == short_title
