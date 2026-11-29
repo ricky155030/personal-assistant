@@ -185,6 +185,113 @@ def submit_herdr_prompt(target: str, prompt_text: str) -> Dict[str, Any]:
     return {"success": True}
 
 
+DEFAULT_SPAWN_OMP_MODEL = os.getenv("HERDR_DEFAULT_OMP_MODEL", "Gemini-GW-LB/gemini-4-hydrogen")
+DEFAULT_SPAWN_OMP_THINKING = os.getenv("HERDR_DEFAULT_OMP_THINKING", "medium")
+
+
+def close_herdr_pane(pane_id: str) -> Dict[str, Any]:
+    """關閉指定的 Herdr Pane（若已關閉則靜默回傳 False）"""
+    target = (pane_id or "").strip()
+    if not target:
+        return {"success": False, "error": "empty_pane_id"}
+    res = run_herdr_cmd(["pane", "close", target], timeout=15.0)
+    if res.returncode != 0:
+        return {"success": False, "error": (res.stderr or res.stdout or f"Exit code {res.returncode}").strip()}
+    return {"success": True, "pane_id": target}
+
+
+def _sanitize_agent_label(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", (raw or "").strip()).strip("-_")
+    return (cleaned or "task")[:40]
+
+
+def spawn_herdr_agent(
+    cwd: str,
+    label: Optional[str] = None,
+    kind: str = "omp",
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    startup_timeout: float = 45.0,
+) -> Dict[str, Any]:
+    """原子化於目標專案目錄開啟全新 Herdr 分頁並啟動互動式 Agent（預設 OMP）。"""
+    cwd_path = Path(cwd).expanduser().resolve()
+    if not cwd_path.is_dir():
+        return {"success": False, "error": f"cwd_not_found: {cwd_path}"}
+
+    project_slug = _sanitize_agent_label(cwd_path.name)
+    suffix = time.strftime("%H%M%S")
+    agent_name = _sanitize_agent_label(label) if label else f"{project_slug}-{kind}-{suffix}"
+
+    tab_cmd = [
+        "tab", "create",
+        "--cwd", str(cwd_path),
+        "--no-focus",
+        "--label", agent_name,
+        "--env", "DISABLE_AUTO_UPDATE=true",
+        "--env", "DISABLE_UPDATE_PROMPT=true",
+    ]
+    tab_res = run_herdr_cmd(tab_cmd, timeout=20.0)
+    if tab_res.returncode != 0:
+        err = (tab_res.stderr or tab_res.stdout or f"Exit code {tab_res.returncode}").strip()
+        return {"success": False, "error": f"tab_create_failed: {err}"}
+
+    try:
+        tab_data = json.loads(tab_res.stdout or "{}")
+        root_pane = (tab_data.get("result") or {}).get("root_pane") or {}
+        pane_id = str(root_pane.get("pane_id") or "").strip()
+        tab_id = str(root_pane.get("tab_id") or ((tab_data.get("result") or {}).get("tab") or {}).get("tab_id") or "").strip()
+    except Exception as e:
+        return {"success": False, "error": f"tab_parse_failed: {e}"}
+
+    if not pane_id:
+        return {"success": False, "error": "missing_pane_id"}
+
+    # 等待 shell prompt 穩定，避免 oh-my-zsh 或初始化輸出吃字
+    time.sleep(1.2)
+    start_cmd = [
+        "agent", "start", agent_name,
+        "--kind", kind,
+        "--pane", pane_id,
+        "--timeout", str(int(max(10.0, startup_timeout) * 1000)),
+    ]
+    extra_args: List[str] = []
+    if kind == "omp":
+        eff_model = (model or DEFAULT_SPAWN_OMP_MODEL).strip()
+        eff_thinking = (thinking or DEFAULT_SPAWN_OMP_THINKING).strip()
+        if eff_model:
+            extra_args.extend(["--model", eff_model])
+        if eff_thinking:
+            extra_args.extend(["--thinking", eff_thinking])
+    elif kind == "agy":
+        if model:
+            extra_args.extend(["--model", model.strip()])
+        extra_args.append("--dangerously-skip-permissions")
+    if extra_args:
+        start_cmd.append("--")
+        start_cmd.extend(extra_args)
+
+    last_err = ""
+    for attempt in range(2):
+        start_res = run_herdr_cmd(start_cmd, timeout=startup_timeout + 15.0)
+        if start_res.returncode == 0:
+            return {
+                "success": True,
+                "agent": agent_name,
+                "pane_id": pane_id,
+                "tab_id": tab_id,
+                "cwd": str(cwd_path),
+                "kind": kind,
+                "ephemeral": True,
+            }
+        last_err = (start_res.stderr or start_res.stdout or f"Exit code {start_res.returncode}").strip()
+        if attempt == 0:
+            # 若 shell 提示或殘留字元干擾，先送 C-c 並短暫等待後重試一次
+            run_herdr_cmd(["pane", "send-keys", pane_id, "C-c"], timeout=10.0)
+            time.sleep(1.0)
+
+    close_herdr_pane(pane_id)
+    return {"success": False, "error": f"agent_start_failed: {last_err}", "pane_id": pane_id}
+
 def clean_terminal_text(raw_text: str) -> str:
     """
     清理終端可視輸出：
@@ -826,6 +933,10 @@ def _push_pending_action(
     terminal_tail: str = "",
     retry_count: int = 0,
     max_retries: int = 3,
+    pane_id: str = "",
+    ephemeral: Optional[bool] = None,
+    cwd: str = "",
+    watch_task_id: str = "",
 ) -> None:
     """將 Agent 執行進度、請示或完工摘要同步登記到後端 Action Queue（Herdr 督工抽屜）。"""
     import urllib.request
@@ -861,7 +972,14 @@ def _push_pending_action(
         payload["retry_count"] = retry_count
     if max_retries != 3:
         payload["max_retries"] = max_retries
-
+    if pane_id:
+        payload["pane_id"] = pane_id
+    if ephemeral is not None:
+        payload["ephemeral"] = bool(ephemeral)
+    if cwd:
+        payload["cwd"] = cwd
+    if watch_task_id:
+        payload["watch_task_id"] = watch_task_id
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/actions/pending",
@@ -1169,6 +1287,9 @@ def dispatch_task(
     batch_total: Optional[int] = None,
     auto_review: bool = True,
     force: bool = False,
+    pane_id: Optional[str] = None,
+    ephemeral: Optional[bool] = None,
+    cwd: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     派發任務給 Herdr Agent：
@@ -1183,6 +1304,9 @@ def dispatch_task(
         print(f"⚠️ {err_msg}", file=sys.stderr)
         return {"success": False, "agent": agent, "error": "agent_busy", "message": err_msg}
 
+    resolved_pane_id = (pane_id or (agent_info or {}).get("pane_id") or "").strip()
+    resolved_cwd = (cwd or (agent_info or {}).get("cwd") or (agent_info or {}).get("foreground_cwd") or "").strip()
+
     baseline_lines = count_session_log_lines(agent, agent_info=agent_info)
     full_prompt = prompt if not criteria else f"{prompt}\n\n【驗收標準】\n{criteria}"
     injected_prompt = inject_coordination_rule(full_prompt)
@@ -1191,10 +1315,13 @@ def dispatch_task(
         print(f"❌ 派發任務至 Herdr Agent [{agent}] 失敗: {prompt_res.get('error')}", file=sys.stderr)
         return prompt_res
 
-    res = {
+    res: Dict[str, Any] = {
         "success": True,
         "agent": agent,
         "name": name,
+        "pane_id": resolved_pane_id,
+        "cwd": resolved_cwd,
+        "ephemeral": bool(ephemeral) if ephemeral is not None else False,
         "baseline_lines": baseline_lines,
         "max_retries": max_retries,
         "injected_prompt": injected_prompt,
@@ -1202,16 +1329,7 @@ def dispatch_task(
 
     if not no_watch:
         workspace_label = resolve_workspace_label(agent, agent_info=agent_info)
-        _push_pending_action(
-            agent=agent,
-            title=workspace_label,
-            question_text="🔨 任務已派發，工人啟動執行中...",
-            options=[],
-            status="working",
-            task_prompt=prompt,
-            live_preview="已送出任務指令，等待工人回應...",
-            max_retries=max_retries,
-        )
+        watch_task_id = ""
         try:
             from task_manager import TaskManager
             tm = TaskManager()
@@ -1241,15 +1359,94 @@ def dispatch_task(
                 ttl_minutes=ttl_minutes,
             )
             res["watch_task"] = watch_task
+            watch_task_id = str(watch_task.get("task_id") or "")
             display_title = resolve_agent_display_name(agent, custom_name=name, agent_info=agent_info)
             print(f"🚀 任務已成功派發給 【{display_title}】！（最大自動重修上限：{max_retries} 次）")
-            print(f"👀 背景協調者已啟動 (Task ID: {watch_task.get('task_id')})，將於驗收通過或需確認時推播通知。")
+            print(f"👀 背景協調者已啟動 (Task ID: {watch_task_id})，將於驗收通過或需確認時推播通知。")
         except Exception as e:
             print(f"[HerdrCoordinator] ⚠️ 啟動 TaskManager 守護進程失敗: {e}", file=sys.stderr)
             res["watch_task_error"] = str(e)
+
+        _push_pending_action(
+            agent=agent,
+            title=workspace_label,
+            question_text="🔨 任務已派發，工人啟動執行中...",
+            options=[],
+            status="working",
+            task_prompt=prompt,
+            live_preview="已送出任務指令，等待工人回應...",
+            max_retries=max_retries,
+            pane_id=resolved_pane_id,
+            ephemeral=ephemeral,
+            cwd=resolved_cwd,
+            watch_task_id=watch_task_id,
+        )
     else:
         print(f"🚀 任務已成功派發給 Herdr Agent [{agent}] (略過背景守護)。")
 
+    return res
+
+
+def spawn_and_dispatch(
+    cwd: str,
+    prompt: str,
+    label: Optional[str] = None,
+    kind: str = "omp",
+    model: Optional[str] = None,
+    thinking: Optional[str] = None,
+    name: Optional[str] = None,
+    no_watch: bool = False,
+    interval: float = 3.0,
+    ttl_minutes: int = 120,
+    criteria: Optional[str] = None,
+    max_retries: int = 3,
+    batch_id: Optional[str] = None,
+    batch_total: Optional[int] = None,
+    auto_review: bool = True,
+    startup_timeout: float = 45.0,
+) -> Dict[str, Any]:
+    """原子化在目標專案目錄建立全新 Herdr 分頁 + 啟動子代理（預設 OMP）並立即派發任務。"""
+    spawned = spawn_herdr_agent(
+        cwd=cwd,
+        label=label,
+        kind=kind,
+        model=model,
+        thinking=thinking,
+        startup_timeout=startup_timeout,
+    )
+    if not spawned.get("success"):
+        print(f"❌ 建立全新 Herdr Agent 失敗: {spawned.get('error')}", file=sys.stderr)
+        return spawned
+
+    agent_name = spawned["agent"]
+    pane_id = spawned["pane_id"]
+    resolved_cwd = spawned["cwd"]
+    project_name = Path(resolved_cwd).name
+    eff_name = name or f"{project_name} · {label or kind}"
+
+    res = dispatch_task(
+        agent=agent_name,
+        prompt=prompt,
+        name=eff_name,
+        no_watch=no_watch,
+        interval=interval,
+        ttl_minutes=ttl_minutes,
+        criteria=criteria,
+        max_retries=max_retries,
+        batch_id=batch_id,
+        batch_total=batch_total,
+        auto_review=auto_review,
+        force=True,
+        pane_id=pane_id,
+        ephemeral=True,
+        cwd=resolved_cwd,
+    )
+    if not res.get("success"):
+        close_herdr_pane(pane_id)
+    else:
+        res["tab_id"] = spawned.get("tab_id", "")
+        res["kind"] = kind
+        res["spawned"] = True
     return res
 
 
@@ -1628,9 +1825,14 @@ def main():
     sub_list = subparsers.add_parser("list", help="列出所有 Herdr Agent")
     sub_list.add_argument("--json", action="store_true", help="以 JSON 格式輸出")
 
-    # dispatch
+    # dispatch (支援指定既有 --agent，或指定 --cwd 原子化開啟全新子代理)
     sub_dispatch = subparsers.add_parser("dispatch", help="派發任務並啟動背景守護")
-    sub_dispatch.add_argument("--agent", "-a", required=True, help="目標 Agent 名稱或 Pane ID")
+    sub_dispatch.add_argument("--agent", "-a", default=None, help="目標既有 Agent 名稱或 Pane ID（未提供時須指定 --cwd）")
+    sub_dispatch.add_argument("--cwd", default=None, help="目標專案絕對路徑；指定時自動開新 Herdr 分頁與全新子代理")
+    sub_dispatch.add_argument("--label", default=None, help="新開子代理的標籤名稱（搭配 --cwd 使用）")
+    sub_dispatch.add_argument("--kind", default="omp", choices=["omp", "agy"], help="新開子代理引擎（預設 omp）")
+    sub_dispatch.add_argument("--model", default=None, help="新開子代理模型（選填）")
+    sub_dispatch.add_argument("--thinking", default=None, help="OMP 思考強度（預設 medium）")
     sub_dispatch.add_argument("--prompt", "-p", required=True, help="要派發的任務 Prompt")
     sub_dispatch.add_argument("--name", "-n", default=None, help="自訂顯示名稱 (例如: 個人助理 · Git檢查)")
     sub_dispatch.add_argument("--criteria", "-c", default=None, help="驗收標準 (Definition of Done)")
@@ -1643,6 +1845,24 @@ def main():
     sub_dispatch.add_argument("--interval", type=float, default=3.0, help="守護者輪詢間隔 (秒)")
     sub_dispatch.add_argument("--ttl", type=int, default=120, help="守護進程生命週期上限 (分鐘)")
 
+    # spawn-dispatch (語意明確的原子化開新子代理派工指令)
+    sub_spawn = subparsers.add_parser("spawn-dispatch", help="於指定專案目錄原子化開啟全新子代理並派發任務")
+    sub_spawn.add_argument("--cwd", required=True, help="目標專案絕對路徑")
+    sub_spawn.add_argument("--prompt", "-p", required=True, help="要派發的任務 Prompt")
+    sub_spawn.add_argument("--label", default=None, help="新開子代理標籤名稱")
+    sub_spawn.add_argument("--kind", default="omp", choices=["omp", "agy"], help="子代理引擎（預設 omp）")
+    sub_spawn.add_argument("--model", default=None, help="指定模型（選填）")
+    sub_spawn.add_argument("--thinking", default=None, help="OMP 思考強度（預設 medium）")
+    sub_spawn.add_argument("--name", "-n", default=None, help="自訂顯示名稱")
+    sub_spawn.add_argument("--criteria", "-c", default=None, help="驗收標準 (Definition of Done)")
+    sub_spawn.add_argument("--max-retries", type=int, default=3, help="品管驗收未通過時自動打回重修上限 (預設 3 次)")
+    sub_spawn.add_argument("--batch-id", default=None, help="多任務併發批次 ID")
+    sub_spawn.add_argument("--batch-total", type=int, default=None, help="該批次總任務數")
+    sub_spawn.add_argument("--no-review", action="store_true", help="略過品管自動驗收")
+    sub_spawn.add_argument("--no-watch", action="store_true", help="僅派發任務，不啟動背景守護進程")
+    sub_spawn.add_argument("--interval", type=float, default=3.0, help="守護者輪詢間隔 (秒)")
+    sub_spawn.add_argument("--ttl", type=int, default=120, help="守護進程生命週期上限 (分鐘)")
+    sub_spawn.add_argument("--json", action="store_true", help="以 JSON 輸出派發結果")
     # watch
     sub_watch = subparsers.add_parser("watch", help="啟動背景守護監聽特定 Agent")
     sub_watch.add_argument("--agent", "-a", required=True, help="目標 Agent 名稱或 Pane ID")
@@ -1662,6 +1882,11 @@ def main():
     sub_relay.add_argument("--agent", "-a", required=True, help="目標 Agent 名稱或 Pane ID")
     sub_relay.add_argument("--answer", "-ans", required=True, help="主人的答覆內容")
 
+    # close
+    sub_close = subparsers.add_parser("close", help="關閉指定的 Herdr 暫時視窗")
+    sub_close.add_argument("--pane", default=None, help="目標 Pane ID")
+    sub_close.add_argument("--agent", "-a", default=None, help="目標 Agent 名稱（自動反查 Pane ID）")
+
     args = parser.parse_args()
 
     if args.subcommand == "list":
@@ -1672,9 +1897,53 @@ def main():
             print_agent_table(agents)
 
     elif args.subcommand == "dispatch":
-        res = dispatch_task(
-            agent=args.agent,
+        if args.cwd and not args.agent:
+            res = spawn_and_dispatch(
+                cwd=args.cwd,
+                prompt=args.prompt,
+                label=args.label,
+                kind=args.kind,
+                model=args.model,
+                thinking=args.thinking,
+                name=args.name,
+                no_watch=args.no_watch,
+                interval=args.interval,
+                ttl_minutes=args.ttl,
+                criteria=args.criteria,
+                max_retries=args.max_retries,
+                batch_id=args.batch_id,
+                batch_total=args.batch_total,
+                auto_review=not args.no_review,
+            )
+        elif args.agent:
+            res = dispatch_task(
+                agent=args.agent,
+                prompt=args.prompt,
+                name=args.name,
+                no_watch=args.no_watch,
+                interval=args.interval,
+                ttl_minutes=args.ttl,
+                criteria=args.criteria,
+                max_retries=args.max_retries,
+                batch_id=args.batch_id,
+                batch_total=args.batch_total,
+                auto_review=not args.no_review,
+                force=args.force,
+            )
+        else:
+            print("❌ dispatch 必須提供 --agent 或 --cwd", file=sys.stderr)
+            sys.exit(2)
+        if not res.get("success"):
+            sys.exit(1)
+
+    elif args.subcommand == "spawn-dispatch":
+        res = spawn_and_dispatch(
+            cwd=args.cwd,
             prompt=args.prompt,
+            label=args.label,
+            kind=args.kind,
+            model=args.model,
+            thinking=args.thinking,
             name=args.name,
             no_watch=args.no_watch,
             interval=args.interval,
@@ -1684,11 +1953,22 @@ def main():
             batch_id=args.batch_id,
             batch_total=args.batch_total,
             auto_review=not args.no_review,
-            force=args.force,
         )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
         if not res.get("success"):
             sys.exit(1)
 
+    elif args.subcommand == "close":
+        pane_target = (args.pane or "").strip()
+        if not pane_target and args.agent:
+            info = get_herdr_agent(args.agent)
+            pane_target = str((info or {}).get("pane_id") or "").strip()
+        res = close_herdr_pane(pane_target)
+        if not res.get("success"):
+            print(f"❌ 關閉分頁失敗: {res.get('error')}", file=sys.stderr)
+            sys.exit(1)
+        print(f"✅ 已關閉 Herdr 分頁 {pane_target}")
     elif args.subcommand == "watch":
         res = watch_agent(
             agent=args.agent,

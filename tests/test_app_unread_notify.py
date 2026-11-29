@@ -372,3 +372,65 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
+
+
+def test_pending_action_ephemeral_auto_close_and_respawn_followup(tmp_path):
+    """驗證 ephemeral 暫時派工在結案歸檔時自動關閉 Herdr 分頁，且歷史續派時自動重開新子代理。"""
+    import json
+    import subprocess
+    from config import settings
+
+    orig_data_dir = settings.DATA_DIR
+    settings.DATA_DIR = tmp_path
+    client = TestClient(main.app)
+    main.app.dependency_overrides[main.verify_token] = lambda: True
+    try:
+        r_create = client.post("/api/actions/pending", json={
+            "agent": "demo-omp-090000",
+            "title": "demo · omp · w22:p1",
+            "question": "✅ 完成項目\n- 已完成",
+            "status": "completed",
+            "task_prompt": "新增單元測試",
+            "pane_id": "w22:p1",
+            "ephemeral": True,
+            "cwd": str(tmp_path),
+        })
+        assert r_create.status_code == 200
+        act = r_create.json()["action"]
+        assert act["pane_id"] == "w22:p1"
+        assert act["ephemeral"] is True
+        assert act["cwd"] == str(tmp_path)
+
+        # 結案歸檔應自動執行 herdr_coordinator.py close --pane w22:p1
+        close_proc = MagicMock(returncode=0, stdout="closed", stderr="")
+        with patch.object(subprocess, "run", return_value=close_proc) as mock_close:
+            r_arch = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
+                "answer": "",
+                "dismiss": True,
+            })
+        assert r_arch.status_code == 200
+        body_arch = r_arch.json()
+        assert body_arch["pane_closed"] is True
+        assert body_arch["history"][0]["pane_closed"] is True
+        close_args = mock_close.call_args[0][0]
+        assert "close" in close_args and "--pane" in close_args and "w22:p1" in close_args
+
+        # 從已關窗的歷史卡片喚醒續派 -> 自動走 spawn-dispatch 重開新視窗
+        respawn_stdout = json.dumps({"success": True, "agent": "demo-omp-090500", "pane_id": "w22:p9"})
+        respawn_proc = MagicMock(returncode=0, stdout=respawn_stdout, stderr="")
+        with patch.object(subprocess, "run", return_value=respawn_proc) as mock_respawn:
+            r_fu = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
+                "answer": "補上錯誤處理",
+                "dismiss": False,
+                "action": "followup",
+            })
+        assert r_fu.status_code == 200
+        body_fu = r_fu.json()
+        assert body_fu["dispatched_to"] == "herdr_followup_respawn"
+        assert body_fu["actions"][0]["agent"] == "demo-omp-090500"
+        assert body_fu["actions"][0]["pane_id"] == "w22:p9"
+        assert body_fu["actions"][0]["pane_closed"] is False
+        assert "spawn-dispatch" in mock_respawn.call_args[0][0]
+    finally:
+        main.app.dependency_overrides.pop(main.verify_token, None)
+        settings.DATA_DIR = orig_data_dir

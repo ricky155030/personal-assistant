@@ -716,3 +716,68 @@ def test_record_task_to_history_and_memory_logs_chat_bubble_by_default():
         "exit_code": 0,
     }
 
+
+
+def test_spawn_herdr_agent_and_retry_and_close(tmp_path):
+    from scripts.herdr_coordinator import spawn_herdr_agent, close_herdr_pane
+
+    tab_ok = MagicMock(returncode=0, stdout=json.dumps({
+        "result": {"root_pane": {"pane_id": "w20:p1", "tab_id": "w20:t1"}}
+    }), stderr="")
+    start_fail = MagicMock(returncode=1, stdout="", stderr="prompt eaten")
+    ctrl_c = MagicMock(returncode=0, stdout="", stderr="")
+    start_ok = MagicMock(returncode=0, stdout=json.dumps({"result": {"agent": {"pane_id": "w20:p1"}}}), stderr="")
+    close_ok = MagicMock(returncode=0, stdout=json.dumps({"result": {}}), stderr="")
+
+    with patch("scripts.herdr_coordinator.time.sleep"), \
+         patch("scripts.herdr_coordinator.run_herdr_cmd", side_effect=[tab_ok, start_fail, ctrl_c, start_ok]) as mock_cmd:
+        res = spawn_herdr_agent(cwd=str(tmp_path), label="my_task", kind="omp", model="M/test", thinking="high")
+    assert res["success"] is True
+    assert res["agent"] == "my_task"
+    assert res["pane_id"] == "w20:p1"
+    assert res["ephemeral"] is True
+    # 應包含停用 oh-my-zsh 更新的環境變數與重試 C-c
+    first_call = mock_cmd.call_args_list[0][0][0]
+    assert "DISABLE_AUTO_UPDATE=true" in first_call
+    assert "DISABLE_UPDATE_PROMPT=true" in first_call
+    assert mock_cmd.call_args_list[2][0][0] == ["pane", "send-keys", "w20:p1", "C-c"]
+
+    # 兩次啟動皆失敗時應自動關閉暫時分頁
+    with patch("scripts.herdr_coordinator.time.sleep"), \
+         patch("scripts.herdr_coordinator.run_herdr_cmd", side_effect=[tab_ok, start_fail, ctrl_c, start_fail, close_ok]) as mock_cmd2:
+        res_fail = spawn_herdr_agent(cwd=str(tmp_path), label="bad_task", kind="omp")
+    assert res_fail["success"] is False
+    assert mock_cmd2.call_args_list[-1][0][0] == ["pane", "close", "w20:p1"]
+
+    # close_herdr_pane 空值檢查
+    assert close_herdr_pane("")["success"] is False
+
+
+def test_spawn_and_dispatch_marks_ephemeral_and_cleans_up_on_dispatch_error(tmp_path):
+    from scripts.herdr_coordinator import spawn_and_dispatch
+
+    fake_spawn = {
+        "success": True,
+        "agent": "proj-omp-123456",
+        "pane_id": "w21:p2",
+        "tab_id": "w21:t2",
+        "cwd": str(tmp_path),
+        "kind": "omp",
+        "ephemeral": True,
+    }
+    with patch("scripts.herdr_coordinator.spawn_herdr_agent", return_value=fake_spawn), \
+         patch("scripts.herdr_coordinator.dispatch_task", return_value={"success": True, "agent": "proj-omp-123456"}) as mock_disp:
+        res = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試", label="proj-test")
+    assert res["success"] is True
+    assert res["spawned"] is True
+    assert mock_disp.call_args.kwargs["ephemeral"] is True
+    assert mock_disp.call_args.kwargs["pane_id"] == "w21:p2"
+    assert mock_disp.call_args.kwargs["cwd"] == str(tmp_path)
+
+    # dispatch 失敗時應自動關閉剛剛開啟的 pane
+    with patch("scripts.herdr_coordinator.spawn_herdr_agent", return_value=fake_spawn), \
+         patch("scripts.herdr_coordinator.dispatch_task", return_value={"success": False, "error": "boom"}), \
+         patch("scripts.herdr_coordinator.close_herdr_pane") as mock_close:
+        res_err = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試")
+    assert res_err["success"] is False
+    mock_close.assert_called_once_with("w21:p2")

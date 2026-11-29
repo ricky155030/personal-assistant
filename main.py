@@ -222,13 +222,17 @@ class PendingActionCreateRequest(BaseModel):
     terminal_tail: str = ""
     retry_count: int = 0
     max_retries: int = 3
+    pane_id: str = ""
+    ephemeral: Optional[bool] = None
+    cwd: str = ""
+    watch_task_id: str = ""
 
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
     dismiss: bool = False
     action: Optional[str] = None
-
+    close_pane: Optional[bool] = None
 
 _PENDING_ACTIONS_LOCK = threading.Lock()
 
@@ -319,6 +323,10 @@ def _upsert_pending_action(
     terminal_tail: str = "",
     retry_count: int = 0,
     max_retries: int = 3,
+    pane_id: str = "",
+    ephemeral: Optional[bool] = None,
+    cwd: str = "",
+    watch_task_id: str = "",
 ) -> dict:
     import uuid
     now_iso = datetime.now().isoformat()
@@ -378,6 +386,10 @@ def _upsert_pending_action(
             "terminal_tail": (terminal_tail or "").strip() or ((existing or {}).get("terminal_tail") or "" if effective_status != "working" else ""),
             "retry_count": int(retry_count),
             "max_retries": int(max_retries),
+            "pane_id": (pane_id or "").strip() or ((existing or {}).get("pane_id") or ""),
+            "ephemeral": bool(ephemeral) if ephemeral is not None else bool((existing or {}).get("ephemeral", False)),
+            "cwd": (cwd or "").strip() or ((existing or {}).get("cwd") or ""),
+            "watch_task_id": (watch_task_id or "").strip() or ((existing or {}).get("watch_task_id") or ""),
             "round_no": round_no,
             "rounds": rounds,
         }
@@ -2117,6 +2129,10 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
         terminal_tail=req.terminal_tail,
         retry_count=req.retry_count,
         max_retries=req.max_retries,
+        pane_id=req.pane_id,
+        ephemeral=req.ephemeral,
+        cwd=req.cwd,
+        watch_task_id=req.watch_task_id,
     )
     with _PENDING_ACTIONS_LOCK:
         items = _load_pending_actions()
@@ -2156,6 +2172,31 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
     is_tracked_lifecycle = bool(target.get("task_prompt") or target.get("rounds") or target_status in ("working", "retrying", "completed", "archived"))
 
     if req.dismiss:
+        pane_closed = False
+        if not from_history and is_tracked_lifecycle and not (target.get("source") or "").startswith("brain"):
+            should_close = req.close_pane if req.close_pane is not None else bool(target.get("ephemeral"))
+            if should_close:
+                pane_id_val = (target.get("pane_id") or "").strip()
+                agent_val = (target.get("agent") or "").strip()
+                close_cmd = [sys.executable, "scripts/herdr_coordinator.py", "close"]
+                if pane_id_val:
+                    close_cmd.extend(["--pane", pane_id_val])
+                elif agent_val:
+                    close_cmd.extend(["--agent", agent_val])
+                if len(close_cmd) > 3:
+                    try:
+                        cproc = subprocess.run(
+                            close_cmd,
+                            cwd=str(settings.BASE_DIR),
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        pane_closed = (cproc.returncode == 0)
+                    except Exception:
+                        pane_closed = False
+
         with _PENDING_ACTIONS_LOCK:
             if from_history:
                 new_hist = [x for x in _load_herdr_history() if x.get("id") != action_id]
@@ -2163,7 +2204,10 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 remaining = _load_pending_actions()
             else:
                 if is_tracked_lifecycle and not (target.get("source") or "").startswith("brain"):
-                    _archive_herdr_action(target)
+                    archived_target = dict(target)
+                    if pane_closed:
+                        archived_target["pane_closed"] = True
+                    _archive_herdr_action(archived_target)
                 remaining = [x for x in _load_pending_actions() if x.get("id") != action_id]
                 _save_pending_actions(remaining)
             history_out = _load_herdr_history()
@@ -2172,6 +2216,7 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
             "status": "ok",
             "relayed": False,
             "dispatched_to": "archived" if is_tracked_lifecycle else None,
+            "pane_closed": pane_closed,
             "actions": remaining,
             "count": len(remaining),
             "attention_count": attention_count,
@@ -2212,7 +2257,13 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
         is_followup = (req.action == "followup") or (target_status in ("completed", "archived")) or from_history
 
         if is_followup:
-            if agent_target:
+            target_cwd = (target.get("cwd") or "").strip()
+            new_agent_target = agent_target
+            new_pane_id = (target.get("pane_id") or "").strip()
+            new_ephemeral = bool(target.get("ephemeral", False))
+
+            use_spawn_fallback = bool(target.get("pane_closed") and target_cwd)
+            if agent_target and not use_spawn_fallback:
                 proc = subprocess.run(
                     [
                         sys.executable,
@@ -2230,10 +2281,46 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                     text=True,
                     timeout=20,
                 )
-                if proc.returncode != 0:
+                if proc.returncode == 0:
+                    relayed = True
+                    dispatched_to = "herdr_followup"
+                elif target_cwd:
+                    use_spawn_fallback = True
+                else:
                     raise HTTPException(status_code=502, detail=proc.stderr.strip() or "續派任務失敗")
+
+            if use_spawn_fallback and target_cwd:
+                sproc = subprocess.run(
+                    [
+                        sys.executable,
+                        "scripts/herdr_coordinator.py",
+                        "spawn-dispatch",
+                        "--cwd",
+                        target_cwd,
+                        "--prompt",
+                        answer_text,
+                        "--json",
+                    ],
+                    cwd=str(settings.BASE_DIR),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=75,
+                )
+                if sproc.returncode != 0:
+                    raise HTTPException(status_code=502, detail=sproc.stderr.strip() or "原視窗已關閉且重開子代理續派失敗")
+                try:
+                    lines = [ln.strip() for ln in (sproc.stdout or "").splitlines() if ln.strip()]
+                    sdata = json.loads(lines[-1]) if lines else {}
+                    if sdata.get("agent"):
+                        new_agent_target = str(sdata["agent"])
+                    if sdata.get("pane_id"):
+                        new_pane_id = str(sdata["pane_id"])
+                    new_ephemeral = True
+                except Exception:
+                    pass
                 relayed = True
-                dispatched_to = "herdr_followup"
+                dispatched_to = "herdr_followup_respawn"
 
             with _PENDING_ACTIONS_LOCK:
                 current_items = _load_pending_actions()
@@ -2248,6 +2335,10 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                         "tool_count": int(target.get("tool_count") or 0),
                     })
                 updated_card = dict(target)
+                updated_card["agent"] = new_agent_target
+                updated_card["pane_id"] = new_pane_id
+                updated_card["ephemeral"] = new_ephemeral
+                updated_card["pane_closed"] = False
                 updated_card["status"] = "working"
                 updated_card["round_no"] = prev_round_no + 1
                 updated_card["rounds"] = prev_rounds
@@ -2262,7 +2353,7 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["retry_count"] = 0
                 updated_card["updated_at"] = now_iso
 
-                remaining = [x for x in current_items if x.get("id") != action_id and x.get("agent") != agent_target]
+                remaining = [x for x in current_items if x.get("id") != action_id and x.get("agent") not in (agent_target, new_agent_target)]
                 remaining.insert(0, updated_card)
                 _save_pending_actions(remaining)
 
