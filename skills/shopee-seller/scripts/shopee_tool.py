@@ -1503,15 +1503,48 @@ def handle_shopee_login(
     if not username or not password:
         print("[handle_shopee_login] 缺少 SHOPEE_USERNAME 或 SHOPEE_PASSWORD")
         return False
+    def _dismiss_login_modals() -> int:
+        """關閉登入頁可能出現的語言選擇或公告遮罩（如 #modal / [role=dialog]）。"""
+        dismissed = 0
+        try:
+            # 1. 優先精準點擊 #modal 內的按鈕（如「繁體中文」、「確認」、「關閉」）
+            modal_btns = page.locator('#modal button, [role="dialog"] button').filter(
+                has_text=re.compile(r"^\s*(繁體中文|確認|確定|我知道了|關閉|Close|OK)\s*$", re.I)
+            )
+            if modal_btns.count() > 0:
+                for idx in range(min(modal_btns.count(), 3)):
+                    try:
+                        b = modal_btns.nth(idx)
+                        if b.is_visible():
+                            b.click(timeout=3000)
+                            dismissed += 1
+                            time.sleep(0.5)
+                            break
+                    except Exception:
+                        continue
+            # 2. 若仍有可見 #modal 遮罩，嘗試點擊關閉圖示或按 Escape
+            modal_children = page.locator('#modal > *')
+            if modal_children.count() > 0:
+                close_btn = page.locator('#modal [aria-label*="close" i], #modal [class*="close" i], #modal button:has-text("×")').first
+                if close_btn.count() > 0:
+                    try:
+                        close_btn.click(timeout=2000)
+                        dismissed += 1
+                        time.sleep(0.4)
+                    except Exception:
+                        pass
+                if page.locator('#modal > *').count() > 0:
+                    try:
+                        page.keyboard.press("Escape")
+                        time.sleep(0.3)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return dismissed
+
     try:
-        # 若頁面跳出「選擇語言」彈窗（#modal），先點選「繁體中文」解除遮罩
-        lang_btn = page.locator('#modal button, #modal div').filter(has_text="繁體中文").last
-        if page.locator("#modal").count() > 0 and lang_btn.count() > 0:
-            try:
-                lang_btn.click(timeout=3000)
-                time.sleep(0.5)
-            except Exception:
-                pass
+        _dismiss_login_modals()
 
         user_input = page.locator('input[name="loginKey"], input[placeholder*="Email"], input[type="text"]').first
         pwd_input = page.locator('input[name="password"], input[placeholder*="密碼"], input[type="password"]').first
@@ -1519,9 +1552,15 @@ def handle_shopee_login(
             user_input.fill(username)
             pwd_input.fill(password)
             time.sleep(0.5)
+            _dismiss_login_modals()
             btn = page.locator('button').filter(has_text="登入").first
             if btn.count() > 0:
-                btn.click()
+                try:
+                    btn.click(timeout=8000)
+                except Exception:
+                    # 若點擊當下才跳出 #modal 遮罩，解除後重試一次
+                    _dismiss_login_modals()
+                    btn.click(timeout=10000)
                 # 等待跳離登入頁（最多 timeout 秒）
                 deadline = time.perf_counter() + timeout
                 while time.perf_counter() < deadline:

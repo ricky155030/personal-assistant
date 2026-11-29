@@ -147,7 +147,7 @@ def _load_login_helpers():
     ]
     mod_ast = ast.Module(body=nodes, type_ignores=[])
     ast.fix_missing_locations(mod_ast)
-    ns = {"urllib": urllib, "time": time, "sys": sys}
+    ns = {"urllib": urllib, "time": time, "sys": sys, "re": re}
     exec(compile(mod_ast, str(SHOPEE_TOOL_PATH), "exec"), ns)
     return ns
 
@@ -192,6 +192,90 @@ def test_handle_shopee_login_waits_for_otp_and_resumes(monkeypatch):
     assert ok is True
     assert len(alerts) == 1
     assert "verify/ivs" in alerts[0]
+
+
+def test_handle_shopee_login_dismisses_late_language_modal_and_retries_click(monkeypatch):
+    ns = _load_login_helpers()
+    handle_login = ns["handle_shopee_login"]
+    monkeypatch.setattr(ns["time"], "sleep", lambda _s: None)
+    monkeypatch.setenv("SHOPEE_USERNAME", "demo_user")
+    monkeypatch.setenv("SHOPEE_PASSWORD", "demo_pass")
+
+    state = {"modal_open": False, "login_clicks": 0, "lang_clicks": 0, "logged_in": False}
+
+    class _Elem:
+        def __init__(self, kind):
+            self.kind = kind
+
+        def count(self):
+            if self.kind == "lang_btn":
+                return 1 if state["modal_open"] else 0
+            if self.kind == "modal_children":
+                return 1 if state["modal_open"] else 0
+            if self.kind in ("user", "pwd", "login_btn"):
+                return 1
+            return 0
+
+        @property
+        def first(self):
+            return self
+
+        def nth(self, _i):
+            return self
+
+        def filter(self, has_text=None):
+            if self.kind == "modal_btns" and has_text is not None:
+                return _Elem("lang_btn")
+            if self.kind == "all_btns" and has_text == "登入":
+                return _Elem("login_btn")
+            return _Elem("empty")
+
+        def is_visible(self):
+            return self.count() > 0
+
+        def fill(self, _val):
+            return None
+
+        def click(self, timeout=None):
+            if self.kind == "lang_btn":
+                state["lang_clicks"] += 1
+                state["modal_open"] = False
+                return None
+            if self.kind == "login_btn":
+                state["login_clicks"] += 1
+                if state["login_clicks"] == 1:
+                    # 模擬按下登入瞬間才跳出 #modal 遮罩攔截點擊
+                    state["modal_open"] = True
+                    raise RuntimeError("subtree intercepts pointer events")
+                assert state["modal_open"] is False
+                state["logged_in"] = True
+                return None
+            return None
+
+    class _LoginPage:
+        @property
+        def url(self):
+            if state["logged_in"]:
+                return "https://seller.shopee.tw/portal/product-mass/import/upload"
+            return "https://accounts.shopee.tw/seller/login?next=upload"
+
+        def locator(self, selector):
+            if "#modal button" in selector:
+                return _Elem("modal_btns")
+            if selector == "#modal > *":
+                return _Elem("modal_children")
+            if "loginKey" in selector:
+                return _Elem("user")
+            if "password" in selector:
+                return _Elem("pwd")
+            if selector == "button":
+                return _Elem("all_btns")
+            return _Elem("empty")
+
+    ok = handle_login(_LoginPage(), timeout=5.0, otp_wait_timeout=0.0)
+    assert ok is True
+    assert state["lang_clicks"] == 1
+    assert state["login_clicks"] == 2
 
 
 def test_async_upload_uses_zero_coupling_task_manager_sync():
