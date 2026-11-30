@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.9.0",
+          "buildVersion": "212",
+          "date": "2026-11-30T10:10:11Z",
+          "localizedDescription": "重構設定頁面並新增語音打斷開關、自動掛斷時間與快取診斷工具",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.0/MacMiniAssistant.ipa",
+          "size": 5161921,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.8.9",
-          "buildVersion": "210",
-          "date": "2026-11-30T03:58:31Z",
-          "localizedDescription": "新增頂部導覽列一鍵壓縮 Context 快捷按鈕並置頂記憶卡片",
+          "buildVersion": "211",
+          "date": "2026-11-30T10:08:38Z",
+          "localizedDescription": "重構設定頁並新增語音打斷開關、自動掛斷時間與快取診斷工具",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.9/MacMiniAssistant.ipa",
-          "size": 5127165,
+          "size": 5161921,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.1/MacMiniAssistant.ipa",
           "size": 5109105,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.8.0",
-          "buildVersion": "192",
-          "date": "2026-11-29T00:53:53Z",
-          "localizedDescription": "Herdr 派工全面升級：輸入框 @ 選單支援指定專案直派新 OMP 子代理、督工卡片顯示品管打回原因與一鍵中止按鈕、結案歸檔自動關閉暫時分頁",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.0/MacMiniAssistant.ipa",
-          "size": 5063541,
           "minOSVersion": "17.0"
         }
       ]
