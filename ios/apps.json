@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.8.8",
+          "buildVersion": "208",
+          "date": "2026-11-30T00:14:32Z",
+          "localizedDescription": "修復 Herdr 督工卡片需求摘要持久化與進度區塊字體統一",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.8/MacMiniAssistant.ipa",
+          "size": 5098109,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.8.7",
-          "buildVersion": "206",
-          "date": "2026-11-29T13:09:41Z",
-          "localizedDescription": "修正輸入框為空時語音對談按鈕消失的條件分支錯誤",
+          "buildVersion": "207",
+          "date": "2026-11-30T00:12:53Z",
+          "localizedDescription": "fix(ios,herdr): persist refined task summary and unify progress font size",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.7/MacMiniAssistant.ipa",
-          "size": 5102226,
+          "size": 5098108,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "新增每日記憶沉澱專屬紫色摺疊卡片氣泡，自動與藍紅背景回報視覺區隔",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.6/MacMiniAssistant.ipa",
           "size": 4950967,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.7.5",
-          "buildVersion": "189",
-          "date": "2026-11-27T06:16:20Z",
-          "localizedDescription": "左上角模型氣泡改為彈性寬度顯示完整名稱，第二列統一顯示主腦引擎、英文思考深度、7天額度與精簡重設倒數",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.7.5/MacMiniAssistant.ipa",
-          "size": 4949615,
           "minOSVersion": "17.0"
         }
       ]
