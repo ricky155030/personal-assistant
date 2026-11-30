@@ -1037,7 +1037,8 @@ def test_refine_task_requirement_and_persist_summary(tmp_path):
             "task_summary": "- 正規化圖表模型分線，移除後綴\n- 精簡雙欄卡片版面佈局",
         }),
     )
-    with patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=None), \
+         patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
          patch("scripts.herdr_coordinator.subprocess.run", return_value=mock_proc):
         req_meta = refine_task_requirement_for_action_queue(
             "gemini-ai-gateway · omp",
@@ -1069,3 +1070,48 @@ def test_refine_task_requirement_and_persist_summary(tmp_path):
         )
         assert updated["task_title"] == "重構 Dashboard 模型分線與佈局"
         assert updated["task_summary"] == req_meta["task_summary"]
+
+
+def test_refine_task_requirement_prefers_local_gateway_and_api_persists_summary(tmp_path):
+    from fastapi.testclient import TestClient
+    import main as app_main
+    from scripts.herdr_coordinator import refine_task_requirement_for_action_queue
+
+    gw_result = {
+        "task_title": "放寬上游逾時並加入 TTL 快取",
+        "task_summary": "- 放寬 FinLab 上游請求逾時門檻\n- 新增 180 秒 TTL 與舊快取降級機制",
+    }
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=gw_result) as mock_gw, \
+         patch("scripts.herdr_coordinator.subprocess.run") as mock_sub:
+        req_meta = refine_task_requirement_for_action_queue(
+            "market-ticker · omp",
+            "針對 market-ticker 解決部分子服務逾時問題...",
+        )
+    mock_gw.assert_called_once()
+    mock_sub.assert_not_called()
+    assert req_meta["task_title"] == "放寬上游逾時並加入 TTL 快取"
+    assert "180 秒 TTL" in req_meta["task_summary"]
+
+    orig_data_dir = app_main.settings.DATA_DIR
+    app_main.settings.DATA_DIR = tmp_path
+    client = TestClient(app_main.app)
+    app_main.app.dependency_overrides[app_main.verify_token] = lambda: True
+    try:
+        resp = client.post("/api/actions/pending", json={
+            "agent": "omp-api-summary",
+            "title": "market-ticker · omp",
+            "question": "🔨 執行中",
+            "status": "working",
+            "task_prompt": "原始完整需求長文",
+            "task_title": req_meta["task_title"],
+            "task_summary": req_meta["task_summary"],
+            "question_items": [{"id": "Q1", "title": "Q1: 確認方案", "options": ["選項 1: A"]}],
+        })
+        assert resp.status_code == 200
+        action = resp.json()["action"]
+        assert action["task_title"] == req_meta["task_title"]
+        assert action["task_summary"] == req_meta["task_summary"]
+        assert len(action["question_items"]) == 1
+    finally:
+        app_main.app.dependency_overrides.pop(app_main.verify_token, None)
+        app_main.settings.DATA_DIR = orig_data_dir

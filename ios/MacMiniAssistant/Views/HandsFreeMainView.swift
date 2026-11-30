@@ -5377,10 +5377,7 @@ private struct PendingActionsSheetView: View {
                     Text("⏳ 進度")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(item.isRetrying ? .yellow : Color(red: 0.43, green: 0.91, blue: 0.72))
-                    Text(progressText)
-                        .font(.system(size: 12))
-                        .foregroundColor(item.isRetrying ? .yellow.opacity(0.95) : .white.opacity(0.84))
-                        .textSelection(.enabled)
+                    MarkdownMessageView(content: progressText)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)

@@ -1052,13 +1052,45 @@ def _compact_bullet_fallback(raw_clean: str, max_chars: int = 300) -> str:
     return joined
 
 
+def _refine_via_local_gateway(
+    req_prompt: str,
+    timeout_sec: float = 12.0,
+) -> Optional[Dict[str, Any]]:
+    """透過本機 Gemini Load Balancer (8786) 呼叫輕量模型快速精煉任務需求。"""
+    import urllib.request
+    gw_url = os.getenv("HERDR_REFINE_LLM_URL", "http://127.0.0.1:8786/v1/chat/completions").strip()
+    gw_model = os.getenv("HERDR_REFINE_LLM_MODEL", "gemini-4-neon").strip()
+    if not gw_url:
+        return None
+    payload = {
+        "model": gw_model,
+        "messages": [{"role": "user", "content": req_prompt}],
+        "temperature": 0.2,
+    }
+    req = urllib.request.Request(
+        gw_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    raw_out = str(body["choices"][0]["message"]["content"]).strip()
+    m = re.search(r"\{[\s\S]*\}", raw_out)
+    if not m:
+        return None
+    parsed = json.loads(m.group(0))
+    return parsed if isinstance(parsed, dict) else None
+
+
 def refine_task_requirement_for_action_queue(
     workspace_label: str,
     task_prompt: str,
     timeout_sec: float = 15.0,
 ) -> Dict[str, str]:
     """
-    透過無狀態 `agy -p` 解析交辦需求，萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
+    優先透過本機輕量 LLM 閘道（8786 `gemini-4-neon`）並備援無狀態 `agy -p` 解析交辦需求，
+    萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
     失敗或超時時自動降級為本地精簡標題與條列摘要。
     """
     raw_clean = (task_prompt or "").strip()
@@ -1071,10 +1103,6 @@ def refine_task_requirement_for_action_queue(
     if not raw_clean:
         return fallback
 
-    agy_bin = get_agy_bin()
-    if not agy_bin:
-        return fallback
-
     req_prompt = (
         f"你是技術專案秘書。請從以下派發給專案「{workspace_label}」的原始任務需求中，"
         "提煉一個精簡標題與條列化需求重點。嚴格輸出合法 JSON（勿加 markdown 圍欄）：\n"
@@ -1084,28 +1112,39 @@ def refine_task_requirement_for_action_queue(
         f"【原始交辦需求】\n{raw_clean[:1500]}"
     )
 
+    parsed: Optional[Dict[str, Any]] = None
     try:
-        proc = subprocess.run(
-            [agy_bin, "-p", req_prompt],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-        )
-        raw_out = (proc.stdout or "").strip()
-        m = re.search(r"\{[\s\S]*\}", raw_out)
-        if m:
-            parsed = json.loads(m.group(0))
-            t_title = str(parsed.get("task_title") or "").strip()[:36]
-            t_summary = str(parsed.get("task_summary") or "").strip()[:280]
-            if t_title or t_summary:
-                return {
-                    "task_title": t_title or fallback_title,
-                    "task_summary": t_summary or fallback_summary,
-                }
-    except Exception as e:
-        print(f"[HerdrCoordinator] ℹ️ 需求標題精煉降級: {e}", file=sys.stderr)
+        parsed = _refine_via_local_gateway(req_prompt, timeout_sec=min(timeout_sec, 12.0))
+    except Exception as gw_err:
+        print(f"[HerdrCoordinator] ℹ️ 本機閘道需求精煉改走 agy 備援: {gw_err}", file=sys.stderr)
+
+    if not parsed:
+        agy_bin = get_agy_bin()
+        if agy_bin:
+            try:
+                proc = subprocess.run(
+                    [agy_bin, "-p", req_prompt],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+                raw_out = (proc.stdout or "").strip()
+                m = re.search(r"\{[\s\S]*\}", raw_out)
+                if m:
+                    parsed = json.loads(m.group(0))
+            except Exception as e:
+                print(f"[HerdrCoordinator] ℹ️ 需求標題精煉降級: {e}", file=sys.stderr)
+
+    if isinstance(parsed, dict):
+        t_title = str(parsed.get("task_title") or "").strip()[:36]
+        t_summary = str(parsed.get("task_summary") or "").strip()[:280]
+        if t_title or t_summary:
+            return {
+                "task_title": t_title or fallback_title,
+                "task_summary": t_summary or fallback_summary,
+            }
 
     return fallback
 
