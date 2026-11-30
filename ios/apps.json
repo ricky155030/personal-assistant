@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.9.1",
+          "buildVersion": "214",
+          "date": "2026-11-30T11:19:06Z",
+          "localizedDescription": "優化系統分享選單預覽徽章、雙模式快捷指令與多行自適應輸入體驗",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.1/MacMiniAssistant.ipa",
+          "size": 5219425,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.9.0",
-          "buildVersion": "212",
-          "date": "2026-11-30T10:10:11Z",
-          "localizedDescription": "重構設定頁面並新增語音打斷開關、自動掛斷時間與快取診斷工具",
+          "buildVersion": "213",
+          "date": "2026-11-30T11:17:50Z",
+          "localizedDescription": "優化分享選單預覽徽章、雙模式快捷指令與多行輸入體驗",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.0/MacMiniAssistant.ipa",
-          "size": 5161921,
+          "size": 5219423,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "Herdr 督工中心多題決策分組勾選與合併送出預檢",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.2/MacMiniAssistant.ipa",
           "size": 5153403,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.8.1",
-          "buildVersion": "195",
-          "date": "2026-11-29T10:12:09Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.1/MacMiniAssistant.ipa",
-          "size": 5109105,
           "minOSVersion": "17.0"
         }
       ]
