@@ -633,6 +633,10 @@ public final class VoiceSessionCoordinator: ObservableObject {
             if let snap = await apiClient.fetchQuotaStatus(forceRefresh: true) {
                 self.quotaSnapshot = snap
             }
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if !self.isCompactingContext && !self.isRestartingBrain {
+                self.compactStatusMessage = nil
+            }
         }
     }
 

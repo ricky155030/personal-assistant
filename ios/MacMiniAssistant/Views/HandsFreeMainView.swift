@@ -240,6 +240,45 @@ struct HandsFreeMainView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+
+                // 一鍵壓縮 Context 狀態提示橫幅（執行中與完成結果即時浮現，3.5 秒後自動收起）
+                if let compactMsg = coordinator.compactStatusMessage {
+                    HStack(spacing: 8) {
+                        if coordinator.isCompactingContext {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(.purple)
+                        } else {
+                            Image(systemName: compactMsg.hasPrefix("✅") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(compactMsg.hasPrefix("✅") ? .cyan : .orange)
+                        }
+                        Text(compactMsg)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.92))
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        if !coordinator.isCompactingContext {
+                            Button(action: { coordinator.compactStatusMessage = nil }) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundColor(Color(white: 0.55))
+                                    .frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(red: 0.13, green: 0.09, blue: 0.22).opacity(0.92))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.purple.opacity(0.45), lineWidth: 1))
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
                 // 除錯診斷 HUD（於設定頁開啟）
                 if coordinator.showDebugHUD {
                     debugHUDView
@@ -825,6 +864,31 @@ struct HandsFreeMainView: View {
 
             // 右側：合併式「用量」膠囊（Context 佔比 + 當前模型配額），點擊開啟完整系統狀態面板
             usageCapsuleButton
+
+            // 一鍵壓縮 Context 快捷按鈕（免點開用量面板下滑）
+            Button(action: {
+                haptic.impactOccurred()
+                isInputFocused = false
+                coordinator.compactBrainContext()
+            }) {
+                Group {
+                    if coordinator.isCompactingContext {
+                        ProgressView()
+                            .scaleEffect(0.7)
+                            .tint(.purple)
+                    } else {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.purple)
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .liquidGlass(in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(coordinator.isCompactingContext || coordinator.isRestartingBrain || coordinator.isProcessingOrSpeaking)
+            .opacity((coordinator.isCompactingContext || coordinator.isRestartingBrain || coordinator.isProcessingOrSpeaking) ? 0.45 : 1.0)
+            .accessibilityLabel("一鍵壓縮 Context 記憶")
 
             // Herdr 派工督工抽屜 (Action Queue) 按鈕：
             // 🟠 待決策 -> 橘色數字徽章；🔵 完工待檢閱 -> 藍色數字徽章；🟢 執行中 -> 小綠點
@@ -3617,22 +3681,22 @@ struct QuotaDetailSheetView: View {
 
                 ScrollView {
                     VStack(spacing: 14) {
+                        // 1. ACP 統一大腦 Context 記憶容量（置頂免滑動即可操作）
+                        contextMemoryCard
+
                         if coordinator.selectedEngineId == "omp" {
                             ompGatewaysCard
                         }
 
-                        // 1. AGY 標準 5 小時 / 7 天對稱雙欄配額卡片
+                        // 2. AGY 標準 5 小時 / 7 天對稱雙欄配額卡片
                         agySymmetricQuotaCard
 
                         if coordinator.selectedEngineId != "omp" && !snap.gateways.isEmpty {
                             ompGatewaysCard
                         }
 
-                        // 2. Prompt / Flow Credits 配額卡片
+                        // 3. Prompt / Flow Credits 配額卡片
                         creditsCard
-
-                        // 3. ACP 統一大腦 Context 記憶容量
-                        contextMemoryCard
                     }
                     .padding(16)
                 }
