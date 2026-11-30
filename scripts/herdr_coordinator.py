@@ -93,6 +93,37 @@ STATUSLINE_MARKERS = [
     "訂閱方案:",
 ]
 
+# Nerd Font 私有區圖示轉譯對照（iOS 原生等寬字型不含 PUA 字元，會退化成方框問號）
+_NERD_FONT_ICON_MAP = {
+    "\uf096": "[ ]",       # fa-square-o (未勾選待辦)
+    "\U000f0131": "[ ]",   # md-checkbox_blank_outline
+    "\uf046": "[x]",       # fa-check-square-o (已勾選待辦)
+    "\uf14a": "[x]",       # fa-check-square
+    "\U000f0132": "[x]",   # md-checkbox_marked
+    "\U000f0134": "[x]",   # md-checkbox_marked_outline
+    "\uf00c": "✓",         # fa-check
+    "\U000f012c": "✓",     # md-check
+    "\uf00d": "✗",         # fa-times
+    "\U000f0156": "✗",     # md-close
+    "\uf071": "!",         # fa-warning
+    "\U000f0026": "!",     # md-alert
+    "\U000f12b7": "⏳",     # working indicator
+}
+_OMP_STATUSLINE_ICONS = ("\U000f0aa1", "\uf115", "\uf126", "\ue70f", "\U000f0068")
+_OMP_STATUSLINE_CTX_RE = re.compile(r"\d+(?:\.\d+)?%/\d+[kKmM]\b")
+
+
+def sanitize_terminal_icons(text: str) -> str:
+    """將終端機 Nerd Font 私有區圖示轉譯為通用符號並濾除其餘不可顯示 PUA 字元。"""
+    if not text:
+        return ""
+    for src, dst in _NERD_FONT_ICON_MAP.items():
+        if src in text:
+            text = text.replace(src, dst)
+    # 移除剩餘 PUA 字元及其後方多餘的單一空白（保留行首縮排與框線對齊）
+    text = re.sub(r"[\uE000-\uF8FF\U000F0000-\U000FFFFF\U00100000-\U0010FFFF] ?", "", text)
+    return text
+
 
 def get_herdr_bin() -> str:
     """取得 herdr 執行檔路徑"""
@@ -357,8 +388,9 @@ def clean_terminal_text(raw_text: str) -> str:
     if not raw_text:
         return ""
 
-    # 去除 ANSI escape sequences
-    text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw_text)
+    # 去除 ANSI escape sequences（含 CSI ? 私有模式與 OSC 序列）
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", raw_text)
+    text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
 
     # 去除協調鐵律規範本文 (無論是否有換行)，避免規則內的 Q1: 誤判為 Agent 提問
     text = re.sub(r"【協調指令規範】.*?(等待輸入。|\n\n|$)", "", text, flags=re.DOTALL)
@@ -370,9 +402,17 @@ def clean_terminal_text(raw_text: str) -> str:
         # 過濾水平分隔線 (例如 ────, ===, ---)
         if re.match(r"^[─━=\-_#*]{4,}$", stripped):
             continue
-        # 過濾 statusline 欄位
+        # 過濾 statusline 欄位（含 agy 中文狀態列與 OMP Nerd Font 狀態列）
         if any(marker in stripped for marker in STATUSLINE_MARKERS):
             continue
+        if "·" in stripped and (
+            _OMP_STATUSLINE_CTX_RE.search(stripped)
+            or any(icon in stripped for icon in _OMP_STATUSLINE_ICONS)
+        ):
+            continue
+        # 轉譯/清理 Nerd Font 私有區圖示，避免 iOS 等寬字型顯示方框問號
+        line = sanitize_terminal_icons(line)
+        stripped = line.strip()
         # 過濾孤立的提示符號或用戶輸入回顯 (例如 > 請確認..., > git diff)
         if stripped in (">", "❯", "➜", "$", "#", "%") or stripped.startswith("> "):
             continue

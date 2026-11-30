@@ -64,6 +64,32 @@ def test_clean_terminal_text():
     assert ">" not in cleaned.splitlines()
 
 
+
+def test_clean_terminal_text_sanitizes_nerd_font_icons_and_omp_statusline():
+    raw_terminal = (
+        "╭─── \uf00d Edit: \ue628 src/core/dashboard.ts ───\n"
+        "│   ├─ \uf096 Add latency chart\n"
+        "│   └─ \uf046 Run unit tests\n"
+        "└─ \uf017 64ms/5m\n"
+        "\U000f12b7 Working…\n"
+        "⠇ 2m · \U000f0aa1 Gemini 4 Hydrogen (LB) · \uf115 ~/Workspace/demo · \uf126 main · \ue70f 6.4%/1M \U000f0068\n"
+        "⠇ 2m · \U000f0aa1 Gemini 4 Hydrogen (LB) · \uf115 ~/Workspace/trunc\n"
+    )
+    cleaned = clean_terminal_text(raw_terminal)
+    assert "✗ Edit: src/core/dashboard.ts" in cleaned
+    assert "├─ [ ] Add latency chart" in cleaned
+    assert "└─ [x] Run unit tests" in cleaned
+    assert "64ms/5m" in cleaned
+    assert "⏳ Working…" in cleaned
+    # OMP 狀態列（含截斷版）應被完整過濾
+    assert "Gemini 4 Hydrogen (LB)" not in cleaned
+    assert "6.4%/1M" not in cleaned
+    # 不應殘留任何 Unicode Private Use Area 字元
+    for ch in cleaned:
+        cp = ord(ch)
+        assert not (0xE000 <= cp <= 0xF8FF)
+        assert not (0xF0000 <= cp <= 0x10FFFF)
+
 def test_clean_terminal_text_strips_coordination_rule():
     # 確保規則本文被過濾，防止 Agent terminal 回顯 Prompt 造成假陽性提問判讀
     raw = (
