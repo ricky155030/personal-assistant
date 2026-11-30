@@ -1,8 +1,15 @@
 import SwiftUI
+import UIKit
 
 struct AssistantSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var coordinator: VoiceSessionCoordinator
+    @FocusState private var focusedField: ConnectionField?
+
+    private enum ConnectionField: Hashable {
+        case serverURL
+        case apiKey
+    }
 
     @State private var serverURL: String = MacMiniAPIClient.shared.baseURL
     @State private var apiKey: String = MacMiniAPIClient.shared.apiKey
@@ -11,12 +18,10 @@ struct AssistantSettingsView: View {
     @State private var selectedEdgeVoice: String = UserDefaults.standard.string(forKey: "macmini_edge_tts_voice") ?? "zh-TW-HsiaoChenNeural"
     @AppStorage("chatBaseFontSize") private var chatBaseFontSize: Double = 15.0
     @State private var sharePrompts: [SharePromptPreset] = AppGroupStore.shared.sharePrompts
-    @State private var isAddingSharePrompt: Bool = false
-    @State private var newPromptTitle: String = ""
-    @State private var newPromptBody: String = ""
-    @State private var newPromptIcon: String = "sparkles"
     @State private var isTriggeringReload: Bool = false
     @State private var reloadFeedback: String? = nil
+    @State private var cacheFeedback: String? = nil
+    @State private var diagnosticCopied: Bool = false
     @State private var availableUpdate: MacMiniAPIClient.AppUpdateInfo? = nil
     @State private var isCheckingUpdate: Bool = false
     @State private var updateStatusMessage: String? = nil
@@ -34,6 +39,8 @@ struct AssistantSettingsView: View {
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
                             .keyboardType(.URL)
+                            .focused($focusedField, equals: .serverURL)
+                            .onSubmit { persistConnectionSettings() }
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -43,6 +50,8 @@ struct AssistantSettingsView: View {
                         SecureField("your-api-key", text: $apiKey)
                             .autocapitalization(.none)
                             .disableAutocorrection(true)
+                            .focused($focusedField, equals: .apiKey)
+                            .onSubmit { persistConnectionSettings() }
                     }
 
                     Button(action: {
@@ -53,7 +62,7 @@ struct AssistantSettingsView: View {
                                 ProgressView()
                                     .scaleEffect(0.8)
                             }
-                            Text(isTestingConnection ? "正在測試連線..." : "測試與 Mac mini 連線")
+                            Text(isTestingConnection ? "正在測試連線..." : "測試與儲存 Mac mini 連線")
                         }
                     }
                     .disabled(isTestingConnection)
@@ -65,7 +74,7 @@ struct AssistantSettingsView: View {
                     }
                 }
 
-                Section("對話字體大小") {
+                Section("介面與快捷指令") {
                     Picker("對話文字大小", selection: $chatBaseFontSize) {
                         Text("偏小").tag(13.5)
                         Text("適中").tag(15.0)
@@ -74,19 +83,31 @@ struct AssistantSettingsView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    Text("預覽：這是目前對話文字的大小（不受 iPhone 系統字體設定影響）。")
+                    Text("預覽：目前對話字體大小（不受系統字體設定影響）。")
                         .font(.system(size: chatBaseFontSize))
                         .foregroundColor(.secondary)
                         .padding(.vertical, 2)
+
+                    NavigationLink {
+                        SharePromptsManagerView(sharePrompts: $sharePrompts)
+                    } label: {
+                        HStack {
+                            Label("系統分享快捷指令", systemImage: "square.and.arrow.up.on.square")
+                            Spacer()
+                            Text("\(sharePrompts.count) 組")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
 
-                Section("真人神經語音引擎 (Edge-TTS)") {
+                Section("語音合成與辨識") {
                     ForEach(EdgeTTSVoice.allCases) { voice in
                         HStack {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(voice.title)
                                     .font(.body)
-                                Text(voice == .systemLocal ? "離線直接由 iPhone 本地合成" : "Mac mini 後端即時串流真人 MP3 音訊 (超擬真)")
+                                Text(voice == .systemLocal ? "iPhone 離線合成" : "Mac mini 真人 MP3 串流")
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                             }
@@ -102,13 +123,16 @@ struct AssistantSettingsView: View {
                             UserDefaults.standard.set(voice.rawValue, forKey: "macmini_edge_tts_voice")
                         }
                     }
-                }
 
+                    Picker("助理朗讀語速", selection: $coordinator.ttsSpeed) {
+                        ForEach(TTSSpeedOption.allCases) { spd in
+                            Text(spd.title).tag(spd)
+                        }
+                    }
 
-                Section("語音辨識模式 (STT Recognition)") {
                     ForEach(STTRecognitionMode.allCases) { mode in
                         HStack {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Image(systemName: mode.icon)
                                         .foregroundColor(.blue)
@@ -133,13 +157,7 @@ struct AssistantSettingsView: View {
                     }
                 }
 
-                Section("語音斷句與免持設定") {
-                    Picker("助理朗讀語速", selection: $coordinator.ttsSpeed) {
-                        ForEach(TTSSpeedOption.allCases) { spd in
-                            Text(spd.title).tag(spd)
-                        }
-                    }
-
+                Section("免持通話與打斷控制") {
                     Stepper(value: $coordinator.pauseSeconds, in: 1...10, step: 1) {
                         HStack {
                             Text("說話停頓斷句秒數")
@@ -149,26 +167,26 @@ struct AssistantSettingsView: View {
                                 .foregroundColor(.blue)
                         }
                     }
-                    Text("當您停止說話達 \(coordinator.pauseSeconds) 秒時，系統將自動判定斷句（可於 1 ~ 10 秒間以整數秒自由調整）。")
+
+                    Picker("Live 無操作自動掛斷", selection: $coordinator.liveIdleTimeoutMinutes) {
+                        Text("1 分鐘").tag(1)
+                        Text("2 分鐘").tag(2)
+                        Text("3 分鐘").tag(3)
+                        Text("5 分鐘").tag(5)
+                        Text("10 分鐘").tag(10)
+                    }
+
+                    Toggle("允許語音打斷助理朗讀 (Barge-in)", isOn: $coordinator.bargeInEnabled)
+                    Text("開啟後，助理朗讀時說出「等一下」可立即打斷插話；在嘈雜環境或口袋誤觸時建議關閉。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
 
-                    Toggle("口袋盲操微提示音 (收音/送出叮咚聲)", isOn: $coordinator.earconSoundEnabled)
-                    Text("在 Live 模式下，講完送出時發出輕柔確認音、助理回答完重開麥克風時發出清脆提示音；對助理說「沒事了」或「掰掰」可自動掛斷關閉麥克風。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-
+                    Toggle("口袋盲操微提示音", isOn: $coordinator.earconSoundEnabled)
                     Toggle("語音播報工具執行進度", isOn: $coordinator.speakToolStatusEnabled)
-                    Text("當助理在背景讀寫檔案、呼叫 Subagent 或執行指令時，以輕聲簡短口語播報進度，不用看螢幕也能掌握現況。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
                 }
 
-                Section("連線與診斷") {
+                Section("維護與診斷") {
                     Toggle("顯示連線與收音診斷 HUD", isOn: $coordinator.showDebugHUD)
-                    Text("開啟後會在主畫面頂部顯示 Mac mini 連線狀態、語音辨識引擎與收音診斷資訊。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
 
                     Button(action: {
                         guard !isTriggeringReload else { return }
@@ -200,68 +218,46 @@ struct AssistantSettingsView: View {
                         Text(fb)
                             .font(.footnote)
                             .foregroundColor(.green)
-                    } else {
-                        Text("會在語音空檔自動透過 launchd 重啟後端服務（約 10 秒恢復），不中斷進行中的對話。")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
                     }
-                }
 
-                Section("對話紀錄與快取") {
                     Button(action: {
                         Task {
                             await coordinator.rebuildTimelineFromServer()
                         }
                         dismiss()
                     }) {
-                        HStack {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .foregroundColor(.blue)
-                            Text("清除本機快取並從 Mac mini 重抓紀錄")
-                                .foregroundColor(.primary)
-                        }
+                        Label("從 Mac mini 重建對話紀錄", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundColor(.primary)
                     }
-                    Text("若對話畫面出現重複或順序異常，可點此以 Mac mini 紀錄檔為準立即重建（保留本機照片）。")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                }
 
-                Section("系統分享快捷指令 (Share Extension)") {
-                    ForEach(sharePrompts) { preset in
-                        HStack(spacing: 10) {
-                            Image(systemName: preset.icon)
-                                .foregroundColor(.cyan)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(preset.title)
-                                    .font(.body)
-                                Text(preset.prompt)
+                    Button(action: {
+                        let count = coordinator.clearLocalCaches()
+                        cacheFeedback = "已清理 \(count) 個暫存檔與本地圖片快取"
+                    }) {
+                        Label("清除本地圖片與產物暫存", systemImage: "trash")
+                            .foregroundColor(.primary)
+                    }
+
+                    if let cacheMsg = cacheFeedback {
+                        Text(cacheMsg)
+                            .font(.footnote)
+                            .foregroundColor(.green)
+                    }
+
+                    Button(action: {
+                        UIPasteboard.general.string = coordinator.buildDiagnosticReport()
+                        diagnosticCopied = true
+                    }) {
+                        HStack {
+                            Label("複製連線與錯誤診斷碼", systemImage: "doc.on.doc")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if diagnosticCopied {
+                                Text("已複製")
                                     .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(2)
+                                    .foregroundColor(.green)
                             }
                         }
-                    }
-                    .onDelete { indexSet in
-                        sharePrompts.remove(atOffsets: indexSet)
-                        AppGroupStore.shared.sharePrompts = sharePrompts
-                    }
-
-                    Button(action: {
-                        newPromptTitle = ""
-                        newPromptBody = ""
-                        newPromptIcon = "sparkles"
-                        isAddingSharePrompt = true
-                    }) {
-                        Label("新增分享快捷 Prompt", systemImage: "plus.circle.fill")
-                    }
-
-                    Button(action: {
-                        sharePrompts = SharePromptPreset.defaultPresets
-                        AppGroupStore.shared.sharePrompts = sharePrompts
-                    }) {
-                        Text("恢復預設快捷指令")
-                            .foregroundColor(.secondary)
                     }
                 }
 
@@ -330,20 +326,15 @@ struct AssistantSettingsView: View {
                         }
                         .disabled(isCheckingUpdate)
                     }
-
-                    HStack {
-                        Text("專屬主人")
-                        Spacer()
-                        Text("Owner")
-                            .foregroundColor(.secondary)
-                    }
-                    HStack {
-                        Text("語音引擎")
-                        Spacer()
-                        Text("SFSpeechRecognizer + Edge-TTS")
-                            .foregroundColor(.secondary)
-                    }
                 }
+            }
+            .onChange(of: focusedField) { oldField, newField in
+                if oldField != nil && newField != oldField {
+                    persistConnectionSettings()
+                }
+            }
+            .onDisappear {
+                persistConnectionSettings()
             }
             .task {
                 if availableUpdate == nil {
@@ -352,61 +343,114 @@ struct AssistantSettingsView: View {
             }
             .navigationTitle("助理設定")
             .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $isAddingSharePrompt) {
-                AddSharePromptSheet(
-                    title: $newPromptTitle,
-                    prompt: $newPromptBody,
-                    icon: $newPromptIcon,
-                    onSave: {
-                        let t = newPromptTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let p = newPromptBody.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !t.isEmpty, !p.isEmpty else { return }
-                        sharePrompts.append(SharePromptPreset(title: t, prompt: p, icon: newPromptIcon))
-                        AppGroupStore.shared.sharePrompts = sharePrompts
-                        isAddingSharePrompt = false
-                    }
-                )
-            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("儲存") {
-                        MacMiniAPIClient.shared.baseURL = serverURL
-                        MacMiniAPIClient.shared.apiKey = apiKey
-                        coordinator.checkServerHealth()
-                        dismiss()
-                    }
-                }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("關閉") {
+                    Button("完成") {
+                        persistConnectionSettings()
                         dismiss()
                     }
                 }
             }
+        }
+    }
+
+    private func persistConnectionSettings() {
+        let trimmedURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let changed = (trimmedURL != MacMiniAPIClient.shared.baseURL) || (trimmedKey != MacMiniAPIClient.shared.apiKey)
+        if !trimmedURL.isEmpty {
+            MacMiniAPIClient.shared.baseURL = trimmedURL
+        }
+        MacMiniAPIClient.shared.apiKey = trimmedKey
+        if changed {
+            coordinator.checkServerHealth()
         }
     }
 
     private func testConnection() {
         isTestingConnection = true
         testConnectionResult = nil
+        persistConnectionSettings()
         Task {
-            // 先暫存目前輸入的設定
-            let oldBase = MacMiniAPIClient.shared.baseURL
-            let oldKey = MacMiniAPIClient.shared.apiKey
-            MacMiniAPIClient.shared.baseURL = serverURL
-            MacMiniAPIClient.shared.apiKey = apiKey
-
             let (ok, ms, detail) = await MacMiniAPIClient.shared.checkHealth()
             isTestingConnection = false
             if ok {
-                testConnectionResult = "連線成功，延遲 \(ms) ms"
+                testConnectionResult = "連線成功並已儲存，延遲 \(ms) ms"
             } else {
                 testConnectionResult = "連線失敗: \(detail)"
-                MacMiniAPIClient.shared.baseURL = oldBase
-                MacMiniAPIClient.shared.apiKey = oldKey
             }
         }
     }
+}
 
+private struct SharePromptsManagerView: View {
+    @Binding var sharePrompts: [SharePromptPreset]
+    @State private var isAddingSharePrompt: Bool = false
+    @State private var newPromptTitle: String = ""
+    @State private var newPromptBody: String = ""
+    @State private var newPromptIcon: String = "sparkles"
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(sharePrompts) { preset in
+                    HStack(spacing: 10) {
+                        Image(systemName: preset.icon)
+                            .foregroundColor(.cyan)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(preset.title)
+                                .font(.body)
+                            Text(preset.prompt)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .onDelete { indexSet in
+                    sharePrompts.remove(atOffsets: indexSet)
+                    AppGroupStore.shared.sharePrompts = sharePrompts
+                }
+            }
+
+            Section {
+                Button(action: {
+                    newPromptTitle = ""
+                    newPromptBody = ""
+                    newPromptIcon = "sparkles"
+                    isAddingSharePrompt = true
+                }) {
+                    Label("新增分享快捷 Prompt", systemImage: "plus.circle.fill")
+                }
+
+                Button(action: {
+                    sharePrompts = SharePromptPreset.defaultPresets
+                    AppGroupStore.shared.sharePrompts = sharePrompts
+                }) {
+                    Text("恢復預設快捷指令")
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .navigationTitle("系統分享快捷指令")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $isAddingSharePrompt) {
+            AddSharePromptSheet(
+                title: $newPromptTitle,
+                prompt: $newPromptBody,
+                icon: $newPromptIcon,
+                onSave: {
+                    let t = newPromptTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let p = newPromptBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !t.isEmpty, !p.isEmpty else { return }
+                    sharePrompts.append(SharePromptPreset(title: t, prompt: p, icon: newPromptIcon))
+                    AppGroupStore.shared.sharePrompts = sharePrompts
+                    isAddingSharePrompt = false
+                }
+            )
+        }
+    }
 }
 
 private struct AddSharePromptSheet: View {

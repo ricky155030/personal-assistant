@@ -161,7 +161,30 @@ public final class VoiceSessionCoordinator: ObservableObject {
             UserDefaults.standard.set(speakToolStatusEnabled, forKey: "macmini_speak_tool_status_enabled")
         }
     }
+    @Published public var bargeInEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "macmini_barge_in_enabled") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "macmini_barge_in_enabled")
+    }() {
+        didSet {
+            UserDefaults.standard.set(bargeInEnabled, forKey: "macmini_barge_in_enabled")
+            if !bargeInEnabled && vad.isBargeInMonitoring {
+                vad.stopListening()
+            }
+        }
+    }
+    @Published public var liveIdleTimeoutMinutes: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "macmini_live_idle_timeout_minutes")
+        return saved > 0 ? saved : 5
+    }() {
+        didSet {
+            UserDefaults.standard.set(liveIdleTimeoutMinutes, forKey: "macmini_live_idle_timeout_minutes")
+            resetIdleAutoStopTimer()
+        }
+    }
     @Published public var errorMessage: String? = nil
+    @Published public var lastDiagnosticSummary: String = "尚無異常紀錄"
 
     // 伺服器健康診斷與 AGY 配額快照
     @Published public var isServerReachable: Bool = false
@@ -415,7 +438,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
 
         // 當助理思考或回答中，偵測到主人說「等一下」打斷 (Voice Barge-in)
         vad.onBargeInDetected = { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.bargeInEnabled else { return }
             self.speechPlayer.stopImmediately()
             self.activeStreamTask?.cancel()
             self.activeStreamTask = nil
@@ -544,7 +567,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
             self.state = .speaking(currentSentence: sentence)
             self.softHaptic.impactOccurred()
             // 在 Live 模式中，助理一開口即自動啟動 Voice Barge-in 監聽，主人隨時發聲即可打斷
-            if self.voiceInputMode == .liveContinuous && !self.vad.isBargeInMonitoring {
+            if self.bargeInEnabled && self.voiceInputMode == .liveContinuous && !self.vad.isBargeInMonitoring {
                 self.vad.startBargeInMonitoring()
             }
         }
@@ -1762,7 +1785,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
         cancelIdleAutoStopTimer()
         state = .thinkingAndStreaming(toolStatus: nil)
         startThinkingPulseTask()
-        if voiceInputMode == .liveContinuous && !vad.isBargeInMonitoring {
+        if bargeInEnabled && voiceInputMode == .liveContinuous && !vad.isBargeInMonitoring {
             vad.startBargeInMonitoring()
         }
 
@@ -1897,6 +1920,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
         case .error(let msg):
             print("Voice stream error: \(msg)")
             self.errorMessage = "助理回應異常: \(msg)"
+            self.lastDiagnosticSummary = "[SSE] \(msg)"
             if let idx = self.messages.firstIndex(where: { $0.id == assistantMessageId }) {
                 self.messages[idx].timestamp = Date()
                 self.messages[idx].status = .error
@@ -1971,6 +1995,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
             }
 
             self.errorMessage = "串流中斷: \(desc)"
+            self.lastDiagnosticSummary = "[Stream] \(desc)"
             if let idx = self.messages.firstIndex(where: { $0.id == assistantMessageId }) {
                 self.messages[idx].timestamp = Date()
                 self.messages[idx].status = .error
@@ -2034,10 +2059,11 @@ public final class VoiceSessionCoordinator: ObservableObject {
     private func resetIdleAutoStopTimer() {
         cancelIdleAutoStopTimer()
         guard voiceInputMode == .liveContinuous else { return }
+        let minutes = max(1, liveIdleTimeoutMinutes)
+        let timeoutNs = UInt64(minutes) * 60 * 1_000_000_000
         idleAutoStopTask = Task { [weak self] in
-            // 連續 5 分鐘 (300 秒) 無任何音訊輸入，自動播放結束音並停止語音對話
-            try? await Task.sleep(nanoseconds: 300_000_000_000)
-            guard !Task.isCancelled else { return }
+            // 連續無音訊輸入達設定分鐘數，自動播放結束音並停止語音對話
+            try? await Task.sleep(nanoseconds: timeoutNs)
             await MainActor.run {
                 guard let self = self, self.voiceInputMode == .liveContinuous else { return }
                 if case .listening(let isSpeaking, _) = self.state, !isSpeaking {
@@ -2053,6 +2079,42 @@ public final class VoiceSessionCoordinator: ObservableObject {
     private func cancelIdleAutoStopTimer() {
         idleAutoStopTask?.cancel()
         idleAutoStopTask = nil
+    }
+
+    /// 清除本機臨時快取與歷史圖片附件記憶體，並釋放 tmp 暫存檔案
+    public func clearLocalCaches() -> Int {
+        var removedFiles = 0
+        let tmpDir = FileManager.default.temporaryDirectory
+        if let files = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for fileURL in files {
+                if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                    removedFiles += 1
+                }
+            }
+        }
+        URLCache.shared.removeAllCachedResponses()
+        for idx in messages.indices {
+            messages[idx].attachedImageData = nil
+            messages[idx].attachedImagesData = nil
+        }
+        syncCurrentSessionToHistory()
+        return removedFiles
+    }
+
+    /// 彙整目前連線、大腦引擎與最近異常資訊供一鍵複製診斷
+    public func buildDiagnosticReport() -> String {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        let lastErr = errorMessage ?? lastDiagnosticSummary
+        return """
+        MacMiniAssistant v\(ver) (Build \(build))
+        Server: \(apiClient.baseURL)
+        Status: \(serverStatusText)
+        Engine: \(selectedEngineId) / \(currentEngineDisplayName) (\(effectiveLevel))
+        STT: \(sttMode.title) | TTS: \(ttsSpeed.title)
+        Barge-in: \(bargeInEnabled ? "ON" : "OFF") | Auto-Hangup: \(liveIdleTimeoutMinutes)m
+        LastError: \(lastErr)
+        """
     }
 
     private func startThinkingPulseTask() {
