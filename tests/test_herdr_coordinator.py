@@ -1140,3 +1140,55 @@ def test_refine_task_requirement_strips_boilerplate_and_prefers_custom_name():
         )
     assert req_meta["task_title"] == "日期切換載入鎖定與取消機制"
     assert "AGENTS.md" not in req_meta["task_summary"]
+
+
+def test_refine_task_requirement_enforces_schema_and_protects_custom_title():
+    import json
+    import main as app_main
+    from unittest.mock import patch
+    from scripts.herdr_coordinator import refine_task_requirement_for_action_queue
+
+    captured_payloads = []
+
+    class _FakeResp:
+        def __init__(self, body_dict):
+            self._raw = json.dumps(body_dict).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=20.0):
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp({
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "task_title": "請先閱讀專案根目錄 AGENTS.md 並嚴格遵守規範",
+                        "task_summary": "- 週末日期自動對齊週五\n- 實作三級 TTL 與 SQLite 快取",
+                    }, ensure_ascii=False)
+                }
+            }]
+        })
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        res = refine_task_requirement_for_action_queue(
+            workspace_label="market-ticker",
+            task_prompt="請先閱讀專案根目錄 AGENTS.md 並嚴格遵守所有規範。\n\n任務目標：實作三級快取。",
+            custom_name="market-ticker · 三級時效分流與 SQLite 歷史快取",
+        )
+
+    assert len(captured_payloads) == 1
+    rf = captured_payloads[0].get("response_format") or {}
+    assert rf.get("type") == "json_schema"
+    assert rf["json_schema"]["schema"]["required"] == ["task_title", "task_summary"]
+    assert res["task_title"] == "三級時效分流與 SQLite 歷史快取"
+    assert "AGENTS.md" not in res["task_title"]
+
+    sanitized = app_main._summarize_task_title("請先閱讀專案根目錄 AGENTS.md 並嚴格遵守所有開發、測試、服務…")
+    assert sanitized == ""

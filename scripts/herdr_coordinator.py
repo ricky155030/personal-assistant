@@ -1056,32 +1056,61 @@ def _refine_via_local_gateway(
     req_prompt: str,
     timeout_sec: float = 20.0,
 ) -> Optional[Dict[str, Any]]:
-    """透過本機 Gemini Load Balancer (8786) 呼叫輕量模型快速精煉任務需求。"""
+    """透過本機 Gemini Load Balancer (8786) 呼叫輕量模型快速精煉任務需求（強制 JSON Schema 輸出）。"""
+    import urllib.error
     import urllib.request
     gw_url = os.getenv("HERDR_REFINE_LLM_URL", "http://127.0.0.1:8786/v1/chat/completions").strip()
     gw_model = os.getenv("HERDR_REFINE_LLM_MODEL", "gemini-4-neon").strip()
     if not gw_url:
         return None
-    payload = {
+    base_payload: Dict[str, Any] = {
         "model": gw_model,
         "messages": [{"role": "user", "content": req_prompt}],
         "temperature": 0.2,
     }
-    req = urllib.request.Request(
-        gw_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    schema_payload = {
+        **base_payload,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "action_queue_task_refinement",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "task_title": {"type": "string"},
+                        "task_summary": {"type": "string"},
+                    },
+                    "required": ["task_title", "task_summary"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+
+    def _post_json(payload_obj: Dict[str, Any]) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            gw_url,
+            data=json.dumps(payload_obj).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        body = _post_json(schema_payload)
+    except urllib.error.HTTPError as http_err:
+        if http_err.code == 400:
+            body = _post_json(base_payload)
+        else:
+            raise
     raw_out = str(body["choices"][0]["message"]["content"]).strip()
     m = re.search(r"\{[\s\S]*\}", raw_out)
     if not m:
         return None
     parsed = json.loads(m.group(0))
     return parsed if isinstance(parsed, dict) else None
-
 
 def _strip_boilerplate_prompt_prefix(text: str) -> str:
     """過濾固定前置規範句（如請先閱讀 AGENTS.md），避免本地擷取標題或摘要抓到模板文字。"""
@@ -1100,7 +1129,7 @@ def _strip_boilerplate_prompt_prefix(text: str) -> str:
         cleaned = re.sub(r"^(?:任務目標|目標|需求|Task\s*Goal)[:：]\s*", "", cleaned, flags=re.IGNORECASE)
         if cleaned:
             filtered_lines.append(cleaned)
-    return "\n".join(filtered_lines) if filtered_lines else raw
+    return "\n".join(filtered_lines)
 
 
 def _clean_custom_display_title(custom_name: Optional[str]) -> str:
@@ -1173,21 +1202,21 @@ def refine_task_requirement_for_action_queue(
                 print(f"[HerdrCoordinator] ℹ️ 需求標題精煉降級: {e}", file=sys.stderr)
 
     if isinstance(parsed, dict):
-        t_title = str(parsed.get("task_title") or "").strip()[:36]
+        raw_t_title = str(parsed.get("task_title") or "").strip()
+        t_title = summarize_task_title(raw_t_title, max_len=36) if raw_t_title else ""
         t_summary = str(parsed.get("task_summary") or "").strip()[:280]
         if t_title or t_summary:
             first_bullet = ""
-            if not t_title and t_summary:
+            if not t_title and not custom_short and t_summary:
                 for b_ln in t_summary.splitlines():
                     b_clean = re.sub(r"^[#>*\-•\d.、\s]+", "", b_ln).strip()
                     if b_clean:
                         first_bullet = b_clean[:28]
                         break
             return {
-                "task_title": t_title or first_bullet or fallback_title,
+                "task_title": t_title or custom_short or first_bullet or fallback_title,
                 "task_summary": t_summary or fallback_summary,
             }
-
     return fallback
 
 def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
@@ -1203,7 +1232,7 @@ def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
             first_line = cleaned
             break
     if not first_line:
-        first_line = re.sub(r"\s+", " ", cleaned_prompt).strip()
+        return ""
     if len(first_line) > max_len:
         return first_line[: max_len - 1].rstrip() + "…"
     return first_line
@@ -1364,7 +1393,8 @@ def _push_pending_action(
         payload["status"] = status
     if task_prompt:
         payload["task_prompt"] = task_prompt
-    eff_task_title = (task_title or "").strip() or (summarize_task_title(task_prompt) if task_prompt else "")
+    raw_task_title = (task_title or "").strip()
+    eff_task_title = (summarize_task_title(raw_task_title) if raw_task_title else "") or (summarize_task_title(task_prompt) if task_prompt else "")
     if eff_task_title:
         payload["task_title"] = eff_task_title
     if task_summary:

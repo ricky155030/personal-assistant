@@ -335,7 +335,7 @@ def _summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
             first_line = cleaned
             break
     if not first_line:
-        first_line = re.sub(r"\s+", " ", raw).strip()
+        return ""
     if len(first_line) > max_len:
         return first_line[: max_len - 1].rstrip() + "…"
     return first_line
@@ -406,12 +406,13 @@ def _upsert_pending_action(
         prompt_changed = bool(clean_task_prompt and clean_task_prompt != prev_task_prompt)
         clean_task_title = (task_title or "").strip()
         if clean_task_title:
-            effective_task_title = clean_task_title
+            sanitized_title = _summarize_task_title(clean_task_title)
+            effective_task_title = sanitized_title or _summarize_task_title(effective_task_prompt)
         elif prompt_changed:
             effective_task_title = _summarize_task_title(clean_task_prompt)
         else:
-            effective_task_title = ((existing or {}).get("task_title") or "").strip() or _summarize_task_title(effective_task_prompt)
-
+            existing_title = ((existing or {}).get("task_title") or "").strip()
+            effective_task_title = (_summarize_task_title(existing_title) if existing_title else "") or _summarize_task_title(effective_task_prompt)
         clean_task_summary = (task_summary or "").strip()
         if clean_task_summary:
             effective_task_summary = clean_task_summary
