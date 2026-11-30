@@ -259,6 +259,7 @@ private struct ShareExtensionView: View {
     @State private var payload = SharedPayload()
     @State private var isLoadingPayload = true
     @State private var customPrompt: String = ""
+    @State private var selectedPresetId: UUID? = nil
     @State private var presets: [SharePromptPreset] = AppGroupStore.shared.sharePrompts
     @State private var isSending = false
     @State private var statusText: String? = nil
@@ -267,6 +268,11 @@ private struct ShareExtensionView: View {
     @State private var localAPIKey: String = UserDefaults.standard.string(forKey: "share_ext_api_key") ?? ""
     @State private var inputServerURL: String = ""
     @State private var inputAPIKey: String = ""
+    @FocusState private var isPromptFocused: Bool
+
+    private let selectionHaptic = UISelectionFeedbackGenerator()
+    private let impactHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let notifyHaptic = UINotificationFeedbackGenerator()
 
     private var serverURL: String {
         let shared = AppGroupStore.shared.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -280,6 +286,42 @@ private struct ShareExtensionView: View {
         return localAPIKey
     }
 
+    private var mergedPresets: [SharePromptPreset] {
+        var base: [SharePromptPreset] = []
+        if !payload.files.isEmpty {
+            base.append(contentsOf: fileSharePresets)
+        } else if !payload.images.isEmpty {
+            base.append(contentsOf: imageSharePresets)
+        }
+        var seenTitles = Set(base.map(\.title))
+        for item in presets where !seenTitles.contains(item.title) {
+            base.append(item)
+            seenTitles.insert(item.title)
+        }
+        return base
+    }
+
+    private var payloadBadges: [(icon: String, label: String, tint: Color)] {
+        var badges: [(String, String, Color)] = []
+        if !payload.images.isEmpty {
+            badges.append(("photo.on.rectangle", "\(payload.images.count) 張圖片", .cyan))
+        }
+        if !payload.files.isEmpty {
+            badges.append(("doc.fill", "\(payload.files.count) 份檔案", .indigo))
+        }
+        if !payload.url.isEmpty {
+            badges.append(("safari", "網頁連結", .teal))
+        }
+        if badges.isEmpty && !payload.text.isEmpty {
+            badges.append(("text.alignleft", "文字片段", .blue))
+        }
+        return badges
+    }
+
+    private var canSend: Bool {
+        !isSending && !isLoadingPayload && !payload.isEmpty && !serverURL.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -287,41 +329,68 @@ private struct ShareExtensionView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        // 分享內容預覽卡片
-                        VStack(alignment: .leading, spacing: 6) {
+                        // 1. 分享內容預覽卡片
+                        VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 6) {
-                                Image(systemName: "link.circle.fill")
+                                Image(systemName: "sparkles")
                                     .foregroundColor(.cyan)
-                                Text("分享給 Mac mini 助理")
+                                Text("待處理分享內容")
                                     .font(.caption.weight(.semibold))
                                     .foregroundColor(.cyan)
+                                Spacer()
+                                if !isLoadingPayload {
+                                    HStack(spacing: 6) {
+                                        ForEach(Array(payloadBadges.enumerated()), id: \.offset) { _, badge in
+                                            HStack(spacing: 4) {
+                                                Image(systemName: badge.icon)
+                                                    .font(.system(size: 10, weight: .bold))
+                                                Text(badge.label)
+                                                    .font(.caption2.weight(.semibold))
+                                            }
+                                            .foregroundColor(badge.tint)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(badge.tint.opacity(0.16)))
+                                        }
+                                    }
+                                }
                             }
 
                             if isLoadingPayload {
                                 HStack(spacing: 8) {
                                     ProgressView()
-                                    Text("正在讀取分享內容...")
+                                        .tint(.cyan)
+                                    Text("正在解析分享內容...")
                                         .font(.subheadline)
                                         .foregroundColor(.secondary)
                                 }
+                                .padding(.vertical, 6)
                             } else {
                                 if !payload.images.isEmpty {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         HStack(spacing: 8) {
-                                            ForEach(Array(payload.images.enumerated()), id: \.offset) { _, img in
-                                                Image(uiImage: img)
-                                                    .resizable()
-                                                    .scaledToFill()
-                                                    .frame(width: 68, height: 68)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                                    .overlay(
-                                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                            .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                                                    )
+                                            ForEach(Array(payload.images.enumerated()), id: \.offset) { idx, img in
+                                                ZStack(alignment: .bottomTrailing) {
+                                                    Image(uiImage: img)
+                                                        .resizable()
+                                                        .scaledToFill()
+                                                        .frame(width: 72, height: 72)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                                                        )
+                                                    Text("#\(idx + 1)")
+                                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                                        .foregroundColor(.white)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 2)
+                                                        .background(Capsule().fill(Color.black.opacity(0.65)))
+                                                        .padding(4)
+                                                }
                                             }
                                         }
                                     }
-                                    .padding(.bottom, 2)
                                 }
                                 if !payload.files.isEmpty {
                                     VStack(alignment: .leading, spacing: 6) {
@@ -339,15 +408,14 @@ private struct ShareExtensionView: View {
                                                     .foregroundColor(.secondary)
                                             }
                                             .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.08)))
+                                            .padding(.vertical, 7)
+                                            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.08)))
                                         }
                                     }
-                                    .padding(.bottom, 2)
                                 }
                                 Text(payload.previewText)
                                     .font(.subheadline)
-                                    .foregroundColor(.white)
+                                    .foregroundColor(.white.opacity(0.92))
                                     .lineLimit(4)
                             }
                         }
@@ -411,79 +479,139 @@ private struct ShareExtensionView: View {
                             .cornerRadius(10)
                         }
 
-                        // 快捷 Prompt 按鈕區（點擊直接送出）
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("一鍵快捷指令")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.secondary)
+                        // 2. 快捷指令區：點選帶入下方微調，右側閃電鍵可直接送出
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("快捷指令")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Text("點選帶入微調・點 ⚡ 直接送出")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary.opacity(0.85))
+                            }
 
-                            let activePresets: [SharePromptPreset] = {
-                                if !payload.files.isEmpty { return fileSharePresets }
-                                if !payload.images.isEmpty { return imageSharePresets }
-                                return presets
-                            }()
-                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                                ForEach(activePresets) { preset in
-                                    Button(action: {
-                                        sendShare(prompt: preset.prompt)
-                                    }) {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: preset.icon)
-                                                .font(.system(size: 14, weight: .semibold))
-                                                .foregroundColor(.cyan)
-                                            Text(preset.title)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundColor(.white)
-                                                .lineLimit(1)
-                                            Spacer()
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                                ForEach(mergedPresets) { preset in
+                                    let isSelected = selectedPresetId == preset.id
+                                    HStack(spacing: 6) {
+                                        Button(action: {
+                                            selectionHaptic.selectionChanged()
+                                            selectedPresetId = preset.id
+                                            customPrompt = preset.prompt
+                                        }) {
+                                            HStack(spacing: 7) {
+                                                Image(systemName: preset.icon)
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundColor(isSelected ? .white : .cyan)
+                                                Text(preset.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundColor(.white)
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 0)
+                                            }
+                                            .padding(.leading, 11)
+                                            .padding(.vertical, 10)
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 11)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(Color(red: 0.11, green: 0.17, blue: 0.27))
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                        .stroke(Color.cyan.opacity(0.32), lineWidth: 1)
-                                                )
-                                        )
+                                        .buttonStyle(.plain)
+                                        .disabled(!canSend)
+
+                                        Button(action: {
+                                            impactHaptic.impactOccurred()
+                                            selectedPresetId = preset.id
+                                            customPrompt = preset.prompt
+                                            sendShare(prompt: preset.prompt)
+                                        }) {
+                                            Image(systemName: "bolt.fill")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundColor(.cyan)
+                                                .frame(width: 28, height: 28)
+                                                .background(Circle().fill(Color.cyan.opacity(0.16)))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .padding(.trailing, 7)
+                                        .disabled(!canSend)
+                                        .accessibilityLabel("立即執行 \(preset.title)")
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(isSending || isLoadingPayload || payload.isEmpty || serverURL.isEmpty)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(isSelected ? Color.cyan.opacity(0.24) : Color(red: 0.11, green: 0.17, blue: 0.27))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .stroke(isSelected ? Color.cyan : Color.cyan.opacity(0.28), lineWidth: isSelected ? 1.5 : 1)
+                                            )
+                                    )
                                 }
                             }
                         }
 
-                        // 自訂指令輸入框
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("或輸入自訂指令")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.secondary)
-
-                            HStack(spacing: 8) {
-                                TextField("例如：幫我翻譯並記到待辦", text: $customPrompt)
-                                    .textFieldStyle(.plain)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 10)
-                                    .foregroundColor(.white)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(Color.white.opacity(0.08))
-                                    )
-
-                                Button(action: {
-                                    let p = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    sendShare(prompt: p.isEmpty ? "幫我快速摘要重點" : p)
-                                }) {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .frame(width: 42, height: 42)
-                                        .background(Color.blue)
-                                        .clipShape(Circle())
+                        // 3. 多行自適應指令輸入與主送出按鈕
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("指令內容（支援鍵盤語音輸入）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                if !customPrompt.isEmpty {
+                                    Button("清空") {
+                                        customPrompt = ""
+                                        selectedPresetId = nil
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.cyan)
                                 }
-                                .disabled(isSending || isLoadingPayload || payload.isEmpty || serverURL.isEmpty)
                             }
+
+                            TextField("點選上方快捷鍵帶入，或直接輸入／語音口述指令...", text: $customPrompt, axis: .vertical)
+                                .lineLimit(2...5)
+                                .textFieldStyle(.plain)
+                                .focused($isPromptFocused)
+                                .padding(12)
+                                .foregroundColor(.white)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(Color.white.opacity(0.08))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .stroke(isPromptFocused ? Color.cyan.opacity(0.65) : Color.white.opacity(0.12), lineWidth: 1)
+                                        )
+                                )
+                                .onChange(of: customPrompt) { _, newValue in
+                                    if let selId = selectedPresetId,
+                                       let matched = mergedPresets.first(where: { $0.id == selId }),
+                                       matched.prompt != newValue {
+                                        selectedPresetId = nil
+                                    }
+                                }
+
+                            Button(action: {
+                                impactHaptic.impactOccurred()
+                                isPromptFocused = false
+                                let p = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                                sendShare(prompt: p.isEmpty ? "幫我快速摘要重點" : p)
+                            }) {
+                                HStack(spacing: 8) {
+                                    if isSending {
+                                        ProgressView()
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "paperplane.fill")
+                                            .font(.system(size: 15, weight: .semibold))
+                                    }
+                                    Text(isSending ? "正在傳送..." : (customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "快速摘要並送出" : "送出指令給 Mac mini"))
+                                        .font(.subheadline.weight(.bold))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .fill(canSend ? Color.blue : Color.blue.opacity(0.35))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canSend)
                         }
 
                         if let statusText = statusText {
@@ -499,11 +627,12 @@ private struct ShareExtensionView: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundColor(didSucceed ? .green : (isSending ? .cyan : .red))
                             }
-                            .padding(.top, 4)
+                            .padding(.top, 2)
                         }
                     }
                     .padding(18)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("MacMini 助理")
             .navigationBarTitleDisplayMode(.inline)
@@ -512,10 +641,19 @@ private struct ShareExtensionView: View {
                     Button("取消") { onClose() }
                         .foregroundColor(.secondary)
                 }
+                if isPromptFocused {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { isPromptFocused = false }
+                            .foregroundColor(.cyan)
+                    }
+                }
             }
         }
         .preferredColorScheme(.dark)
         .task {
+            selectionHaptic.prepare()
+            impactHaptic.prepare()
+            notifyHaptic.prepare()
             presets = AppGroupStore.shared.sharePrompts
             payload = await loadSharedPayload()
             isLoadingPayload = false
@@ -525,6 +663,7 @@ private struct ShareExtensionView: View {
     private func sendShare(prompt: String) {
         guard !serverURL.isEmpty, let url = URL(string: "\(serverURL)/api/share") else {
             statusText = "伺服器網址無效"
+            notifyHaptic.notificationOccurred(.error)
             return
         }
 
@@ -573,15 +712,18 @@ private struct ShareExtensionView: View {
                     isSending = false
                     didSucceed = true
                     statusText = "已送出！Mac mini 處理完會自動通知您"
+                    notifyHaptic.notificationOccurred(.success)
                     try? await Task.sleep(nanoseconds: 650_000_000)
                     onClose()
                 } else {
                     isSending = false
                     statusText = "傳送失敗 (HTTP \(code))"
+                    notifyHaptic.notificationOccurred(.error)
                 }
             } catch {
                 isSending = false
                 statusText = "連線失敗：\(error.localizedDescription)"
+                notifyHaptic.notificationOccurred(.error)
             }
         }
     }
