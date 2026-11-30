@@ -642,7 +642,10 @@ public final class VoiceSessionCoordinator: ObservableObject {
 
     /// 觸發 ACP 原生 `/compact` 無損壓縮對話記憶
     public func compactBrainContext() {
-        guard !isCompactingContext else { return }
+        guard !isCompactingContext && !isRestartingBrain else { return }
+        if case .listening = state {
+            stopSession()
+        }
         isCompactingContext = true
         compactStatusMessage = "正在執行 ACP /compact 無損壓縮..."
         rigidHaptic.impactOccurred()
@@ -682,9 +685,14 @@ public final class VoiceSessionCoordinator: ObservableObject {
         }
     }
 
+    /// 是否正處於記憶壓縮或大腦重開維護中（期間禁止送出新對話）
+    public var isBrainMaintenanceBusy: Bool {
+        isCompactingContext || isRestartingBrain
+    }
+
     /// 畫面已切回待命狀態時，自動清理殘留的串流收尾任務，避免藍色送出鍵被靜默鎖死
     private func ensureReadyForNewTurn() -> Bool {
-        guard !isProcessingOrSpeaking else { return false }
+        guard !isProcessingOrSpeaking && !isBrainMaintenanceBusy else { return false }
         if let staleTask = activeStreamTask {
             staleTask.cancel()
             activeStreamTask = nil
@@ -726,6 +734,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
             state = .idle
             return
         }
+        guard !isBrainMaintenanceBusy else { return }
 
         speechPlayer.stopImmediately()
         dictationBaseText = textInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -742,6 +751,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
             stopSession()
             return
         }
+        guard !isBrainMaintenanceBusy else { return }
 
         speechPlayer.stopImmediately()
         voiceInputMode = .liveContinuous
@@ -810,6 +820,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
     public func handleLiveActionTap() {
         switch state {
         case .idle, .paused:
+            guard !isBrainMaintenanceBusy else { return }
             if voiceInputMode == .none {
                 toggleLiveVoiceMode()
             } else {

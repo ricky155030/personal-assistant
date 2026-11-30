@@ -799,12 +799,12 @@ struct HandsFreeMainView: View {
                                 .foregroundColor(Color(white: 0.6))
                         }
 
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Text("\(engineBadgeLabel) · \(thinkingLevelSubLabel)")
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(Color(white: 0.62))
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .minimumScaleFactor(0.75)
 
                             if coordinator.currentEngineSupportsQuota {
                                 let quota = dynamicQuotaInfo(for: coordinator.selectedModelFamily)
@@ -813,9 +813,9 @@ struct HandsFreeMainView: View {
                                 let quotaText = isReady ? String(format: "%.0f%%", quota.pct) : "--%"
                                 let compactReset = isReady ? formatCompactResetDuration(quota.resetIn) : "--"
                                 Text("·")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 10, weight: .medium))
                                     .foregroundColor(Color(white: 0.45))
-                                HStack(spacing: 3) {
+                                HStack(spacing: 2.5) {
                                     ZStack {
                                         Circle()
                                             .stroke(Color.white.opacity(0.14), lineWidth: 1.5)
@@ -824,33 +824,35 @@ struct HandsFreeMainView: View {
                                             .stroke(quota.tint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                                             .rotationEffect(.degrees(-90))
                                     }
-                                    .frame(width: 9, height: 9)
+                                    .frame(width: 8.5, height: 8.5)
 
                                     Text(quotaText)
-                                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                        .font(.system(size: 10, weight: .semibold, design: .rounded))
                                         .foregroundColor(quota.tint)
                                         .monospacedDigit()
                                         .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
+                                        .minimumScaleFactor(0.75)
                                 }
+                                .layoutPriority(1)
 
                                 Text("·")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: 10, weight: .medium))
                                     .foregroundColor(Color(white: 0.45))
 
                                 Text(compactReset)
-                                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                    .font(.system(size: 10, weight: .medium, design: .rounded))
                                     .foregroundColor(Color(white: 0.62))
                                     .monospacedDigit()
                                     .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                    .minimumScaleFactor(0.72)
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.leading, 11)
-                .padding(.trailing, 11)
-                .frame(minWidth: 156, maxWidth: 235, minHeight: 42, maxHeight: 42, alignment: .leading)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 140, maxWidth: 235, minHeight: 42, maxHeight: 42, alignment: .leading)
+                .clipShape(Capsule())
                 .liquidGlass(in: Capsule())
             }
             .buttonStyle(.plain)
@@ -2155,6 +2157,7 @@ struct HandsFreeMainView: View {
             }
 
             // Gemini 標誌性深色膠囊輸入列
+            let isMaintenanceBusy = coordinator.isBrainMaintenanceBusy
             HStack(alignment: .bottom, spacing: 8) {
                 // 左側 [ + ] 相簿選圖 / 附加檔案 / 帶入目前位置（改用 Button + confirmationDialog 避免在多行 TextField 取得焦點時 Menu 觸控失效）
                 Button(action: {
@@ -2169,6 +2172,8 @@ struct HandsFreeMainView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isMaintenanceBusy)
+                .opacity(isMaintenanceBusy ? 0.4 : 1.0)
                 .accessibilityLabel("附加圖片、檔案或目前位置")
                 .confirmationDialog("附加內容", isPresented: $showAttachmentSheet, titleVisibility: .hidden) {
                     Button("從相簿選取圖片") {
@@ -2190,14 +2195,20 @@ struct HandsFreeMainView: View {
                 TextField(
                     "",
                     text: $coordinator.textInput,
-                    prompt: Text("問問助理")
-                        .foregroundColor(Color(white: 0.55)),
+                    prompt: Text(
+                        coordinator.isCompactingContext
+                            ? "記憶壓縮中，請稍候..."
+                            : (coordinator.isRestartingBrain ? "大腦重開中，請稍候..." : "問問助理")
+                    )
+                    .foregroundColor(Color(white: 0.55)),
                     axis: .vertical
                 )
                 .font(.system(size: max(14.0, chatBaseFontSize)))
                 .lineLimit(1...5)
                 .foregroundColor(.white)
                 .focused($isInputFocused)
+                .disabled(isMaintenanceBusy)
+                .opacity(isMaintenanceBusy ? 0.55 : 1.0)
                 .padding(.vertical, 6)
                 .frame(minHeight: 44, alignment: .center)
                 .onChange(of: coordinator.textInput) { _, newValue in
@@ -2226,8 +2237,9 @@ struct HandsFreeMainView: View {
                             .foregroundColor(.white.opacity(0.88))
                             .frame(minWidth: 44, minHeight: 44)
                     }
+                    .disabled(isMaintenanceBusy)
+                    .opacity(isMaintenanceBusy ? 0.4 : 1.0)
                     .accessibilityLabel("隨身眼睛拍照")
-
                     if coordinator.isProcessingOrSpeaking {
                         // 思考/工具執行/朗讀中：優先顯示紅色 ⏹️ 立即中止按鈕，並鎖定每次只能送一筆
                         Button(action: {
@@ -2288,6 +2300,8 @@ struct HandsFreeMainView: View {
                                         .foregroundColor(.white)
                                 )
                         }
+                        .disabled(isMaintenanceBusy)
+                        .opacity(isMaintenanceBusy ? 0.45 : 1.0)
                         .accessibilityLabel("送出訊息")
                     } else {
                         // 無文字且無附件時：顯示 ((|)) Gemini Live 即時連續語音對談按鈕
@@ -2322,6 +2336,8 @@ struct HandsFreeMainView: View {
                                 )
                             }
                         }
+                        .disabled(isMaintenanceBusy)
+                        .opacity(isMaintenanceBusy ? 0.45 : 1.0)
                         .accessibilityLabel("開啟或結束即時語音對談")
                     }
                 }
