@@ -326,7 +326,12 @@ def _summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
     first_line = ""
     for ln in raw.splitlines():
         cleaned = re.sub(r"^[#>*\-•\d.、\s]+", "", ln).strip()
-        if cleaned and not cleaned.startswith("【協調指令規範】"):
+        if not cleaned or cleaned.startswith("【協調指令規範】"):
+            continue
+        if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
+            continue
+        cleaned = re.sub(r"^(?:任務目標|目標|需求|Task\s*Goal)[:：]\s*", "", cleaned, flags=re.IGNORECASE)
+        if cleaned:
             first_line = cleaned
             break
     if not first_line:

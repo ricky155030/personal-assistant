@@ -1115,3 +1115,28 @@ def test_refine_task_requirement_prefers_local_gateway_and_api_persists_summary(
     finally:
         app_main.app.dependency_overrides.pop(app_main.verify_token, None)
         app_main.settings.DATA_DIR = orig_data_dir
+
+
+def test_refine_task_requirement_strips_boilerplate_and_prefers_custom_name():
+    from scripts.herdr_coordinator import refine_task_requirement_for_action_queue, summarize_task_title
+
+    prompt_with_boilerplate = (
+        "請先閱讀專案根目錄 AGENTS.md 並嚴格遵守所有開發、測試、編譯與打包規範。\n\n"
+        "任務目標：優化 iOS App 切換歷史日期時的載入 UX、UI 操作鎖定與請求取消能力。"
+    )
+
+    # 1. 本地擷取標題應自動過濾前置規範句，精準抓取真正任務目標
+    local_title = summarize_task_title(prompt_with_boilerplate, max_len=28)
+    assert "AGENTS.md" not in local_title
+    assert "優化 iOS App 切換歷史日期時的載入" in local_title
+
+    # 2. 當模型提煉降級時，若有傳入 custom_name（--name），優先擷取純任務短標題
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=None), \
+         patch("scripts.herdr_coordinator.get_agy_bin", return_value=None):
+        req_meta = refine_task_requirement_for_action_queue(
+            "market-ticker · omp",
+            prompt_with_boilerplate,
+            custom_name="market-ticker · 日期切換載入鎖定與取消機制",
+        )
+    assert req_meta["task_title"] == "日期切換載入鎖定與取消機制"
+    assert "AGENTS.md" not in req_meta["task_summary"]

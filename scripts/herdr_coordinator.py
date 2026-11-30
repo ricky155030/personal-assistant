@@ -1054,7 +1054,7 @@ def _compact_bullet_fallback(raw_clean: str, max_chars: int = 300) -> str:
 
 def _refine_via_local_gateway(
     req_prompt: str,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 20.0,
 ) -> Optional[Dict[str, Any]]:
     """透過本機 Gemini Load Balancer (8786) 呼叫輕量模型快速精煉任務需求。"""
     import urllib.request
@@ -1083,19 +1083,54 @@ def _refine_via_local_gateway(
     return parsed if isinstance(parsed, dict) else None
 
 
+def _strip_boilerplate_prompt_prefix(text: str) -> str:
+    """過濾固定前置規範句（如請先閱讀 AGENTS.md），避免本地擷取標題或摘要抓到模板文字。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    filtered_lines: List[str] = []
+    for ln in raw.splitlines():
+        cleaned = re.sub(r"^[#>*\-•\d.、\s]+", "", ln).strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("【協調指令規範】"):
+            continue
+        if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
+            continue
+        cleaned = re.sub(r"^(?:任務目標|目標|需求|Task\s*Goal)[:：]\s*", "", cleaned, flags=re.IGNORECASE)
+        if cleaned:
+            filtered_lines.append(cleaned)
+    return "\n".join(filtered_lines) if filtered_lines else raw
+
+
+def _clean_custom_display_title(custom_name: Optional[str]) -> str:
+    """從 --name（例如 'market-ticker · 日期切換載入鎖定與取消機制'）萃取出純任務短標題。"""
+    raw = (custom_name or "").strip()
+    if not raw:
+        return ""
+    if " · " in raw:
+        parts = [p.strip() for p in raw.split(" · ") if p.strip()]
+        if len(parts) >= 2:
+            return parts[-1][:36]
+    return raw[:36]
+
+
 def refine_task_requirement_for_action_queue(
     workspace_label: str,
     task_prompt: str,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = 20.0,
+    custom_name: Optional[str] = None,
 ) -> Dict[str, str]:
     """
     優先透過本機輕量 LLM 閘道（8786 `gemini-4-neon`）並備援無狀態 `agy -p` 解析交辦需求，
     萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
-    失敗或超時時自動降級為本地精簡標題與條列摘要。
+    失敗或超時時自動降級為本地精簡標題（優先採用 custom_name / 過濾規範前綴）與條列摘要。
     """
     raw_clean = (task_prompt or "").strip()
-    fallback_title = summarize_task_title(raw_clean, max_len=28)
-    fallback_summary = _compact_bullet_fallback(raw_clean, max_chars=220)
+    cleaned_for_fallback = _strip_boilerplate_prompt_prefix(raw_clean)
+    custom_short = _clean_custom_display_title(custom_name)
+    fallback_title = custom_short or summarize_task_title(cleaned_for_fallback, max_len=28)
+    fallback_summary = _compact_bullet_fallback(cleaned_for_fallback, max_chars=220)
     fallback = {
         "task_title": fallback_title,
         "task_summary": fallback_summary,
@@ -1114,7 +1149,7 @@ def refine_task_requirement_for_action_queue(
 
     parsed: Optional[Dict[str, Any]] = None
     try:
-        parsed = _refine_via_local_gateway(req_prompt, timeout_sec=min(timeout_sec, 12.0))
+        parsed = _refine_via_local_gateway(req_prompt, timeout_sec=min(timeout_sec, 20.0))
     except Exception as gw_err:
         print(f"[HerdrCoordinator] ℹ️ 本機閘道需求精煉改走 agy 備援: {gw_err}", file=sys.stderr)
 
@@ -1141,8 +1176,15 @@ def refine_task_requirement_for_action_queue(
         t_title = str(parsed.get("task_title") or "").strip()[:36]
         t_summary = str(parsed.get("task_summary") or "").strip()[:280]
         if t_title or t_summary:
+            first_bullet = ""
+            if not t_title and t_summary:
+                for b_ln in t_summary.splitlines():
+                    b_clean = re.sub(r"^[#>*\-•\d.、\s]+", "", b_ln).strip()
+                    if b_clean:
+                        first_bullet = b_clean[:28]
+                        break
             return {
-                "task_title": t_title or fallback_title,
+                "task_title": t_title or first_bullet or fallback_title,
                 "task_summary": t_summary or fallback_summary,
             }
 
@@ -1153,14 +1195,15 @@ def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
     raw = (task_prompt or "").strip()
     if not raw:
         return ""
+    cleaned_prompt = _strip_boilerplate_prompt_prefix(raw)
     first_line = ""
-    for ln in raw.splitlines():
+    for ln in cleaned_prompt.splitlines():
         cleaned = re.sub(r"^[#>*\-•\d.、\s]+", "", ln).strip()
-        if cleaned and not cleaned.startswith("【協調指令規範】"):
+        if cleaned:
             first_line = cleaned
             break
     if not first_line:
-        first_line = re.sub(r"\s+", " ", raw).strip()
+        first_line = re.sub(r"\s+", " ", cleaned_prompt).strip()
     if len(first_line) > max_len:
         return first_line[: max_len - 1].rstrip() + "…"
     return first_line
@@ -1780,7 +1823,7 @@ def dispatch_task(
             print(f"[HerdrCoordinator] ⚠️ 啟動 TaskManager 守護進程失敗: {e}", file=sys.stderr)
             res["watch_task_error"] = str(e)
 
-        req_meta = refine_task_requirement_for_action_queue(workspace_label, prompt)
+        req_meta = refine_task_requirement_for_action_queue(workspace_label, prompt, custom_name=name)
         ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
         _push_pending_action(
             agent=agent,
