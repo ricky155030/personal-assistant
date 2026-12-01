@@ -5,7 +5,7 @@ description: MacMiniAssistant iOS App 自動編譯打包、語意化升版與 Gi
 
 # iOS App 自動打包與 GitHub Release / SideStore 發布技能
 
-> **核心原則**：只要修改了 `ios/` 內的任何程式碼並確認無誤，**必須主動完成打包、更新 `ios/apps.json` 與 GitHub Release 發布**，無需等主人事後提醒。
+> **核心鐵律（完測即打包、主動通知更新）**：只要修改了 iOS App 程式碼（包含本專案 `ios/` 或跨專案 iOS 倉庫，無論主線或透過背景派工完成）並通過編譯測試，**必須立即執行打包發布流程、更新軟體源 (`apps.json`)，並在回覆中附上新版本號／Build 編號主動通知主人可以更新**，絕不等主人提醒才打包。
 
 ## 語意化版號升級判定原則 (SemVer + Build)
 
