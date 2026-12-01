@@ -5216,7 +5216,7 @@ private struct PendingActionsSheetView: View {
                             Text(primaryTitle)
                                 .font(.system(size: 14.5, weight: .bold))
                                 .foregroundColor(.white)
-                                .lineLimit(isExpanded ? 2 : 1)
+                                .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5238,24 +5238,6 @@ private struct PendingActionsSheetView: View {
                         .buttonStyle(.plain)
                         .disabled(isBusy)
                     }
-
-                    Button(action: {
-                        submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
-                    }) {
-                        let archiveTitle = isHistoryTab
-                            ? "刪除"
-                            : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
-                        Text(archiveTitle)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(item.isCompleted && !isHistoryTab ? .cyan : .white.opacity(0.6))
-                            .padding(.horizontal, item.isCompleted && !isHistoryTab ? 8 : 5)
-                            .padding(.vertical, 4)
-                            .background(
-                                Capsule().fill(item.isCompleted && !isHistoryTab ? Color.cyan.opacity(0.16) : Color.white.opacity(0.06))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
 
                     Button(action: {
                         toggleCardExpansion(item, isHistoryTab: isHistoryTab)
@@ -5705,6 +5687,33 @@ private struct PendingActionsSheetView: View {
                     .disabled(isBusy || (customReplies[item.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+
+            // 9. 卡片底部全寬操作按鈕（結案關窗 / 結案歸檔 / 歸檔 / 刪除）
+            let isCompletedPrimary = item.isCompleted && !isHistoryTab
+            let archiveTitle = isHistoryTab
+                ? "刪除紀錄"
+                : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
+            Button(action: {
+                submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
+            }) {
+                HStack(spacing: 6) {
+                    Text(archiveTitle)
+                        .font(.system(size: 13, weight: .bold))
+                }
+                .foregroundColor(isCompletedPrimary ? .cyan : .white.opacity(0.75))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(isCompletedPrimary ? Color.cyan.opacity(0.18) : Color.white.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(isCompletedPrimary ? Color.cyan.opacity(0.45) : Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy)
         }
         .padding(14)
         .background(
