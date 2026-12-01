@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.9.3",
+          "buildVersion": "218",
+          "date": "2026-12-01T01:17:44Z",
+          "localizedDescription": "左上角模型名稱改為模型+XH/H/M/L簡寫並移除向下箭頭",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.3/MacMiniAssistant.ipa",
+          "size": 5231518,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.9.2",
-          "buildVersion": "216",
-          "date": "2026-11-30T14:54:30Z",
-          "localizedDescription": "修復頂部模型膠囊文字溢出與壓縮期間禁止送出對話",
+          "buildVersion": "217",
+          "date": "2026-12-01T01:15:14Z",
+          "localizedDescription": "左上角模型名稱改為模型+XH/H/M/L簡寫並移除向下箭頭",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.2/MacMiniAssistant.ipa",
-          "size": 5233977,
+          "size": 5231518,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "Herdr 督工卡片三段式排版、LLM 需求提煉與水平終端機",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.4/MacMiniAssistant.ipa",
           "size": 5182855,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.8.3",
-          "buildVersion": "199",
-          "date": "2026-11-29T11:47:32Z",
-          "localizedDescription": "Herdr 督工卡片三段式排版、LLM 需求提煉與水平終端機預檢",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.3/MacMiniAssistant.ipa",
-          "size": 5182858,
           "minOSVersion": "17.0"
         }
       ]
