@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.9.5",
+          "buildVersion": "222",
+          "date": "2026-12-01T04:19:54Z",
+          "localizedDescription": "派工卡片展開時完整顯示無省略號標題並放寬後端標題字數上限",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.5/MacMiniAssistant.ipa",
+          "size": 5241123,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.9.4",
-          "buildVersion": "220",
-          "date": "2026-12-01T02:20:57Z",
-          "localizedDescription": "派工中心卡片結案關窗改為底部全寬按鈕並放寬標題顯示行數",
+          "buildVersion": "221",
+          "date": "2026-12-01T04:18:44Z",
+          "localizedDescription": "放寬派工卡片標題長度上限並於展開時完整顯示",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.4/MacMiniAssistant.ipa",
-          "size": 5237762,
+          "size": 5241125,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "修正 @專案 選單 minHeight 約束，展開至 260~380pt 一次顯示多個專案",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.6/MacMiniAssistant.ipa",
           "size": 5102185,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.8.5",
-          "buildVersion": "202",
-          "date": "2026-11-29T12:45:36Z",
-          "localizedDescription": "優化 @專案 選單高度至 380pt，點選帶入 @專案 文字並由主大腦先討論對齊需求再派工",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.5/MacMiniAssistant.ipa",
-          "size": 5101281,
           "minOSVersion": "17.0"
         }
       ]
