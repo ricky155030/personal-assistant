@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.9.4",
+          "buildVersion": "220",
+          "date": "2026-12-01T02:20:57Z",
+          "localizedDescription": "派工中心卡片結案關窗改為底部全寬按鈕並放寬標題顯示行數",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.4/MacMiniAssistant.ipa",
+          "size": 5237762,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.9.3",
-          "buildVersion": "218",
-          "date": "2026-12-01T01:17:44Z",
-          "localizedDescription": "左上角模型名稱改為模型+XH/H/M/L簡寫並移除向下箭頭",
+          "buildVersion": "219",
+          "date": "2026-12-01T02:18:55Z",
+          "localizedDescription": "派工中心卡片結案關窗改為底部全寬按鈕並放寬標題顯示行數",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.3/MacMiniAssistant.ipa",
-          "size": 5231518,
+          "size": 5237763,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "優化 @專案 選單高度至 380pt，點選帶入 @專案 文字並由主大腦先討論對齊需求再派工",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.5/MacMiniAssistant.ipa",
           "size": 5101281,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.8.4",
-          "buildVersion": "200",
-          "date": "2026-11-29T11:48:49Z",
-          "localizedDescription": "Herdr 督工卡片三段式排版、LLM 需求提煉與水平終端機",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.4/MacMiniAssistant.ipa",
-          "size": 5182855,
           "minOSVersion": "17.0"
         }
       ]
