@@ -788,24 +788,19 @@ struct HandsFreeMainView: View {
                                 size: 13
                             )
 
-                            Text(coordinator.currentEngineDisplayName)
+                            Text("\(coordinator.currentEngineDisplayName) \(thinkingLevelShortCode)")
                                 .font(.system(size: 14.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
-
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(Color(white: 0.6))
                         }
 
                         HStack(spacing: 3) {
-                            Text("\(engineBadgeLabel) · \(thinkingLevelSubLabel)")
+                            Text(engineBadgeLabel)
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(Color(white: 0.62))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
-
                             if coordinator.currentEngineSupportsQuota {
                                 let quota = dynamicQuotaInfo(for: coordinator.selectedModelFamily)
                                 let hasValidOmpUsage = coordinator.selectedEngineId != "omp" || activeOmpGateway?.hasUsage == true
@@ -1244,12 +1239,12 @@ struct HandsFreeMainView: View {
         return raw.isEmpty ? "AGY" : raw.uppercased()
     }
 
-    private var thinkingLevelSubLabel: String {
+    private var thinkingLevelShortCode: String {
         switch coordinator.thinkingLevel {
-        case .low: return "Low"
-        case .med: return "Med"
-        case .high: return "High"
-        case .xhigh: return "XHigh"
+        case .low: return "L"
+        case .med: return "M"
+        case .high: return "H"
+        case .xhigh: return "XH"
         }
     }
 
