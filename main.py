@@ -318,8 +318,8 @@ def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
     return attention, working
 
 
-def _summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
-    """從原始交辦需求萃取精簡單行短標題供督工卡片標頭顯示。"""
+def _summarize_task_title(task_prompt: str, max_len: int = 60) -> str:
+    """從原始交辦需求萃取精簡單行短標題供督工卡片標頭顯示（去除「為 xxx 實作」等贅字）。"""
     raw = (task_prompt or "").strip()
     if not raw:
         return ""
@@ -331,6 +331,9 @@ def _summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
         if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
             continue
         cleaned = re.sub(r"^(?:任務目標|目標|需求|Task\s*Goal)[:：]\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^(?:請)?(?:幫我)?(?:(?:為|替|針對|在)\s*[A-Za-z0-9._-]+\s*(?:專案)?(?:實作|新增|加上|加入|建立|修改|調整|優化|修復)|(?:將|把)\s*[A-Za-z0-9._-]+\s*(?:專案)?的)[:：]?\s*", "", cleaned)
+        cleaned = re.sub(r"^[「『]([^」』]+)[」』].*$", r"\1", cleaned)
+        cleaned = re.sub(r"^[「『]", "", cleaned)
         if cleaned:
             first_line = cleaned
             break
@@ -406,13 +409,13 @@ def _upsert_pending_action(
         prompt_changed = bool(clean_task_prompt and clean_task_prompt != prev_task_prompt)
         clean_task_title = (task_title or "").strip()
         if clean_task_title:
-            sanitized_title = _summarize_task_title(clean_task_title)
-            effective_task_title = sanitized_title or _summarize_task_title(effective_task_prompt)
+            sanitized_title = _summarize_task_title(clean_task_title, max_len=60)
+            effective_task_title = sanitized_title or _summarize_task_title(effective_task_prompt, max_len=60)
         elif prompt_changed:
-            effective_task_title = _summarize_task_title(clean_task_prompt)
+            effective_task_title = _summarize_task_title(clean_task_prompt, max_len=60)
         else:
             existing_title = ((existing or {}).get("task_title") or "").strip()
-            effective_task_title = (_summarize_task_title(existing_title) if existing_title else "") or _summarize_task_title(effective_task_prompt)
+            effective_task_title = (_summarize_task_title(existing_title, max_len=60) if existing_title else "") or _summarize_task_title(effective_task_prompt, max_len=60)
         clean_task_summary = (task_summary or "").strip()
         if clean_task_summary:
             effective_task_summary = clean_task_summary

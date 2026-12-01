@@ -5216,7 +5216,8 @@ private struct PendingActionsSheetView: View {
                             Text(primaryTitle)
                                 .font(.system(size: 14.5, weight: .bold))
                                 .foregroundColor(.white)
-                                .lineLimit(2)
+                                .lineLimit(isExpanded ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: isExpanded)
                                 .multilineTextAlignment(.leading)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

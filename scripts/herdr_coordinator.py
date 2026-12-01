@@ -1198,7 +1198,7 @@ def refine_task_requirement_for_action_queue(
     raw_clean = (task_prompt or "").strip()
     cleaned_for_fallback = _strip_boilerplate_prompt_prefix(raw_clean)
     custom_short = _clean_custom_display_title(custom_name)
-    fallback_title = custom_short or summarize_task_title(cleaned_for_fallback, max_len=28)
+    fallback_title = custom_short or summarize_task_title(cleaned_for_fallback, max_len=60)
     fallback_summary = _compact_bullet_fallback(cleaned_for_fallback, max_chars=220)
     fallback = {
         "task_title": fallback_title,
@@ -1209,13 +1209,12 @@ def refine_task_requirement_for_action_queue(
 
     req_prompt = (
         f"你是技術專案秘書。請從以下派發給專案「{workspace_label}」的原始任務需求中，"
-        "提煉一個精簡標題與條列化需求重點。嚴格輸出合法 JSON（勿加 markdown 圍欄）：\n"
-        '{"task_title": "精簡動作+目標短標題（18字內，繁體中文）", '
+        "提煉一個精簡動作短標題與條列化需求重點。嚴格輸出合法 JSON（勿加 markdown 圍欄）：\n"
+        '{"task_title": "動作+目標短標題（14字內，繁體中文，直接寫要做什麼，嚴禁出現「為xxx實作」或重複專案名）", '
         '"task_summary": "- 核心需求重點 1（25字內）\n- 核心需求重點 2（25字內）"}\n'
-        "規則：最多 3 點條列，每點 25 字內；只保留真正要做的需求，忽略客套語與系統指令。\n\n"
+        "規則：標題直接切入核心改動（例如「新增序列化末尾提問強錨定」），絕不加「為專案實作」等贅字；摘要最多 3 點條列，每點 25 字內。\n\n"
         f"【原始交辦需求】\n{raw_clean[:1500]}"
     )
-
     parsed: Optional[Dict[str, Any]] = None
     try:
         parsed = _refine_via_local_gateway(req_prompt, timeout_sec=min(timeout_sec, 20.0))
@@ -1243,15 +1242,16 @@ def refine_task_requirement_for_action_queue(
 
     if isinstance(parsed, dict):
         raw_t_title = str(parsed.get("task_title") or "").strip()
-        t_title = summarize_task_title(raw_t_title, max_len=36) if raw_t_title else ""
-        t_summary = str(parsed.get("task_summary") or "").strip()[:280]
+        t_title = summarize_task_title(raw_t_title, max_len=60) if raw_t_title else ""
+        raw_t_summary = str(parsed.get("task_summary") or "").strip()
+        t_summary = _compact_bullet_fallback(raw_t_summary, max_chars=260) if raw_t_summary else ""
         if t_title or t_summary:
             first_bullet = ""
             if not t_title and not custom_short and t_summary:
                 for b_ln in t_summary.splitlines():
                     b_clean = re.sub(r"^[#>*\-•\d.、\s]+", "", b_ln).strip()
                     if b_clean:
-                        first_bullet = b_clean[:28]
+                        first_bullet = b_clean[:48]
                         break
             return {
                 "task_title": t_title or custom_short or first_bullet or fallback_title,
@@ -1259,8 +1259,8 @@ def refine_task_requirement_for_action_queue(
             }
     return fallback
 
-def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
-    """從交辦任務需求萃取出精簡單行短標題，供 iOS 督工卡片標頭顯示。"""
+def summarize_task_title(task_prompt: str, max_len: int = 60) -> str:
+    """從交辦任務需求萃取出精簡單行短標題，供 iOS 督工卡片標頭顯示（去除「為 xxx 實作」等贅字）。"""
     raw = (task_prompt or "").strip()
     if not raw:
         return ""
@@ -1273,10 +1273,12 @@ def summarize_task_title(task_prompt: str, max_len: int = 36) -> str:
             break
     if not first_line:
         return ""
+    first_line = re.sub(r"^(?:請)?(?:幫我)?(?:(?:為|替|針對|在)\s*[A-Za-z0-9._-]+\s*(?:專案)?(?:實作|新增|加上|加入|建立|修改|調整|優化|修復)|(?:將|把)\s*[A-Za-z0-9._-]+\s*(?:專案)?的)[:：]?\s*", "", first_line)
+    first_line = re.sub(r"^[「『]([^」』]+)[」』].*$", r"\1", first_line)
+    first_line = re.sub(r"^[「『]", "", first_line)
     if len(first_line) > max_len:
         return first_line[: max_len - 1].rstrip() + "…"
     return first_line
-
 
 def _summarize_fallback_question(raw_clean: str) -> str:
     """當無狀態 LLM 精煉超時或不可用時，從尾端萃取 1~2 句精簡核心問題並壓縮為條列重點（<=300字）。"""

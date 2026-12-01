@@ -1041,14 +1041,10 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
                 .components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty && !$0.hasPrefix("【協調指令規範】") } ?? raw
-            if firstLine.count > 36 {
-                return String(firstLine.prefix(35)) + "…"
-            }
             return firstLine
         }
         return title
     }
-
     public var formattedTimestamp: String {
         let raw = updatedAt.isEmpty ? createdAt : updatedAt
         guard !raw.isEmpty else { return "" }

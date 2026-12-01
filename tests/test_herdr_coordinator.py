@@ -977,18 +977,21 @@ def test_backend_upsert_pending_action_summarizes_task_title(tmp_path):
     import main as app_main
     from scripts.herdr_coordinator import summarize_task_title
 
-    long_prompt = "請完成 Herdr 督工抽屜卡片摺疊與需求短標題自動提煉功能，並驗證 iOS 編譯通過"
-    short_title = summarize_task_title(long_prompt)
-    assert short_title.endswith("…")
-    assert len(short_title) <= 36
-
+    normal_prompt = "為 gemini-ai-gateway 實作督工抽屜卡片摺疊與需求短標題自動提煉功能，並驗證編譯通過"
+    short_title = summarize_task_title(normal_prompt)
+    assert short_title == "督工抽屜卡片摺疊與需求短標題自動提煉功能，並驗證編譯通過"
+    assert not short_title.endswith("…")
+    very_long_prompt = "為 gemini-ai-gateway 實作督工抽屜卡片摺疊與需求短標題自動提煉功能，並驗證編譯與全量測試通過及完整長標題自動截斷保護與多行完整展示機制超長測試補充字元"
+    capped_title = summarize_task_title(very_long_prompt)
+    assert capped_title.endswith("…")
+    assert len(capped_title) <= 60
     with patch.object(app_main.settings, "DATA_DIR", tmp_path):
         card = app_main._upsert_pending_action(
             agent="omp-title",
             title="personal-assistant-prod · omp",
             question="執行中",
             status="working",
-            task_prompt=long_prompt,
+            task_prompt=normal_prompt,
         )
         assert card["task_title"] == short_title
 
