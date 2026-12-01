@@ -740,7 +740,7 @@ def test_record_task_to_history_and_memory_logs_chat_bubble_by_default():
     assert "✅ 完成項目" in args[1]
     assert kwargs["actions"] == ["herdr_coordinator (w16:p1)", "session_log: /tmp/session.jsonl"]
     assert kwargs["metadata"] == {
-        "task_name": "gemini-ai-gateway · Release v0.1.0｜發布 v0.1.0",
+        "task_name": "Release v0.1.0",
         "task_status": "ok",
         "exit_code": 0,
     }
@@ -1059,16 +1059,11 @@ def test_refine_task_requirement_and_persist_summary(tmp_path):
     import main as app_main
     from scripts.herdr_coordinator import refine_task_requirement_for_action_queue
 
-    mock_proc = MagicMock(
-        returncode=0,
-        stdout=json.dumps({
-            "task_title": "重構 Dashboard 模型分線與佈局",
-            "task_summary": "- 正規化圖表模型分線，移除後綴\n- 精簡雙欄卡片版面佈局",
-        }),
-    )
-    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=None), \
-         patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
-         patch("scripts.herdr_coordinator.subprocess.run", return_value=mock_proc):
+    gw_result = {
+        "task_title": "重構 Dashboard 模型分線與佈局",
+        "task_summary": "- 正規化圖表模型分線，移除後綴\n- 精簡雙欄卡片版面佈局",
+    }
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=gw_result):
         req_meta = refine_task_requirement_for_action_queue(
             "gemini-ai-gateway · omp",
             "幫我重新檢視並重新設計 dashboard 我的 model 分線不需要後面有 retry 或 from medium 這種",
@@ -1110,17 +1105,14 @@ def test_refine_task_requirement_prefers_local_gateway_and_api_persists_summary(
         "task_title": "放寬上游逾時並加入 TTL 快取",
         "task_summary": "- 放寬 FinLab 上游請求逾時門檻\n- 新增 180 秒 TTL 與舊快取降級機制",
     }
-    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=gw_result) as mock_gw, \
-         patch("scripts.herdr_coordinator.subprocess.run") as mock_sub:
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=gw_result) as mock_gw:
         req_meta = refine_task_requirement_for_action_queue(
             "market-ticker · omp",
             "針對 market-ticker 解決部分子服務逾時問題...",
         )
     mock_gw.assert_called_once()
-    mock_sub.assert_not_called()
     assert req_meta["task_title"] == "放寬上游逾時並加入 TTL 快取"
     assert "180 秒 TTL" in req_meta["task_summary"]
-
     orig_data_dir = app_main.settings.DATA_DIR
     app_main.settings.DATA_DIR = tmp_path
     client = TestClient(app_main.app)
@@ -1160,8 +1152,7 @@ def test_refine_task_requirement_strips_boilerplate_and_prefers_custom_name():
     assert "優化 iOS App 切換歷史日期時的載入" in local_title
 
     # 2. 當模型提煉降級時，若有傳入 custom_name（--name），優先擷取純任務短標題
-    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=None), \
-         patch("scripts.herdr_coordinator.get_agy_bin", return_value=None):
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=None):
         req_meta = refine_task_requirement_for_action_queue(
             "market-ticker · omp",
             prompt_with_boilerplate,
@@ -1169,7 +1160,6 @@ def test_refine_task_requirement_strips_boilerplate_and_prefers_custom_name():
         )
     assert req_meta["task_title"] == "日期切換載入鎖定與取消機制"
     assert "AGENTS.md" not in req_meta["task_summary"]
-
 
 def test_refine_task_requirement_enforces_schema_and_protects_custom_title():
     import json
@@ -1221,3 +1211,20 @@ def test_refine_task_requirement_enforces_schema_and_protects_custom_title():
 
     sanitized = app_main._summarize_task_title("請先閱讀專案根目錄 AGENTS.md 並嚴格遵守所有開發、測試、服務…")
     assert sanitized == ""
+
+
+def test_herdr_bubble_title_unifies_with_clean_short_title():
+    from scripts.herdr_coordinator import _build_herdr_bubble_title
+
+    boilerplate_prompt = (
+        "【排查與修復任務】請先閱讀專案根目錄 AGENTS.md / CLAUDE.md 並嚴守所有規範。\n\n"
+        "任務目標：排查並修正每日損益排程通知機器人"
+    )
+    assert (
+        _build_herdr_bubble_title("finlab_assistant · 排查並修正每日損益排程通知機器人", boilerplate_prompt)
+        == "排查並修正每日損益排程通知機器人"
+    )
+    assert (
+        _build_herdr_bubble_title("Herdr Agent [finlab-pnl-bot-fix]", boilerplate_prompt)
+        == "Herdr · 排查並修正每日損益排程通知機器人"
+    )

@@ -1100,7 +1100,7 @@ def _refine_via_local_gateway(
     import urllib.error
     import urllib.request
     gw_url = os.getenv("HERDR_REFINE_LLM_URL", "http://127.0.0.1:8786/v1/chat/completions").strip()
-    gw_model = os.getenv("HERDR_REFINE_LLM_MODEL", "gemini-4-neon").strip()
+    gw_model = os.getenv("HERDR_REFINE_LLM_MODEL", "gemini-4-hydrogen").strip()
     if not gw_url:
         return None
     base_payload: Dict[str, Any] = {
@@ -1166,6 +1166,9 @@ def _strip_boilerplate_prompt_prefix(text: str) -> str:
             continue
         if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
             continue
+        cleaned = re.sub(r"^(?:【[^】]+】|\[[^\]]+\])\s*", "", cleaned)
+        if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
+            continue
         cleaned = re.sub(r"^(?:任務目標|目標|需求|Task\s*Goal)[:：]\s*", "", cleaned, flags=re.IGNORECASE)
         if cleaned:
             filtered_lines.append(cleaned)
@@ -1191,7 +1194,7 @@ def refine_task_requirement_for_action_queue(
     custom_name: Optional[str] = None,
 ) -> Dict[str, str]:
     """
-    優先透過本機輕量 LLM 閘道（8786 `gemini-4-neon`）並備援無狀態 `agy -p` 解析交辦需求，
+    透過本機 Gemini Load Balancer (8786 `gemini-4-hydrogen`) 解析交辦需求，
     萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
     失敗或超時時自動降級為本地精簡標題（優先採用 custom_name / 過濾規範前綴）與條列摘要。
     """
@@ -1213,32 +1216,13 @@ def refine_task_requirement_for_action_queue(
         '{"task_title": "動作+目標短標題（14字內，繁體中文，直接寫要做什麼，嚴禁出現「為xxx實作」或重複專案名）", '
         '"task_summary": "- 核心需求重點 1（25字內）\n- 核心需求重點 2（25字內）"}\n'
         "規則：標題直接切入核心改動（例如「新增序列化末尾提問強錨定」），絕不加「為專案實作」等贅字；摘要最多 3 點條列，每點 25 字內。\n\n"
-        f"【原始交辦需求】\n{raw_clean[:1500]}"
+        f"【原始交辦需求】\n{cleaned_for_fallback[:1500] or raw_clean[:1500]}"
     )
     parsed: Optional[Dict[str, Any]] = None
     try:
         parsed = _refine_via_local_gateway(req_prompt, timeout_sec=min(timeout_sec, 20.0))
     except Exception as gw_err:
-        print(f"[HerdrCoordinator] ℹ️ 本機閘道需求精煉改走 agy 備援: {gw_err}", file=sys.stderr)
-
-    if not parsed:
-        agy_bin = get_agy_bin()
-        if agy_bin:
-            try:
-                proc = subprocess.run(
-                    [agy_bin, "-p", req_prompt],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_sec,
-                )
-                raw_out = (proc.stdout or "").strip()
-                m = re.search(r"\{[\s\S]*\}", raw_out)
-                if m:
-                    parsed = json.loads(m.group(0))
-            except Exception as e:
-                print(f"[HerdrCoordinator] ℹ️ 需求標題精煉降級: {e}", file=sys.stderr)
+        print(f"[HerdrCoordinator] ℹ️ 本機閘道需求精煉降級: {gw_err}", file=sys.stderr)
 
     if isinstance(parsed, dict):
         raw_t_title = str(parsed.get("task_title") or "").strip()
@@ -1254,7 +1238,7 @@ def refine_task_requirement_for_action_queue(
                         first_bullet = b_clean[:48]
                         break
             return {
-                "task_title": t_title or custom_short or first_bullet or fallback_title,
+                "task_title": custom_short or t_title or first_bullet or fallback_title,
                 "task_summary": t_summary or fallback_summary,
             }
     return fallback
@@ -1690,19 +1674,19 @@ def review_worker_output(
 
 
 def _build_herdr_bubble_title(display_title: str, task_prompt: str) -> str:
-    """產出折疊氣泡標頭的精簡任務說明文字（優先使用簡短任務描述，避免只有 pane 編號）。"""
-    title_clean = (display_title or "").strip()
-    prompt_clean = " ".join((task_prompt or "").strip().split())
-    prompt_snippet = (prompt_clean[:26] + "…") if len(prompt_clean) > 27 else prompt_clean
+    """產出折疊氣泡標頭的精簡任務說明文字（統一使用乾淨短標題，並過濾前置規範模板）。"""
+    title_clean = _clean_custom_display_title(display_title) or (display_title or "").strip()
+    cleaned_prompt = _strip_boilerplate_prompt_prefix(task_prompt or "")
+    prompt_clean = " ".join(cleaned_prompt.split())
+    prompt_snippet = summarize_task_title(prompt_clean, max_len=28)
     is_generic_pane = not title_clean or title_clean.startswith("Herdr Agent [") or (
         " · " in title_clean and title_clean.count(" · ") == 1 and title_clean.endswith(")")
     )
     if is_generic_pane and prompt_snippet:
         return f"Herdr · {prompt_snippet}"
-    if prompt_snippet and prompt_snippet not in title_clean:
-        return f"{title_clean}｜{prompt_snippet}"
-    return title_clean or prompt_snippet or "Herdr 任務"
-
+    if title_clean:
+        return title_clean
+    return prompt_snippet or "Herdr 任務"
 
 def record_task_to_history_and_memory(
     agent: str,
@@ -1857,6 +1841,8 @@ def dispatch_task(
 
     if not no_watch:
         workspace_label = resolve_workspace_label(agent, agent_info=agent_info)
+        req_meta = refine_task_requirement_for_action_queue(workspace_label, prompt, custom_name=name)
+        ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
         watch_task_id = ""
         try:
             from task_manager import TaskManager
@@ -1895,8 +1881,6 @@ def dispatch_task(
             print(f"[HerdrCoordinator] ⚠️ 啟動 TaskManager 守護進程失敗: {e}", file=sys.stderr)
             res["watch_task_error"] = str(e)
 
-        req_meta = refine_task_requirement_for_action_queue(workspace_label, prompt, custom_name=name)
-        ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
         _push_pending_action(
             agent=agent,
             title=workspace_label,
@@ -1918,7 +1902,6 @@ def dispatch_task(
             context_tokens=ctx_meta["context_tokens"],
         )
         print(f"🚀 任務已成功派發給 Herdr Agent [{agent}] (略過背景守護)。")
-
     return res
 
 
