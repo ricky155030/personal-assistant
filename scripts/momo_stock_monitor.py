@@ -150,11 +150,11 @@ def save_state(state: Dict[str, Any]):
 
 class MomoStockMonitor:
     def __init__(self):
-        self.client = br.ChromeAssistantClient()
+        self.client = br.ChromeAssistantClient.for_patrol()
 
     def check_stock(self, url: str) -> Tuple[str, str, Dict[str, Any]]:
         """
-        巡檢目標頁面庫存狀態
+        巡檢目標頁面庫存狀態（純原生 CDP + 獨立巡檢 Profile + --use-mock-keychain）
         回傳: (status, reason, details)
         status:
           - IN_STOCK: 可以購買（出現直接購買/加入購物車，且無售完補貨中）
@@ -162,40 +162,34 @@ class MomoStockMonitor:
           - BLOCKED: 被驗證盾/風控阻擋
           - ERROR: 頁面載入異常
         """
-        self.client.ensure_chrome()
+        self.client.ensure_chrome(headless=False, foreground=False)
 
         with self.client.session_lock("momo_stock_monitor", timeout=30.0):
-            with br.sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.client.cdp_url)
-                context = browser.contexts[0]
-
-                target_page = None
-                for page in context.pages:
-                    if "momoshop.com.tw" in (page.url or ""):
-                        target_page = page
+            try:
+                targets = self.client.list_targets()
+                target_id: Optional[str] = None
+                for t in targets:
+                    if t.get("type") == "page" and "momoshop.com.tw" in t.get("url", ""):
+                        target_id = t.get("id")
                         break
-                if not target_page:
-                    target_page = self.client.create_background_page(browser)
+                if not target_id:
+                    target_id = self.client.create_background_target("about:blank", background=True)
 
-                try:
-                    target_page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                    target_page.wait_for_timeout(2500)
+                with self.client.connect_target(target_id, timeout=30.0) as session:
+                    session.navigate(url, wait_sec=2.5, timeout=30.0)
 
-                    # 嘗試自動偵測並自愈常見驗證盾 (PerimeterX, Cloudflare)
                     try:
-                        self.client.check_and_bypass_captcha(target_page, max_wait=3.0)
+                        self.client.check_and_bypass_captcha(session, max_wait=3.0)
                     except Exception:
                         pass
 
-                    title = target_page.title()
-                    body_text = target_page.evaluate("document.body ? document.body.innerText : ''")
+                    title = session.get_title()
+                    body_text = session.evaluate("document.body ? document.body.innerText : ''") or ""
 
-                    # 1. 檢查是否遭遇安全機制或封鎖
                     if "Access Denied" in title or "Access Denied" in body_text[:200] or "請稍後再試" in title:
                         return "BLOCKED", f"遭遇安全機制阻擋 (Title: {title})", {"title": title}
 
-                    # 2. 擷取購買相關按鈕
-                    button_info = target_page.evaluate("""() => {
+                    button_info = session.evaluate("""() => {
                         const btns = Array.from(document.querySelectorAll('button, a.btn, input[type=button]'));
                         const res = {
                             has_out_of_stock: false,
@@ -219,35 +213,31 @@ class MomoStockMonitor:
                             }
                         }
                         return res;
-                    }""")
+                    }""") or {}
 
                     has_out_of_stock = button_info.get("has_out_of_stock", False)
                     has_buy_now = button_info.get("has_buy_now", False)
                     has_add_to_cart = button_info.get("has_add_to_cart", False)
 
-                    # 嚴格判定：若出現「直接購買」或「加入購物車」且「售完補貨中」消失
                     if (has_buy_now or has_add_to_cart) and not has_out_of_stock:
                         return "IN_STOCK", "商品已到貨！偵測到購買按鈕", button_info
 
                     if has_out_of_stock:
                         return "OUT_OF_STOCK", "商品目前售完補貨中", button_info
 
-                    # 備援容錯：若按鈕特徵未讀取到，但文字明確包含
                     if "售完補貨中" in body_text:
                         return "OUT_OF_STOCK", "頁面包含售完補貨中標籤", button_info
 
                     return "ERROR", "無法明確識別庫存狀態", button_info
 
-                except Exception as e:
-                    return "ERROR", f"頁面解析異常: {e}", {}
-                finally:
-                    # 巡檢完畢立即精準關閉 momo 分頁，維持待機 0% 資源佔用
-                    try:
-                        self.client.cleanup_domain_targets(("momoshop.com.tw",))
-                        self.client.gc_tabs(max_tabs=8)
-                    except Exception:
-                        pass
-
+            except Exception as e:
+                return "ERROR", f"頁面解析異常: {e}", {}
+            finally:
+                try:
+                    self.client.cleanup_domain_targets(("momoshop.com.tw",))
+                    self.client.gc_tabs(max_tabs=8)
+                except Exception:
+                    pass
 
 def dispatch_in_stock_alert(state: Dict[str, Any]):
     """觸發商品到貨即時通報 (iOS Critical Alert + Telegram)"""

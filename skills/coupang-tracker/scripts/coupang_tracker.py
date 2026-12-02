@@ -382,8 +382,8 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
     state["session_status"] = "LOGGED_IN" if is_logged_in else "LOGGED_OUT"
 
     if is_logged_in:
+        state["login_alert_sent"] = False
         state["last_cart_sync_at"] = now_str
-        # 維護購物車自動追蹤基準價
         cart_baselines = state.setdefault("cart_baselines", {})
         current_item_keys = set()
 
@@ -499,7 +499,27 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
             archived_baselines[k]["archived_at"] = now_str
     else:
         print("   ⚠️ 酷澎未登入或 Session 已失效，暫停更新購物車基準，避免誤判。")
-
+        if not state.get("login_alert_sent"):
+            alert_msg = (
+                "⚠️ **【酷澎價格守護神：登入已失效】**\n\n"
+                "偵測到獨立巡檢瀏覽器（`port=9227` / `~/.chrome-patrol-profile`）目前處於**酷澎未登入 / 訪客狀態**，無法讀取購物車商品。\n"
+                "請在該 Chrome 視窗完成酷澎會員登入（`--use-mock-keychain` 已啟用，登入後 Cookie 將持久保存），系統將自動恢復追蹤！"
+            )
+            try:
+                send_telegram_alert(alert_msg)
+            except Exception as e:
+                print(f"❌ 發送酷澎未登入 Telegram 通知失敗: {e}", file=sys.stderr)
+            try:
+                send_critical_alert(
+                    title="⚠️ 酷澎監控未登入",
+                    message="獨立巡檢 Chrome 尚未登入酷澎，請重新登入以恢復購物車降價追蹤。",
+                    url="https://cart.tw.coupang.com/cart",
+                    volume=0.0,
+                    tag="coupang_login_expired"
+                )
+            except Exception as e:
+                print(f"❌ 發送酷澎未登入 iOS 通知失敗: {e}", file=sys.stderr)
+            state["login_alert_sent"] = True
     # 記錄快照（專注購物車項目巡檢）
     snapshot = {
         "check_num": current_check,

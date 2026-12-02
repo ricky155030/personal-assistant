@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-Antigravity (agy) 專屬真實 Chrome 瀏覽器自動化客戶端 (Chrome-Assistant Engine)
-直接操控 Mac mini 本機真實 Google Chrome 應用程式，使用獨立持久化 Profile (Chrome-Assistant)。
+Antigravity (agy) 專屬真實 Chrome 瀏覽器自動化客戶端 (Chrome-Assistant Engine - Pure Native CDP)
+直接透過 Python 原生 WebSocket CDP 操控 Mac mini 本機真實 Google Chrome 應用程式。
 
 特色：
-1. 零外掛依賴：不依賴任何 Chrome Extension，免受 Service Worker 休眠或協定版本失聯干擾。
-2. 零外部伺服器：不需要常駐外部轉發服務，Python 原生 CDP 直連。
-3. 永久保留 Profile：Cookies、Sessions、登入狀態永久儲存於專屬目錄，重啟不丟失。
-4. 天然抗防爬蟲盾：真實 Chrome 核心 + 抹除 AutomationControlled 特徵 + 自動長按通關常見驗證盾 (PerimeterX, Cloudflare)。
-5. 與日常 Chrome 互不衝突：專屬 user-data-dir，主人日常上網與助理背景自動化完全並行不打架。
-6. 通用高階 AI 介面：
-   - 元素語意快照 (`inspect`)：一鍵看清所有可點擊與輸入欄位，杜絕盲寫 JavaScript 試探。
-   - 智慧多策略定位 (`smart locator`)：直接以文字、Label 或 Placeholder 點擊與填寫，免猜動態 class。
-   - 連鎖動作批次管線 (`batch`)：一次傳入多步驟流水線，大幅減少 LLM 往返思考等待時間。
+1. 純原生 CDP（零 Playwright / 零瀏覽器外掛依賴）：
+   - 直接透過 HTTP `/json/*` 與 WebSocket CDP (`Target.createTarget` + `background: true`) 操控分頁。
+   - 徹底解決背景巡檢時新開分頁或保活空白頁把 Chrome 視窗拉到前景的問題（100% Silent）。
+2. 獨立持久化 Profile + `--use-mock-keychain`：
+   - 支援預設通用實例 (`port=9223`, `Chrome-Assistant`) 與獨立背景巡檢實例 (`port=9227`, `~/.chrome-patrol-profile`)。
+   - 啟動時自動帶入 `--use-mock-keychain`，免受 macOS Keychain 彈窗干擾，登入狀態與 Cookie 穩定持久化。
+3. 天然抗防爬蟲盾：
+   - 真實 Chrome 核心 + `--disable-blink-features=AutomationControlled` + 原生 CDP `Input.dispatchMouseEvent` 自動長按解鎖驗證盾 (PerimeterX, Cloudflare)。
 """
 
 import sys
@@ -20,6 +19,7 @@ import os
 import json
 import time
 import shutil
+import base64
 import tempfile
 import argparse
 import subprocess
@@ -39,7 +39,10 @@ try:
 except ImportError:
     msvcrt = None
 
-BASE_DIR = next((p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists() or (p / ".git").exists()), Path(__file__).resolve().parents[2])
+BASE_DIR = next(
+    (p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists() or (p / ".git").exists()),
+    Path(__file__).resolve().parents[2],
+)
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
@@ -47,9 +50,9 @@ from common.venv_guard import ensure_venv
 ensure_venv()
 
 try:
-    from playwright.sync_api import sync_playwright, Page, BrowserContext, Locator
+    import websocket
 except ImportError:
-    print("請使用虛擬環境中的 Python 執行：.venv/bin/python", file=sys.stderr)
+    print("請使用虛擬環境中的 Python 執行並確認已安裝 websocket-client：.venv/bin/python", file=sys.stderr)
     sys.exit(1)
 
 
@@ -102,13 +105,168 @@ def get_default_profile_dir() -> str:
         return str(Path.home() / ".config" / "google-chrome-assistant")
 
 
+def get_patrol_profile_dir() -> str:
+    """取得背景自動巡檢專用獨立 Profile 目錄（完全隔離日常與賣家操作）"""
+    env_dir = os.getenv("CHROME_PATROL_PROFILE")
+    if env_dir:
+        return env_dir
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+        return str(Path(local_app) / "chrome-patrol-profile")
+    return str(Path.home() / ".chrome-patrol-profile")
+
+
 CHROME_BIN = detect_chrome_bin()
 PROFILE_DIR = get_default_profile_dir()
+PATROL_PROFILE_DIR = get_patrol_profile_dir()
 CDP_PORT = int(os.getenv("CHROME_ASSISTANT_PORT", "9223"))
+PATROL_CDP_PORT = int(os.getenv("CHROME_PATROL_PORT", "9227"))
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 TEMP_DIR = Path(tempfile.gettempdir())
 CDP_LOCK_FILE = TEMP_DIR / "chrome_assistant_cdp.lock"
 CDP_LOCK_META_FILE = TEMP_DIR / "chrome_assistant_cdp.lock.json"
+
+
+class CDPSession:
+    """輕量級原生 Chrome DevTools Protocol WebSocket 會話"""
+
+    def __init__(self, ws_url: str, timeout: float = 15.0):
+        self.ws_url = ws_url
+        self.timeout = timeout
+        self._id = 0
+        self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
+
+    def send(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+        self._id += 1
+        msg_id = self._id
+        payload: Dict[str, Any] = {"id": msg_id, "method": method}
+        if params:
+            payload["params"] = params
+
+        old_timeout = self.ws.gettimeout()
+        if timeout is not None:
+            self.ws.settimeout(timeout)
+        try:
+            self.ws.send(json.dumps(payload))
+            deadline = time.perf_counter() + (timeout or self.timeout)
+            while True:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError(f"CDP 指令超時: {method}")
+                self.ws.settimeout(remaining)
+                raw = self.ws.recv()
+                if not raw:
+                    continue
+                data = json.loads(raw)
+                if data.get("id") == msg_id:
+                    if "error" in data:
+                        err = data["error"]
+                        raise RuntimeError(f"CDP {method} 錯誤: {err.get('message', err)}")
+                    return data.get("result", {})
+        finally:
+            try:
+                self.ws.settimeout(old_timeout)
+            except Exception:
+                pass
+
+    def evaluate(self, expression: str, await_promise: bool = True, timeout: float = 15.0) -> Any:
+        res = self.send(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+            },
+            timeout=timeout,
+        )
+        if "exceptionDetails" in res:
+            exc = res["exceptionDetails"]
+            desc = exc.get("exception", {}).get("description") or exc.get("text") or str(exc)
+            raise RuntimeError(f"JS 執行異常: {desc}")
+        return res.get("result", {}).get("value")
+
+    def call_function(self, fn_declaration: str, *args: Any, await_promise: bool = True, timeout: float = 15.0) -> Any:
+        args_json = ", ".join(json.dumps(a, ensure_ascii=False) for a in args)
+        expr = f"({fn_declaration})({args_json})"
+        return self.evaluate(expr, await_promise=await_promise, timeout=timeout)
+
+    def navigate(self, url: str, wait_sec: float = 1.5, timeout: float = 30.0) -> None:
+        self.send("Page.enable", timeout=5.0)
+        self.send("Page.navigate", {"url": url}, timeout=timeout)
+        if wait_sec > 0:
+            time.sleep(wait_sec)
+
+    def wait_for_ready(self, timeout: float = 15.0, min_poll: float = 0.25) -> None:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            try:
+                state = self.evaluate("document.readyState", await_promise=False, timeout=2.0)
+                if state in ("interactive", "complete"):
+                    return
+            except Exception:
+                pass
+            time.sleep(min_poll)
+
+    def wait_for_function(self, js_predicate: str, timeout: float = 8.0, poll: float = 0.25) -> bool:
+        deadline = time.perf_counter() + timeout
+        expr = f"Boolean(({js_predicate})())"
+        while time.perf_counter() < deadline:
+            try:
+                if self.evaluate(expr, await_promise=True, timeout=2.0):
+                    return True
+            except Exception:
+                pass
+            time.sleep(poll)
+        return False
+
+    def get_url(self) -> str:
+        try:
+            return str(self.evaluate("window.location.href", await_promise=False, timeout=3.0) or "")
+        except Exception:
+            return ""
+
+    def get_title(self) -> str:
+        try:
+            return str(self.evaluate("document.title", await_promise=False, timeout=3.0) or "")
+        except Exception:
+            return ""
+
+    def mouse_move(self, x: float, y: float, steps: int = 8) -> None:
+        for i in range(1, max(1, steps) + 1):
+            nx = x * i / max(1, steps)
+            ny = y * i / max(1, steps)
+            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": nx, "y": ny})
+            time.sleep(0.02)
+
+    def mouse_click(self, x: float, y: float, button: str = "left") -> None:
+        self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1})
+        time.sleep(0.05)
+        self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1})
+
+    def press_key(self, key: str = "Enter") -> None:
+        key_map = {
+            "Enter": ("Enter", "Enter", 13),
+            "Tab": ("Tab", "Tab", 9),
+            "Escape": ("Escape", "Escape", 27),
+            "Backspace": ("Backspace", "Backspace", 8),
+        }
+        k_name, code, vk = key_map.get(key, (key, key, 0))
+        self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": k_name, "code": code, "windowsVirtualKeyCode": vk})
+        time.sleep(0.03)
+        self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": k_name, "code": code, "windowsVirtualKeyCode": vk})
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "CDPSession":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
 
 class ChromeAssistantClient:
@@ -116,10 +274,17 @@ class ChromeAssistantClient:
         self.port = port
         self.cdp_url = f"http://127.0.0.1:{port}"
         self.profile_dir = profile_dir
+        self.lock_file = TEMP_DIR / f"chrome_assistant_cdp_{port}.lock"
+        self.lock_meta_file = TEMP_DIR / f"chrome_assistant_cdp_{port}.lock.json"
         Path(self.profile_dir).mkdir(parents=True, exist_ok=True)
 
+    @classmethod
+    def for_patrol(cls) -> "ChromeAssistantClient":
+        """建立背景自動巡檢專用的獨立 Chrome 實例（獨立 Port 9227 + 獨立 Profile + --use-mock-keychain）"""
+        return cls(port=PATROL_CDP_PORT, profile_dir=PATROL_PROFILE_DIR)
+
     def is_running(self) -> bool:
-        """檢查 Chrome-Assistant 是否已在該 port 提供 CDP 服務"""
+        """檢查該 Port 是否已提供 CDP 服務"""
         try:
             req = urllib.request.Request(f"{self.cdp_url}/json/version")
             with urllib.request.urlopen(req, timeout=1.0) as resp:
@@ -127,9 +292,66 @@ class ChromeAssistantClient:
         except Exception:
             return False
 
-    def ensure_chrome(self, headless: bool = False, foreground: bool = False, timeout: float = 10.0) -> None:
-        """確保 Chrome-Assistant 正在運行，若未啟動則自動以真實 Chrome 核心拉起（macOS 預設背景啟動不搶焦點）"""
+    def _get_browser_ws_url(self) -> str:
+        with urllib.request.urlopen(f"{self.cdp_url}/json/version", timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ws_url = data.get("webSocketDebuggerUrl")
+        if not ws_url:
+            raise RuntimeError(f"無法從 {self.cdp_url}/json/version 取得 browser webSocketDebuggerUrl")
+        return ws_url
+
+    def list_targets(self) -> List[Dict[str, Any]]:
+        with urllib.request.urlopen(f"{self.cdp_url}/json/list", timeout=5.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def connect_browser(self, timeout: float = 15.0) -> CDPSession:
+        return CDPSession(self._get_browser_ws_url(), timeout=timeout)
+
+    def connect_target(self, target_id: str, timeout: float = 15.0) -> CDPSession:
+        targets = self.list_targets()
+        for t in targets:
+            if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):
+                return CDPSession(t["webSocketDebuggerUrl"], timeout=timeout)
+        ws_url = f"ws://127.0.0.1:{self.port}/devtools/page/{target_id}"
+        return CDPSession(ws_url, timeout=timeout)
+
+    def hide_chrome_window_macos(self) -> None:
+        """在 macOS 上將該 Port 對應的 Chrome 進程設為隱藏，避免初次拉起視窗閃現或搶走前景"""
+        if sys.platform != "darwin":
+            return
+        try:
+            out = subprocess.check_output(["lsof", "-ti", f"TCP:{self.port}", "-sTCP:LISTEN"], text=True).strip()
+            pids = [p.strip() for p in out.splitlines() if p.strip().isdigit()]
+            for pid in pids:
+                script = (
+                    f'tell application "System Events" to set visible of every process '
+                    f'whose unix id is {pid} to false'
+                )
+                subprocess.run(["osascript", "-e", script], capture_output=True, timeout=2.0, check=False)
+        except Exception:
+            pass
+
+    def bring_chrome_to_front_macos(self) -> None:
+        """在 macOS 上將該 Port 對應的 Chrome 進程帶到前景（僅供手動登入或 focus 指令使用）"""
+        if sys.platform != "darwin":
+            return
+        try:
+            out = subprocess.check_output(["lsof", "-ti", f"TCP:{self.port}", "-sTCP:LISTEN"], text=True).strip()
+            pids = [p.strip() for p in out.splitlines() if p.strip().isdigit()]
+            for pid in pids:
+                script = (
+                    f'tell application "System Events" to set frontmost of every process '
+                    f'whose unix id is {pid} to true'
+                )
+                subprocess.run(["osascript", "-e", script], capture_output=True, timeout=2.0, check=False)
+        except Exception:
+            pass
+
+    def ensure_chrome(self, headless: bool = False, foreground: bool = False, timeout: float = 12.0) -> None:
+        """確保 Chrome 正在運行，若未啟動則以真實 Chrome 核心 + --use-mock-keychain 背景拉起"""
         if self.is_running():
+            if foreground:
+                self.bring_chrome_to_front_macos()
             return
 
         if not os.path.exists(CHROME_BIN):
@@ -138,16 +360,19 @@ class ChromeAssistantClient:
         chrome_args = [
             f"--user-data-dir={self.profile_dir}",
             f"--remote-debugging-port={self.port}",
+            "--use-mock-keychain",
             "--disable-blink-features=AutomationControlled",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
             "--disable-features=Translate,AutoDeElevate",
-            "--window-size=1280,900"
+            "--window-size=1280,900",
         ]
         if headless:
             chrome_args.append("--headless=new")
 
-        # 跨平台後台脫鉤啟動真實 Chrome 核心
         popen_kwargs: Dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -173,20 +398,21 @@ class ChromeAssistantClient:
         start_t = time.perf_counter()
         while time.perf_counter() - start_t < timeout:
             if self.is_running():
+                if not foreground and not headless:
+                    time.sleep(0.25)
+                    self.hide_chrome_window_macos()
+                elif foreground:
+                    self.bring_chrome_to_front_macos()
                 return
             time.sleep(0.3)
 
-        raise TimeoutError(f"Chrome-Assistant 啟動超時 ({timeout}s)，未能於 {self.cdp_url} 回應。")
+        raise TimeoutError(f"Chrome CDP 啟動超時 ({timeout}s)，未能於 {self.cdp_url} 回應。")
 
     @contextmanager
     def session_lock(self, owner: str = "browser-relay", timeout: float = 45.0):
-        """
-        [INFRA-02] 跨進程輕量級 CDP 操作互斥鎖 (Cross-Process Mutex)
-        防止背景任務 (FB 社團監控、蝦皮上架) 與前景訂位同時爭奪 Chrome 視窗焦點或誤關彼此分頁。
-        跨平台支援 macOS / Linux (flock) 與 Windows (msvcrt locking)。
-        """
-        CDP_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(CDP_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+        """跨進程輕量級 CDP 操作互斥鎖 (按 port 隔離，避免不同實例互相阻塞)"""
+        self.lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         acquired = False
         start_t = time.perf_counter()
         try:
@@ -201,20 +427,23 @@ class ChromeAssistantClient:
                     break
                 except (IOError, OSError):
                     if time.perf_counter() - start_t >= timeout:
-                        # 逾時降級：印出警告但允許繼續，避免徹底卡死前景任務
-                        print(f"⚠️ [Chrome-Assistant] 等待 CDP 互斥鎖逾時 ({timeout}s)，強制繼續 ({owner})...", file=sys.stderr)
+                        print(f"⚠️ [Chrome-CDP:{self.port}] 等待互斥鎖逾時 ({timeout}s)，強制繼續 ({owner})...", file=sys.stderr)
                         break
                     time.sleep(0.15)
 
             if acquired:
                 try:
-                    CDP_LOCK_META_FILE.write_text(
-                        json.dumps({
-                            "owner": owner,
-                            "pid": os.getpid(),
-                            "acquired_at": time.strftime("%Y-%m-%d %H:%M:%S")
-                        }, ensure_ascii=False),
-                        encoding="utf-8"
+                    self.lock_meta_file.write_text(
+                        json.dumps(
+                            {
+                                "owner": owner,
+                                "pid": os.getpid(),
+                                "port": self.port,
+                                "acquired_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
                     )
                 except Exception:
                     pass
@@ -222,7 +451,7 @@ class ChromeAssistantClient:
         finally:
             if acquired:
                 try:
-                    CDP_LOCK_META_FILE.unlink(missing_ok=True)
+                    self.lock_meta_file.unlink(missing_ok=True)
                 except Exception:
                     pass
                 try:
@@ -238,135 +467,120 @@ class ChromeAssistantClient:
             except Exception:
                 pass
 
-    def create_persistent_tab(self, url: str = "about:blank", background: bool = True) -> Optional[str]:
-        """透過 CDP 建立持久化分頁（不會隨 Playwright 連線結束而銷毀），預設 background=True 不搶前景"""
-        if background:
-            try:
-                with sync_playwright() as p:
-                    browser = p.chromium.connect_over_cdp(self.cdp_url)
-                    cdp = browser.new_browser_cdp_session()
-                    res = cdp.send("Target.createTarget", {"url": url, "background": True})
-                    tid = res.get("targetId")
-                    if tid:
-                        return tid
-            except Exception:
-                pass
-        encoded = urllib.parse.quote(url, safe=":/?&=#")
-        req = urllib.request.Request(f"{self.cdp_url}/json/new?{encoded}", method="PUT")
+    def create_background_target(self, url: str = "about:blank", background: bool = True) -> str:
+        """透過原生 CDP Target.createTarget 建立分頁（預設 background=True 完全不搶前景）"""
+        with self.connect_browser(timeout=10.0) as browser_cdp:
+            res = browser_cdp.send("Target.createTarget", {"url": url, "background": background})
+            tid = res.get("targetId")
+            if not tid:
+                raise RuntimeError(f"Target.createTarget 未回傳 targetId: {res}")
+            return tid
+
+    def close_target(self, target_id: str) -> bool:
+        """透過原生 CDP Target.closeTarget 精準關閉分頁（不觸發 OS 視窗激活）"""
+        if not target_id:
+            return False
         try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("id")
+            with self.connect_browser(timeout=5.0) as browser_cdp:
+                res = browser_cdp.send("Target.closeTarget", {"targetId": target_id})
+                return bool(res.get("success", True))
         except Exception:
             try:
-                with urllib.request.urlopen(f"{self.cdp_url}/json/new?{encoded}", timeout=5.0) as resp:
+                with urllib.request.urlopen(f"{self.cdp_url}/json/close/{target_id}", timeout=3.0):
+                    return True
+            except Exception:
+                return False
+
+    def activate_target(self, target_id: str) -> bool:
+        """將指定分頁切至前景（僅供手動登入或 focus 指令使用）"""
+        try:
+            with self.connect_browser(timeout=5.0) as browser_cdp:
+                browser_cdp.send("Target.activateTarget", {"targetId": target_id})
+            self.bring_chrome_to_front_macos()
+            return True
+        except Exception:
+            return False
+
+    def create_persistent_tab(self, url: str = "about:blank", background: bool = True) -> Optional[str]:
+        """建立持久化分頁，預設 background=True 走原生 CDP 不搶前景"""
+        try:
+            return self.create_background_target(url=url, background=background)
+        except Exception:
+            encoded = urllib.parse.quote(url, safe=":/?&=#")
+            req = urllib.request.Request(f"{self.cdp_url}/json/new?{encoded}", method="PUT")
+            try:
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     return data.get("id")
             except Exception:
                 return None
 
-    def create_background_page(self, browser: Any, url: str = "about:blank") -> Page:
-        """在既有的 Playwright CDP browser 中建立背景分頁（不搶前景），失敗時退回 context.new_page()"""
-        context = browser.contexts[0] if browser.contexts else browser.new_context()
-        before_count = len(context.pages)
-        try:
-            cdp = browser.new_browser_cdp_session()
-            cdp.send("Target.createTarget", {"url": url, "background": True})
-            for _ in range(15):
-                if len(context.pages) > before_count:
-                    return context.pages[-1]
-                time.sleep(0.1)
-        except Exception:
-            pass
-        page = context.new_page()
-        if url and url != "about:blank":
-            page.goto(url, timeout=30000, wait_until="domcontentloaded")
-        return page
-
     def cleanup_domain_targets(self, domain_keywords: Tuple[str, ...]) -> int:
         """
-        [INFRA-02] 專屬域名分頁與背景 Worker 清理器
-        在保留至少 1 個空白分頁保活視窗的前提下，精準關閉指定域名之 page / shared_worker / iframe，
-        絕不誤關其他技能或主人正在操作之分頁。
+        精準關閉指定域名之 page / shared_worker / iframe，
+        並確保至少保留 1 個背景 `about:blank` 保活分頁（全程 background=True 不搶前景）。
         """
         if not self.is_running():
             return 0
         closed_count = 0
         try:
-            with urllib.request.urlopen(f"{self.cdp_url}/json/list", timeout=5.0) as r:
-                targets = json.loads(r.read().decode("utf-8"))
-            has_blank = any(
-                t.get("type") == "page" and t.get("url", "") in ("about:blank", "chrome://newtab/")
-                for t in targets
-            )
-            if not has_blank:
-                self.create_persistent_tab("about:blank")
-                time.sleep(0.15)
+            targets = self.list_targets()
+            remaining_pages = [
+                t for t in targets
+                if t.get("type") == "page"
+                and not any(k in t.get("url", "") for k in domain_keywords)
+            ]
+            if not remaining_pages:
+                self.create_background_target("about:blank", background=True)
+                time.sleep(0.1)
+
             for t in targets:
                 tid = t.get("id")
                 url = t.get("url", "")
                 ttype = t.get("type", "")
                 if tid and ttype in ("page", "shared_worker", "iframe") and any(k in url for k in domain_keywords):
-                    try:
-                        with urllib.request.urlopen(f"{self.cdp_url}/json/close/{tid}", timeout=3.0):
-                            closed_count += 1
-                    except Exception:
-                        pass
+                    if self.close_target(tid):
+                        closed_count += 1
         except Exception as e:
-            print(f"⚠️ [Chrome-Assistant] 清理域名分頁時發生非致命警告: {e}", file=sys.stderr)
+            print(f"⚠️ [Chrome-CDP:{self.port}] 清理域名分頁時發生非致命警告: {e}", file=sys.stderr)
         return closed_count
 
     def gc_tabs(self, max_tabs: int = 8, keep_domains: Tuple[str, ...] = ()) -> Dict[str, Any]:
-        """
-        [INFRA-02] 殭屍分頁自動回收機制 (Zombie Tab Garbage Collector)
-        1. 自動收斂多餘的 about:blank / chrome://newtab/ 空白頁（最多保留 1 個保活頁）
-        2. 當總分頁數超過 max_tabs 時，依序回收最舊且非保護中的殭屍分頁，防止記憶體洩漏
-        """
+        """回收多餘空白頁與超過上限的閒置殭屍分頁（全程原生 CDP 背景關閉，不搶前景）"""
         if not self.is_running():
             return {"ok": True, "closed": 0, "remaining": 0}
 
-        closed_ids = []
+        closed_ids: List[str] = []
         try:
-            with urllib.request.urlopen(f"{self.cdp_url}/json/list", timeout=5.0) as r:
-                targets = json.loads(r.read().decode("utf-8"))
-
+            targets = self.list_targets()
             pages = [t for t in targets if t.get("type") == "page" and t.get("id")]
             blank_pages = [p for p in pages if p.get("url", "") in ("about:blank", "chrome://newtab/")]
             content_pages = [p for p in pages if p.get("url", "") not in ("about:blank", "chrome://newtab/")]
 
-            # 1. 若完全沒有空白保活頁且要清空所有內容頁時，保留至少 1 個空白頁；若有多個空白頁則只留 1 個
             if len(blank_pages) > 1:
                 for bp in blank_pages[1:]:
                     tid = bp["id"]
-                    try:
-                        with urllib.request.urlopen(f"{self.cdp_url}/json/close/{tid}", timeout=3.0):
-                            closed_ids.append(tid)
-                    except Exception:
-                        pass
+                    if self.close_target(tid):
+                        closed_ids.append(tid)
                 blank_pages = blank_pages[:1]
 
-            # 2. 若內容分頁數超過上限，從最舊的分頁（列表尾端或非活躍端）回收
             remaining_total = len(content_pages) + len(blank_pages)
             if remaining_total > max_tabs:
                 excess = remaining_total - max_tabs
-                # 排除受保護域名，優先回收舊分頁
                 candidates = [
                     p for p in reversed(content_pages)
                     if not (keep_domains and any(k in p.get("url", "") for k in keep_domains))
                 ]
                 for victim in candidates[:excess]:
                     tid = victim["id"]
-                    try:
-                        with urllib.request.urlopen(f"{self.cdp_url}/json/close/{tid}", timeout=3.0):
-                            closed_ids.append(tid)
-                    except Exception:
-                        pass
+                    if self.close_target(tid):
+                        closed_ids.append(tid)
 
             return {
                 "ok": True,
                 "closed": len(closed_ids),
                 "closed_ids": closed_ids,
-                "remaining": max(0, len(pages) - len(closed_ids))
+                "remaining": max(0, len(pages) - len(closed_ids)),
             }
         except Exception as e:
             return {"ok": False, "error": str(e), "closed": len(closed_ids)}
@@ -383,286 +597,330 @@ class ChromeAssistantClient:
                 version_data = {"error": str(e)}
 
         lock_holder = None
-        if CDP_LOCK_META_FILE.exists():
+        if self.lock_meta_file.exists():
             try:
-                lock_holder = json.loads(CDP_LOCK_META_FILE.read_text(encoding="utf-8"))
+                lock_holder = json.loads(self.lock_meta_file.read_text(encoding="utf-8"))
             except Exception:
                 pass
 
         return {
-            "engine": "Chrome-Assistant (Playwright CDP)",
+            "engine": "Chrome-Assistant (Pure Native CDP)",
             "running": running,
             "port": self.port,
             "cdp_url": self.cdp_url,
             "profile_dir": self.profile_dir,
             "chrome_bin": CHROME_BIN,
             "lock_holder": lock_holder,
-            "version": version_data
+            "version": version_data,
         }
 
-    def _pick_page(
+    def _pick_target(
         self,
-        context: BrowserContext,
         tab_identifier: Optional[str] = None,
-        exclude_domains: Tuple[str, ...] = ("facebook.com/groups/", "seller.shopee.tw")
-    ) -> Page:
-        """
-        [INFRA-02] 依據索引、CDP Target ID 或 URL/標題匹配選擇分頁。
-        當未指定 tab_identifier 時：
-        1. 優先挑選最新開啟的「前景實質內容分頁」（自動跳過保活用的 about:blank 以及背景任務專屬分頁）
-        2. 若無其他前景分頁，才回退至非空白分頁或最後一個分頁，徹底防止前景指令誤觸背景保活頁。
-        """
-        pages = context.pages
-        if not pages:
-            return context.new_page()
+        exclude_domains: Tuple[str, ...] = ("facebook.com" + "/groups/", "seller.shopee.tw"),
+    ) -> Dict[str, Any]:
+        """依據索引、Target ID 或 URL/標題選擇頁面目標；若無則建立背景分頁"""
+        targets = [t for t in self.list_targets() if t.get("type") == "page" and t.get("id")]
+        if not targets:
+            tid = self.create_background_target("about:blank", background=True)
+            time.sleep(0.15)
+            targets = [t for t in self.list_targets() if t.get("id") == tid]
+            return targets[0] if targets else {"id": tid, "url": "about:blank", "title": ""}
 
         if tab_identifier is None:
-            # 1. 優先尋找非空白且非背景專用域名的最新分頁
-            for p in reversed(pages):
-                u = (p.url or "").strip()
+            for t in targets:
+                u = (t.get("url") or "").strip()
                 if u not in ("about:blank", "chrome://newtab/", "") and not any(d in u for d in exclude_domains):
-                    return p
-            # 2. 次選任何非空白分頁
-            for p in reversed(pages):
-                u = (p.url or "").strip()
+                    return t
+            for t in targets:
+                u = (t.get("url") or "").strip()
                 if u not in ("about:blank", "chrome://newtab/", ""):
-                    return p
-            return pages[-1]
+                    return t
+            return targets[0]
 
-        # 1. 嘗試數字索引 (0, 1, 2...)
         if str(tab_identifier).isdigit():
             idx = int(tab_identifier)
-            if 0 <= idx < len(pages):
-                return pages[idx]
+            if 0 <= idx < len(targets):
+                return targets[idx]
 
-        # 2. 嘗試 URL 或 Title 模糊比對
-        target = str(tab_identifier).lower()
-        for p in pages:
-            try:
-                if target in p.url.lower() or target in p.title().lower():
-                    return p
-            except Exception:
-                pass
+        needle = str(tab_identifier).lower()
+        for t in targets:
+            if needle == str(t.get("id", "")).lower():
+                return t
+        for t in targets:
+            if needle in (t.get("url") or "").lower() or needle in (t.get("title") or "").lower():
+                return t
 
-        # 預設回傳最後一個有效分頁
-        return self._pick_page(context, None, exclude_domains=exclude_domains)
+        return self._pick_target(None, exclude_domains=exclude_domains)
 
-    def check_and_bypass_captcha(self, page: Page, max_wait: float = 2.0) -> bool:
+    def check_and_bypass_captcha(self, session: CDPSession, max_wait: float = 2.0) -> bool:
         """
-        通用防爬蟲驗證盾自動自愈 (Anti-Bot Auto-Bypass)
-        自動偵測常見驗證盾（PerimeterX 按住不放、Cloudflare Turnstile），
-        若觸發則自動執行物理模擬解鎖，避免上層 AI 卡死。
+        通用防爬蟲驗證盾自動自愈 (原生 CDP Input.dispatchMouseEvent 模擬長按)
+        支援 PerimeterX / HUMAN Security (Press & Hold) 與 Cloudflare Turnstile。
         """
         try:
-            # 1. 偵測 PerimeterX / HUMAN Security (Press & Hold)
-            px_frame = page.locator('#px-captcha, iframe[id*="px-captcha"]').first
-            is_px = False
-            if px_frame.count() > 0 and px_frame.is_visible():
-                is_px = True
-            else:
-                title = page.title()
-                if "Access to this page has been denied" in title:
-                    is_px = True
+            probe = session.evaluate(
+                """() => {
+                    const title = document.title || '';
+                    const px = document.querySelector('#px-captcha, iframe[id*="px-captcha"]');
+                    let pxBox = null;
+                    if (px) {
+                        const r = px.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            pxBox = { x: r.x, y: r.y, width: r.width, height: r.height };
+                        }
+                    }
+                    const cf = document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile');
+                    let cfBox = null;
+                    if (cf) {
+                        const r = cf.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            cfBox = { x: r.x, y: r.y, width: r.width, height: r.height };
+                        }
+                    }
+                    return {
+                        isPx: Boolean(pxBox) || title.includes('Access to this page has been denied'),
+                        pxBox,
+                        cfBox
+                    };
+                }""",
+                await_promise=False,
+                timeout=3.0,
+            ) or {}
 
-            if is_px:
-                print("🛡️ [Anti-Bot] 偵測到 PerimeterX 驗證盾 (Press & Hold)，正在自動進行長按解鎖...", file=sys.stderr)
+            if probe.get("isPx"):
+                print("🛡️ [Anti-Bot] 偵測到 PerimeterX 驗證盾 (Press & Hold)，正在透過原生 CDP 長按解鎖...", file=sys.stderr)
                 cx, cy = 640.0, 515.0
-                modal_frame = page.frame("px-captcha-modal")
-                if modal_frame:
-                    try:
-                        target = modal_frame.locator("#px-captcha, div[tabindex]").first
-                        box = target.bounding_box()
-                        if box and box['width'] > 0 and box['height'] > 0:
-                            cx = box['x'] + box['width'] / 2
-                            cy = box['y'] + box['height'] / 2
-                    except Exception:
-                        pass
-                elif px_frame.count() > 0:
-                    box = px_frame.bounding_box()
-                    if box and box['width'] > 0 and box['height'] > 0:
-                        cx = box['x'] + box['width'] / 2
-                        cy = box['y'] + (box['height'] * 0.64)  # button is usually around 64% down
+                box = probe.get("pxBox")
+                if box:
+                    cx = box["x"] + box["width"] / 2.0
+                    cy = box["y"] + box["height"] * 0.64
 
-                page.mouse.move(cx, cy, steps=10)
-                time.sleep(0.3)
-                page.mouse.down()
-                for _ in range(12):
-                    time.sleep(1)
-                page.mouse.up()
+                session.mouse_move(cx, cy, steps=10)
+                time.sleep(0.25)
+                session.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                time.sleep(11.5)
+                session.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
                 print("🛡️ [Anti-Bot] 滑鼠已釋放，等候頁面重新驗證導航...", file=sys.stderr)
-                page.wait_for_timeout(3500)
+                time.sleep(3.5)
                 return True
 
-            # 2. 偵測 Cloudflare Turnstile
-            cf_frame = page.locator('iframe[src*="challenges.cloudflare.com"], .cf-turnstile').first
-            if cf_frame.count() > 0 and cf_frame.is_visible():
+            cf_box = probe.get("cfBox")
+            if cf_box:
                 print("🛡️ [Anti-Bot] 偵測到 Cloudflare Turnstile 驗證框，嘗試點擊核取...", file=sys.stderr)
-                cf_frame.click()
-                page.wait_for_timeout(2000)
+                cx = cf_box["x"] + min(30.0, cf_box["width"] / 2.0)
+                cy = cf_box["y"] + cf_box["height"] / 2.0
+                session.mouse_click(cx, cy)
+                time.sleep(2.0)
                 return True
-
         except Exception as e:
             print(f"⚠️ [Anti-Bot] 驗證盾偵測檢查異常 (已略過): {e}", file=sys.stderr)
-
         return False
 
-    def _smart_locate(
-        self,
-        page: Page,
-        selector: Optional[str] = None,
-        text: Optional[str] = None,
-        label: Optional[str] = None,
-        placeholder: Optional[str] = None,
-        role: Optional[str] = None,
-        name: Optional[str] = None
-    ) -> Locator:
-        """
-        高階語意多策略定位器 (Smart Locator)
-        支援文字、表單 Label、Placeholder、ARIA Role 或標準 CSS/XPath，
-        避免依賴易碎且動態變動的 class 名稱。
-        """
-        # 1. 明確參數優先
-        if text:
-            return page.get_by_text(text, exact=False).first
-        if label:
-            return page.get_by_label(label, exact=False).first
-        if placeholder:
-            return page.get_by_placeholder(placeholder, exact=False).first
-        if role:
-            if name:
-                return page.get_by_role(role, name=name, exact=False).first
-            return page.get_by_role(role).first
+    def _js_dom_action(self, session: CDPSession, action_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """在頁面內執行語意元素定位與操作 (click / fill / type / select)"""
+        return session.call_function(
+            """(cfg) => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
 
-        if not selector:
-            raise ValueError("必須提供 selector, text, label, placeholder 或 role 其一以進行定位。")
+                const findEl = () => {
+                    let sel = (cfg.selector || '').trim();
+                    let text = cfg.text || '';
+                    let label = cfg.label || '';
+                    let placeholder = cfg.placeholder || '';
 
-        # 2. 語意前綴解析
-        s = selector.strip()
-        if s.startswith("text="):
-            return page.get_by_text(s[5:], exact=False).first
-        if s.startswith("label="):
-            return page.get_by_label(s[6:], exact=False).first
-        if s.startswith("placeholder="):
-            return page.get_by_placeholder(s[12:], exact=False).first
+                    if (sel.startsWith('text=')) { text = sel.slice(5); sel = ''; }
+                    else if (sel.startsWith('label=')) { label = sel.slice(6); sel = ''; }
+                    else if (sel.startsWith('placeholder=')) { placeholder = sel.slice(12); sel = ''; }
 
-        # 3. 嘗試以標準 Playwright Locator 定位
-        loc = page.locator(s).first
-        if loc.count() > 0:
-            return loc
+                    if (label) {
+                        const labels = Array.from(document.querySelectorAll('label'));
+                        for (const l of labels) {
+                            if ((l.innerText || '').includes(label)) {
+                                if (l.htmlFor) {
+                                    const target = document.getElementById(l.htmlFor);
+                                    if (target && isVisible(target)) return target;
+                                }
+                                const nested = l.querySelector('input, select, textarea');
+                                if (nested && isVisible(nested)) return nested;
+                            }
+                        }
+                    }
 
-        # 4. 若標準 CSS 找不到，且字串不含 CSS 特殊字元，嘗試回退為純文字比對
-        if not any(c in s for c in ["#", ".", "[", "]", ">", ":", "/", "@"]):
-            text_loc = page.get_by_text(s, exact=False).first
-            if text_loc.count() > 0:
-                return text_loc
+                    if (placeholder) {
+                        const inputs = Array.from(document.querySelectorAll('input, textarea'));
+                        const found = inputs.find(el => isVisible(el) && (el.getAttribute('placeholder') || '').includes(placeholder));
+                        if (found) return found;
+                    }
 
-        return loc
+                    if (text) {
+                        const cands = Array.from(document.querySelectorAll('button, a, [role="button"], [role="tab"], [role="link"], label, span, div'));
+                        const exact = cands.find(el => isVisible(el) && (el.innerText || '').trim() === text);
+                        if (exact) return exact;
+                        const fuzzy = cands.find(el => isVisible(el) && (el.innerText || '').includes(text));
+                        if (fuzzy) return fuzzy;
+                    }
 
-    def open_tab(self, url: str, auto_bypass: bool = True) -> Dict[str, Any]:
-        """在 Chrome-Assistant 中開啟新分頁並導航至 URL"""
+                    if (sel) {
+                        try {
+                            const els = Array.from(document.querySelectorAll(sel));
+                            const vis = els.find(isVisible);
+                            if (vis) return vis;
+                            if (els[0]) return els[0];
+                        } catch (e) {}
+
+                        if (!/[#.\\[\\]>:\\/@]/.test(sel)) {
+                            const cands = Array.from(document.querySelectorAll('button, a, [role="button"], span, div'));
+                            const fuzzy = cands.find(el => isVisible(el) && (el.innerText || '').includes(sel));
+                            if (fuzzy) return fuzzy;
+                        }
+                    }
+                    return null;
+                };
+
+                const el = findEl();
+                if (!el) return { ok: false, error: '找不到符合條件的可見元素' };
+
+                el.scrollIntoView({ block: 'center', inline: 'center' });
+                const rect = el.getBoundingClientRect();
+                const cx = rect.left + rect.width / 2;
+                const cy = rect.top + rect.height / 2;
+
+                if (cfg.op === 'click') {
+                    el.click();
+                    return { ok: true, x: cx, y: cy };
+                }
+
+                if (cfg.op === 'fill' || cfg.op === 'type') {
+                    el.focus();
+                    const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    const nextVal = cfg.clear ? cfg.value : ((el.value || '') + cfg.value);
+                    if (setter) setter.call(el, nextVal);
+                    else el.value = nextVal;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    return { ok: true, x: cx, y: cy };
+                }
+
+                if (cfg.op === 'select') {
+                    const opts = Array.from(el.options || []);
+                    const matched = opts.find(o => o.value === cfg.value || (o.text || '').trim().includes(cfg.value));
+                    if (!matched) return { ok: false, error: '找不到下拉選項: ' + cfg.value };
+                    el.value = matched.value;
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    return { ok: true, x: cx, y: cy };
+                }
+
+                return { ok: false, error: '不支援的操作: ' + cfg.op };
+            }""",
+            action_payload,
+            await_promise=False,
+            timeout=8.0,
+        ) or {"ok": False, "error": "無回傳"}
+
+    def open_tab(self, url: str, auto_bypass: bool = True, background: bool = True) -> Dict[str, Any]:
+        """在 Chrome-Assistant 中開啟新分頁並導航至 URL（預設 background=True 不搶前景）"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:open", timeout=30.0):
-            # 自動清理多餘空白頁與超過上限的殭屍分頁
             self.gc_tabs(max_tabs=10, keep_domains=("facebook.com", "shopee.tw"))
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                context = browser.contexts[0]
-                page = context.new_page()
-                page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                page.wait_for_timeout(1500)
+            tid = self.create_background_target("about:blank", background=background)
+            with self.connect_target(tid, timeout=25.0) as session:
+                session.navigate(url, wait_sec=1.5)
+                session.wait_for_ready(timeout=10.0)
                 if auto_bypass:
-                    self.check_and_bypass_captcha(page)
-
-                result = {
+                    self.check_and_bypass_captcha(session)
+                return {
                     "ok": True,
-                    "title": page.title(),
-                    "url": page.url,
-                    "tab_id": str(len(context.pages) - 1)
+                    "title": session.get_title(),
+                    "url": session.get_url(),
+                    "tab_id": tid,
                 }
-                return result
 
     def get_tabs(self) -> List[Dict[str, Any]]:
         """取得所有當前開啟的分頁"""
         self.ensure_chrome()
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.cdp_url)
-            context = browser.contexts[0]
-            tabs = []
-            for idx, page in enumerate(context.pages):
-                try:
-                    title = page.title()
-                except Exception:
-                    title = "(載入中...)"
-                tabs.append({
-                    "target_id": str(idx),
-                    "title": title,
-                    "url": page.url,
-                    "active": (idx == len(context.pages) - 1)
-                })
-            return tabs
+        targets = [t for t in self.list_targets() if t.get("type") == "page"]
+        tabs = []
+        for idx, t in enumerate(targets):
+            tabs.append(
+                {
+                    "index": idx,
+                    "target_id": t.get("id", str(idx)),
+                    "title": t.get("title") or "(載入中...)",
+                    "url": t.get("url", ""),
+                    "active": (idx == 0),
+                }
+            )
+        return tabs
 
     def read_page(
         self,
         url: Optional[str] = None,
         tab: Optional[str] = None,
         selector: Optional[str] = None,
-        auto_bypass: bool = True
+        auto_bypass: bool = True,
     ) -> Dict[str, Any]:
-        """讀取頁面結構與乾淨文字，若指定 url 則先導航"""
+        """讀取頁面結構與乾淨文字，若指定 url 則於背景分頁導航"""
         self.ensure_chrome()
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.cdp_url)
-            context = browser.contexts[0]
+        if url:
+            tid = self.create_background_target("about:blank", background=True)
+        else:
+            tid = self._pick_target(tab)["id"]
 
+        with self.connect_target(tid, timeout=25.0) as session:
             if url:
-                page = context.new_page()
-                page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                page.wait_for_timeout(2000)
-            else:
-                page = self._pick_page(context, tab)
-
+                session.navigate(url, wait_sec=2.0)
+                session.wait_for_ready(timeout=10.0)
             if auto_bypass:
-                self.check_and_bypass_captcha(page)
+                self.check_and_bypass_captcha(session)
 
             if selector:
-                try:
-                    loc = self._smart_locate(page, selector=selector)
-                    text = loc.inner_text().strip()
-                except Exception as e:
-                    text = f"選取器 {selector} 讀取失敗: {e}"
+                text = session.call_function(
+                    """(sel) => {
+                        const el = document.querySelector(sel);
+                        return el ? el.innerText.trim() : '';
+                    }""",
+                    selector,
+                    await_promise=False,
+                    timeout=8.0,
+                ) or ""
             else:
-                text = page.evaluate("""() => {
-                    const clone = document.body.cloneNode(true);
-                    clone.querySelectorAll("script, style, noscript, svg, iframe, [aria-hidden='true'], [hidden]").forEach(e => e.remove());
-                    return clone.innerText.trim();
-                }""")
+                text = session.evaluate(
+                    """() => {
+                        const clone = document.body.cloneNode(true);
+                        clone.querySelectorAll("script, style, noscript, svg, iframe, [aria-hidden='true'], [hidden]").forEach(e => e.remove());
+                        return clone.innerText.trim();
+                    }""",
+                    await_promise=False,
+                    timeout=8.0,
+                ) or ""
 
             return {
-                "title": page.title(),
-                "url": page.url,
+                "title": session.get_title(),
+                "url": session.get_url(),
                 "length": len(text),
-                "text": text
+                "text": text,
             }
 
     def inspect_page(
         self,
         tab: Optional[str] = None,
         interactive_only: bool = True,
-        auto_bypass: bool = True
+        auto_bypass: bool = True,
     ) -> Dict[str, Any]:
-        """
-        可互動元素語意快照 (Semantic DOM Snapshot)
-        一次提取頁面上所有可見的按鈕、表單輸入框、選單與連結，
-        並附帶建議的定位指令，讓模型無須盲目撰寫 JS 試探即可直接操作。
-        """
+        """可互動元素語意快照 (Semantic DOM Snapshot)"""
         self.ensure_chrome()
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.cdp_url)
-            context = browser.contexts[0]
-            page = self._pick_page(context, tab)
-
+        tid = self._pick_target(tab)["id"]
+        with self.connect_target(tid, timeout=20.0) as session:
             if auto_bypass:
-                self.check_and_bypass_captcha(page)
+                self.check_and_bypass_captcha(session)
 
             js_code = """() => {
                 const isVisible = (el) => {
@@ -679,7 +937,6 @@ class ChromeAssistantClient:
 
                 for (const el of all) {
                     if (!isVisible(el)) continue;
-                    
                     const tag = el.tagName.toLowerCase();
                     const role = el.getAttribute('role') || '';
                     const type = el.getAttribute('type') || '';
@@ -690,7 +947,7 @@ class ChromeAssistantClient:
                     const dataCy = el.getAttribute('data-cy') || '';
                     const dataDate = el.getAttribute('data-date') || '';
                     const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled');
-                    
+
                     let labelText = '';
                     if (el.id) {
                         const l = document.querySelector('label[for="' + el.id + '"]');
@@ -703,46 +960,29 @@ class ChromeAssistantClient:
                     let rawText = (el.innerText || el.value || ariaLabel || placeholder || '').trim();
                     rawText = rawText.replace(/\\s+/g, ' ').slice(0, 50);
 
-                    // 智慧建議最佳定位器
                     let suggested = '';
-                    if (dataCy) {
-                        suggested = '[data-cy="' + dataCy + '"]';
-                    } else if (dataDate) {
-                        suggested = '[data-date="' + dataDate + '"]';
-                    } else if (id) {
-                        suggested = id;
-                    } else if (placeholder) {
-                        suggested = 'placeholder="' + placeholder + '"';
-                    } else if (labelText) {
-                        suggested = 'label="' + labelText + '"';
-                    } else if (rawText && rawText.length <= 25 && tag !== 'select') {
-                        suggested = 'text="' + rawText + '"';
-                    } else if (name) {
-                        suggested = '[name="' + name + '"]';
-                    }
+                    if (dataCy) suggested = '[data-cy="' + dataCy + '"]';
+                    else if (dataDate) suggested = '[data-date="' + dataDate + '"]';
+                    else if (id) suggested = id;
+                    else if (placeholder) suggested = 'placeholder="' + placeholder + '"';
+                    else if (labelText) suggested = 'label="' + labelText + '"';
+                    else if (rawText && rawText.length <= 25 && tag !== 'select') suggested = 'text="' + rawText + '"';
+                    else if (name) suggested = '[name="' + name + '"]';
 
                     elements.push({
-                        tag: tag,
-                        type: type,
-                        role: role,
-                        text: rawText,
-                        id: id,
-                        name: name,
-                        placeholder: placeholder,
-                        label: labelText,
-                        disabled: disabled,
-                        suggested: suggested
+                        tag, type, role, text: rawText, id, name,
+                        placeholder, label: labelText, disabled, suggested
                     });
                 }
                 return elements;
             }"""
 
-            items = page.evaluate(js_code)
+            items = session.evaluate(js_code, await_promise=False, timeout=10.0) or []
             return {
-                "title": page.title(),
-                "url": page.url,
+                "title": session.get_title(),
+                "url": session.get_url(),
                 "count": len(items),
-                "elements": items
+                "elements": items,
             }
 
     def click_element(
@@ -755,32 +995,30 @@ class ChromeAssistantClient:
         name: Optional[str] = None,
         tab: Optional[str] = None,
         auto_bypass: bool = True,
-        wait_after: int = 1000
+        wait_after: int = 1000,
     ) -> bool:
-        """支援自然語意與文字點擊 DOM 元素"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:click", timeout=30.0):
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                context = browser.contexts[0]
-                page = self._pick_page(context, tab)
-
+            tid = self._pick_target(tab)["id"]
+            with self.connect_target(tid, timeout=20.0) as session:
                 if auto_bypass:
-                    self.check_and_bypass_captcha(page)
-
-                loc = self._smart_locate(
-                    page, selector=selector, text=text, label=label,
-                    placeholder=placeholder, role=role, name=name
+                    self.check_and_bypass_captcha(session)
+                res = self._js_dom_action(
+                    session,
+                    {
+                        "op": "click",
+                        "selector": selector,
+                        "text": text or name,
+                        "label": label,
+                        "placeholder": placeholder,
+                    },
                 )
-                loc.wait_for(state="visible", timeout=8000)
-                loc.click()
-
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error", "點擊失敗"))
                 if wait_after > 0:
-                    page.wait_for_timeout(wait_after)
-
+                    time.sleep(wait_after / 1000.0)
                 if auto_bypass:
-                    self.check_and_bypass_captcha(page)
-
+                    self.check_and_bypass_captcha(session)
                 return True
 
     def type_text(
@@ -792,31 +1030,29 @@ class ChromeAssistantClient:
         tab: Optional[str] = None,
         clear: bool = True,
         press_enter: bool = False,
-        wait_after: int = 500
+        wait_after: int = 500,
     ) -> bool:
-        """支援自然語意（Label / Placeholder）填寫文字"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:type", timeout=30.0):
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                context = browser.contexts[0]
-                page = self._pick_page(context, tab)
-
-                loc = self._smart_locate(
-                    page, selector=selector, label=label, placeholder=placeholder
+            tid = self._pick_target(tab)["id"]
+            with self.connect_target(tid, timeout=20.0) as session:
+                res = self._js_dom_action(
+                    session,
+                    {
+                        "op": "fill" if clear else "type",
+                        "value": text_to_type,
+                        "clear": clear,
+                        "selector": selector,
+                        "label": label,
+                        "placeholder": placeholder,
+                    },
                 )
-                loc.wait_for(state="visible", timeout=8000)
-                if clear:
-                    loc.fill(text_to_type)
-                else:
-                    loc.type(text_to_type)
-
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error", "填寫失敗"))
                 if press_enter:
-                    loc.press("Enter")
-
+                    session.press_key("Enter")
                 if wait_after > 0:
-                    page.wait_for_timeout(wait_after)
-
+                    time.sleep(wait_after / 1000.0)
                 return True
 
     def select_option(
@@ -825,42 +1061,38 @@ class ChromeAssistantClient:
         selector: Optional[str] = None,
         label: Optional[str] = None,
         tab: Optional[str] = None,
-        wait_after: int = 500
+        wait_after: int = 500,
     ) -> bool:
-        """在下拉選單選擇選項"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:select", timeout=30.0):
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                context = browser.contexts[0]
-                page = self._pick_page(context, tab)
-
-                loc = self._smart_locate(page, selector=selector, label=label)
-                loc.wait_for(state="visible", timeout=8000)
-                loc.select_option(value)
-
+            tid = self._pick_target(tab)["id"]
+            with self.connect_target(tid, timeout=20.0) as session:
+                res = self._js_dom_action(
+                    session,
+                    {
+                        "op": "select",
+                        "value": value,
+                        "selector": selector,
+                        "label": label,
+                    },
+                )
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error", "選取失敗"))
                 if wait_after > 0:
-                    page.wait_for_timeout(wait_after)
-
+                    time.sleep(wait_after / 1000.0)
                 return True
 
     def batch_run(
         self,
         steps: List[Dict[str, Any]],
         tab: Optional[str] = None,
-        stop_on_error: bool = True
+        stop_on_error: bool = True,
     ) -> Dict[str, Any]:
-        """
-        連鎖動作批次執行管線 (Batch Action Pipeline)
-        一次性執行一組連續動作，避免模型每按一下就要往返思考一次。
-        """
+        """連鎖動作批次執行管線 (純原生 CDP 實作)"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:batch", timeout=45.0):
-            with sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.cdp_url)
-                context = browser.contexts[0]
-                page = self._pick_page(context, tab)
-
+            tid = self._pick_target(tab)["id"]
+            with self.connect_target(tid, timeout=30.0) as session:
                 executed_logs = []
                 start_all = time.perf_counter()
 
@@ -871,74 +1103,76 @@ class ChromeAssistantClient:
 
                     try:
                         if action == "goto":
-                            url = step.get("url")
-                            page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                            page.wait_for_timeout(step.get("wait_after", 1500))
-                            self.check_and_bypass_captcha(page)
+                            session.navigate(step.get("url", ""), wait_sec=step.get("wait_after", 1500) / 1000.0)
+                            self.check_and_bypass_captcha(session)
 
                         elif action == "click":
-                            loc = self._smart_locate(
-                                page,
-                                selector=step.get("selector"),
-                                text=step.get("text"),
-                                label=step.get("label"),
-                                placeholder=step.get("placeholder"),
-                                role=step.get("role"),
-                                name=step.get("name")
+                            res = self._js_dom_action(
+                                session,
+                                {
+                                    "op": "click",
+                                    "selector": step.get("selector"),
+                                    "text": step.get("text") or step.get("name"),
+                                    "label": step.get("label"),
+                                    "placeholder": step.get("placeholder"),
+                                },
                             )
-                            loc.wait_for(state="visible", timeout=step.get("timeout", 8000))
-                            loc.click()
-                            page.wait_for_timeout(step.get("wait_after", 1000))
-                            self.check_and_bypass_captcha(page)
+                            if not res.get("ok"):
+                                raise RuntimeError(res.get("error", "點擊失敗"))
+                            time.sleep(step.get("wait_after", 1000) / 1000.0)
+                            self.check_and_bypass_captcha(session)
 
                         elif action in ("type", "fill"):
                             val = str(step.get("value", step.get("text", "")))
-                            loc = self._smart_locate(
-                                page,
-                                selector=step.get("selector"),
-                                label=step.get("label"),
-                                placeholder=step.get("placeholder")
+                            res = self._js_dom_action(
+                                session,
+                                {
+                                    "op": "fill",
+                                    "value": val,
+                                    "clear": step.get("clear", True),
+                                    "selector": step.get("selector"),
+                                    "label": step.get("label"),
+                                    "placeholder": step.get("placeholder"),
+                                },
                             )
-                            loc.wait_for(state="visible", timeout=step.get("timeout", 8000))
-                            if step.get("clear", True):
-                                loc.fill(val)
-                            else:
-                                loc.type(val)
+                            if not res.get("ok"):
+                                raise RuntimeError(res.get("error", "填寫失敗"))
                             if step.get("press_enter", False):
-                                loc.press("Enter")
-                            page.wait_for_timeout(step.get("wait_after", 500))
+                                session.press_key("Enter")
+                            time.sleep(step.get("wait_after", 500) / 1000.0)
 
                         elif action == "select":
-                            val = str(step.get("value", ""))
-                            loc = self._smart_locate(
-                                page,
-                                selector=step.get("selector"),
-                                label=step.get("label")
+                            res = self._js_dom_action(
+                                session,
+                                {
+                                    "op": "select",
+                                    "value": str(step.get("value", "")),
+                                    "selector": step.get("selector"),
+                                    "label": step.get("label"),
+                                },
                             )
-                            loc.wait_for(state="visible", timeout=step.get("timeout", 8000))
-                            loc.select_option(val)
-                            page.wait_for_timeout(step.get("wait_after", 500))
+                            if not res.get("ok"):
+                                raise RuntimeError(res.get("error", "選取失敗"))
+                            time.sleep(step.get("wait_after", 500) / 1000.0)
 
                         elif action == "press":
-                            key = step.get("key", "Enter")
-                            page.keyboard.press(key)
-                            page.wait_for_timeout(step.get("wait_after", 500))
+                            session.press_key(step.get("key", "Enter"))
+                            time.sleep(step.get("wait_after", 500) / 1000.0)
 
                         elif action == "wait":
                             ms = int(step.get("ms", step.get("time", 1000)))
-                            page.wait_for_timeout(ms)
+                            time.sleep(ms / 1000.0)
 
                         elif action == "bypass":
-                            self.check_and_bypass_captcha(page)
+                            self.check_and_bypass_captcha(session)
 
                         elif action == "eval":
                             code = step.get("code", step.get("expression", ""))
-                            eval_res = page.evaluate(code)
-                            log_entry["eval_result"] = eval_res
+                            log_entry["eval_result"] = session.evaluate(code)
 
                         elif action == "screenshot":
                             out_path = step.get("output", "batch_screenshot.png")
-                            page.screenshot(path=out_path)
+                            self.screenshot(out_path, tab=tid)
                             log_entry["screenshot"] = out_path
 
                         else:
@@ -959,60 +1193,54 @@ class ChromeAssistantClient:
                                 "failed_step": idx,
                                 "error": str(e),
                                 "total_elapsed_s": round(time.perf_counter() - start_all, 2),
-                                "current_url": page.url,
-                                "current_title": page.title(),
-                                "logs": executed_logs
+                                "current_url": session.get_url(),
+                                "current_title": session.get_title(),
+                                "logs": executed_logs,
                             }
 
                 return {
                     "ok": True,
                     "total_steps": len(steps),
                     "total_elapsed_s": round(time.perf_counter() - start_all, 2),
-                    "current_url": page.url,
-                    "current_title": page.title(),
-                    "logs": executed_logs
+                    "current_url": session.get_url(),
+                    "current_title": session.get_title(),
+                    "logs": executed_logs,
                 }
 
     def eval_js(self, expression: str, tab: Optional[str] = None) -> Any:
         """在頁面執行 JavaScript 並回傳結果"""
         self.ensure_chrome()
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.cdp_url)
-            context = browser.contexts[0]
-            page = self._pick_page(context, tab)
-            return page.evaluate(expression)
+        tid = self._pick_target(tab)["id"]
+        with self.connect_target(tid, timeout=20.0) as session:
+            return session.evaluate(expression)
 
     def screenshot(self, output_path: str = "screenshot.png", tab: Optional[str] = None) -> str:
-        """截取分頁畫面"""
+        """透過原生 CDP Page.captureScreenshot 截取分頁畫面"""
         self.ensure_chrome()
         out_p = Path(output_path).resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.cdp_url)
-            context = browser.contexts[0]
-            page = self._pick_page(context, tab)
-            page.screenshot(path=str(out_p), full_page=False)
+        tid = self._pick_target(tab)["id"]
+        with self.connect_target(tid, timeout=20.0) as session:
+            res = session.send("Page.captureScreenshot", {"format": "png"}, timeout=15.0)
+            b64_data = res.get("data", "")
+            out_p.write_bytes(base64.b64decode(b64_data))
             return str(out_p)
 
     def close_tab(self, tab: Optional[str] = None) -> bool:
         """關閉指定分頁"""
         if not self.is_running():
             return False
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.cdp_url)
-            context = browser.contexts[0]
-            page = self._pick_page(context, tab)
-            page.close()
-            return True
+        target = self._pick_target(tab)
+        return self.close_target(target.get("id", ""))
 
     def quit_browser(self) -> bool:
-        """關閉 Chrome-Assistant 瀏覽器 (跨平台支援 macOS / Linux / Windows)"""
+        """關閉該 Port 對應的 Chrome 瀏覽器進程"""
         if not self.is_running():
             return True
 
         if sys.platform == "win32":
             try:
-                cmd = f'netstat -ano | findstr :{self.port}'
+                cmd = f"netstat -ano | findstr :{self.port}"
                 out = subprocess.check_output(cmd, shell=True, text=True)
                 pids = set()
                 for line in out.splitlines():
@@ -1029,7 +1257,7 @@ class ChromeAssistantClient:
                 return False
 
         try:
-            out = subprocess.check_output(["lsof", "-ti", f":{self.port}"], text=True).strip()
+            out = subprocess.check_output(["lsof", "-ti", f"TCP:{self.port}"], text=True).strip()
             pids = [int(p) for p in out.splitlines() if p.isdigit()]
             for pid in pids:
                 try:
@@ -1043,43 +1271,38 @@ class ChromeAssistantClient:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Antigravity 專屬真實 Chrome 瀏覽器自動化客戶端 (Chrome-Assistant)")
+    parser = argparse.ArgumentParser(description="Antigravity 專屬真實 Chrome 原生 CDP 自動化客戶端")
+    parser.add_argument("--patrol", action="store_true", help="切換至背景自動巡檢專用 Chrome 實例 (port 9227)")
+    parser.add_argument("--port", type=int, default=None, help="指定 CDP Port")
     subparsers = parser.add_subparsers(dest="command")
 
-    # status
-    subparsers.add_parser("status", help="檢查 Chrome-Assistant 運行狀態與 CDP 連線")
-
-    # tabs
+    subparsers.add_parser("status", help="檢查 Chrome CDP 運行狀態與連線")
     subparsers.add_parser("tabs", help="列出所有可控分頁")
 
-    # open
-    p_open = subparsers.add_parser("open", help="在 Chrome-Assistant 中開啟新分頁")
+    p_open = subparsers.add_parser("open", help="開啟新分頁")
     p_open.add_argument("url", help="目標網址")
     p_open.add_argument("--no-bypass", action="store_true", help="停用自動防爬盾自愈")
+    p_open.add_argument("--foreground", action="store_true", help="前景開啟並激活視窗")
 
-    # read
     p_read = subparsers.add_parser("read", help="讀取頁面結構與乾淨文字")
     p_read.add_argument("url", nargs="?", default=None, help="目標網址（可選）")
-    p_read.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
-    p_read.add_argument("--selector", "-s", default=None, help="限定選取的 CSS/語意 Selector")
+    p_read.add_argument("--tab", "-t", default=None, help="目標分頁索引、ID 或關鍵字")
+    p_read.add_argument("--selector", "-s", default=None, help="限定選取的 CSS Selector")
 
-    # inspect (NEW)
-    p_inspect = subparsers.add_parser("inspect", help="提取可互動元素快照 (按鈕、輸入框、選單與建議定位器)")
-    p_inspect.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
+    p_inspect = subparsers.add_parser("inspect", help="提取可互動元素快照")
+    p_inspect.add_argument("--tab", "-t", default=None, help="目標分頁索引、ID 或關鍵字")
     p_inspect.add_argument("--json", action="store_true", help="以完整 JSON 格式輸出")
 
-    # click
-    p_click = subparsers.add_parser("click", help="點擊 DOM 元素 (支援文字、標籤或 CSS)")
-    p_click.add_argument("selector", nargs="?", default=None, help="CSS 或語意 Selector (如 text=確定)")
+    p_click = subparsers.add_parser("click", help="點擊 DOM 元素")
+    p_click.add_argument("selector", nargs="?", default=None, help="CSS 或語意 Selector")
     p_click.add_argument("--text", help="以可視文字模糊匹配點擊")
     p_click.add_argument("--label", help="以表單 label 文字定位")
     p_click.add_argument("--placeholder", help="以 placeholder 定位")
-    p_click.add_argument("--role", help="以 ARIA role 定位 (如 button, link)")
+    p_click.add_argument("--role", help="以 ARIA role 定位")
     p_click.add_argument("--name", help="搭配 role 的可視名稱")
     p_click.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
-    p_click.add_argument("--wait", type=int, default=1000, help="點擊後等候毫秒數 (預設 1000)")
+    p_click.add_argument("--wait", type=int, default=1000, help="點擊後等候毫秒數")
 
-    # type / fill
     p_type = subparsers.add_parser("type", help="在輸入框填入文字")
     p_type.add_argument("text", help="欲輸入的文字")
     p_type.add_argument("--selector", "-s", default=None, help="CSS Selector")
@@ -1089,65 +1312,60 @@ def main():
     p_type.add_argument("--enter", action="store_true", help="輸入完成後按下 Enter 鍵")
     p_type.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
 
-    # select (NEW)
     p_select = subparsers.add_parser("select", help="在下拉選單選取值")
     p_select.add_argument("value", help="選取的 option value 或可視文字")
     p_select.add_argument("--selector", "-s", default=None, help="CSS Selector")
     p_select.add_argument("--label", help="以表單 label 定位下拉選單")
     p_select.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
 
-    # batch (NEW)
     p_batch = subparsers.add_parser("batch", help="連鎖動作批次執行管線")
     p_batch.add_argument("pipeline", nargs="?", default=None, help="JSON 格式的動作陣列字串")
     p_batch.add_argument("--file", "-f", default=None, help="包含 JSON 動作陣列的檔案路徑")
     p_batch.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
 
-    # bypass (NEW)
     p_bypass = subparsers.add_parser("bypass", help="手動觸發防爬蟲驗證盾解鎖")
     p_bypass.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
 
-    # eval
     p_eval = subparsers.add_parser("eval", help="在分頁中執行 JavaScript")
     p_eval.add_argument("expression", help="JavaScript 表達式")
     p_eval.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
 
-    # screenshot
     p_ss = subparsers.add_parser("screenshot", help="截取分頁畫面")
     p_ss.add_argument("output", nargs="?", default="screenshot.png", help="輸出圖檔路徑")
     p_ss.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
 
-    # close
     p_close = subparsers.add_parser("close", help="關閉指定分頁")
     p_close.add_argument("tab", nargs="?", default=None, help="目標分頁索引或關鍵字")
 
-    # gc (NEW)
     p_gc = subparsers.add_parser("gc", help="回收多餘空白頁與閒置殭屍分頁")
     p_gc.add_argument("--max-tabs", type=int, default=8, help="最大保留分頁數 (預設 8)")
 
-    # focus
-    p_focus = subparsers.add_parser("focus", help="將 Chrome-Assistant 指定分頁帶到前景（便於手動登入或驗證）")
-    p_focus.add_argument("--tab", type=int, default=None, help="分頁編號 (預設為最新非空白頁)")
+    p_focus = subparsers.add_parser("focus", help="將指定分頁帶到前景（便於手動登入或驗證）")
+    p_focus.add_argument("--tab", default=None, help="分頁編號、ID 或關鍵字")
 
-    # quit
-    subparsers.add_parser("quit", help="關閉 Chrome-Assistant 瀏覽器進程")
+    subparsers.add_parser("quit", help="關閉對應 Chrome 瀏覽器進程")
 
     args = parser.parse_args()
-    client = ChromeAssistantClient()
+    if args.patrol:
+        client = ChromeAssistantClient.for_patrol()
+    elif args.port:
+        client = ChromeAssistantClient(port=args.port)
+    else:
+        client = ChromeAssistantClient()
 
     if args.command == "status" or not args.command:
         st = client.get_status()
-        print("🌐 【Chrome-Assistant 瀏覽器引擎狀態】")
+        print("🌐 【Chrome-Assistant 原生 CDP 引擎狀態】")
         print(f"• 核心狀態: {'🟢 運行中 (Ready)' if st['running'] else '⚪ 待命 (呼叫時自動啟動)'}")
         print(f"• CDP 連線端點: {st['cdp_url']}")
         print(f"• 專屬 Profile 目錄: {st['profile_dir']}")
-        print(f"• 依賴外掛: 🟢 零依賴 (完全免外掛)")
-        print(f"• 機器人標籤: 🟢 已抹除 (navigator.webdriver = false)")
-        print(f"• 防爬盾自愈: 🟢 支援 PerimeterX 長按、Cloudflare Turnstile")
+        print(f"• 金鑰隔離模式: 🟢 --use-mock-keychain (免受系統 Keychain 干擾)")
+        print(f"• 依賴外掛: 🟢 零依賴 (純原生 WebSocket CDP)")
         print(json.dumps(st, ensure_ascii=False))
 
     elif args.command == "tabs":
         tabs = client.get_tabs()
-        print(f"📑 當前 Chrome-Assistant 共偵測到 {len(tabs)} 個可控分頁：\n")
+        print(f"📑 當前共偵測到 {len(tabs)} 個可控分頁：\n")
         for i, t in enumerate(tabs, 1):
             print(f"{i}. [{t['title'][:40]}]")
             print(f"   網址: {t['url']}")
@@ -1155,8 +1373,10 @@ def main():
         print(json.dumps(tabs, ensure_ascii=False))
 
     elif args.command == "open":
-        res = client.open_tab(args.url, auto_bypass=(not args.no_bypass))
-        print(f"🚀 已在 Chrome-Assistant 開啟分頁：{args.url}")
+        res = client.open_tab(args.url, auto_bypass=(not args.no_bypass), background=(not args.foreground))
+        if args.foreground:
+            client.activate_target(res["tab_id"])
+        print(f"🚀 已開啟分頁：{args.url}")
         print(f"📄 標題：{res.get('title')}")
         print(json.dumps(res, ensure_ascii=False))
 
@@ -1191,7 +1411,7 @@ def main():
             role=args.role,
             name=args.name,
             tab=args.tab,
-            wait_after=args.wait
+            wait_after=args.wait,
         )
         if ok:
             target_desc = args.text or args.label or args.selector or "元素"
@@ -1208,7 +1428,7 @@ def main():
             placeholder=args.placeholder,
             tab=args.tab,
             clear=(not args.no_clear),
-            press_enter=args.enter
+            press_enter=args.enter,
         )
         if ok:
             target_desc = args.label or args.placeholder or args.selector or "輸入框"
@@ -1222,7 +1442,7 @@ def main():
             value=args.value,
             selector=args.selector,
             label=args.label,
-            tab=args.tab
+            tab=args.tab,
         )
         if ok:
             target_desc = args.label or args.selector or "下拉選單"
@@ -1259,12 +1479,10 @@ def main():
             sys.exit(1)
 
     elif args.command == "bypass":
-        self_chrome = ChromeAssistantClient()
-        self_chrome.ensure_chrome()
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self_chrome.cdp_url)
-            page = self_chrome._pick_page(browser.contexts[0], args.tab)
-            bypassed = self_chrome.check_and_bypass_captcha(page)
+        client.ensure_chrome()
+        tid = client._pick_target(args.tab)["id"]
+        with client.connect_target(tid, timeout=20.0) as session:
+            bypassed = client.check_and_bypass_captcha(session)
             if bypassed:
                 print("✅ 成功觸發並完成驗證盾長按解鎖！")
             else:
@@ -1294,15 +1512,13 @@ def main():
 
     elif args.command == "focus":
         client.ensure_chrome(foreground=True)
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(client.cdp_url)
-            page = client._pick_page(browser.contexts[0], args.tab)
-            page.bring_to_front()
-            print(f"🪟 已將 Chrome-Assistant 帶到前景：{page.title()} ({page.url})")
+        target = client._pick_target(args.tab)
+        client.activate_target(target["id"])
+        print(f"🪟 已將 Chrome 帶到前景：{target.get('title')} ({target.get('url')})")
 
     elif args.command == "quit":
         ok = client.quit_browser()
-        print(f"🛑 Chrome-Assistant 已關閉：{ok}")
+        print(f"🛑 Chrome 已關閉：{ok}")
 
 
 if __name__ == "__main__":

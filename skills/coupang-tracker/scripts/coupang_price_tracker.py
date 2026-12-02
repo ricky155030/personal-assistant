@@ -2,11 +2,11 @@
 """
 酷澎 (Coupang Taiwan) 價格追蹤與比價工具 (scripts/coupang_price_tracker.py)
 
-雙軌引擎：
+雙軌引擎（純原生 CDP + 獨立巡檢 Profile + --use-mock-keychain）：
 1. 購物車精準直取 (Cart Engine)：
    - 直接連入 https://cart.tw.coupang.com/cart
    - 100% 避開搜尋頁的 Akamai WAF 防火牆（購物車屬會員路徑，綠燈不擋）
-   - 同時解析「購物車內商品」與「之前想購買的商品 (Saved for Later)」即時售價
+   - 同時解析「購物車內商品」即時售價，全程背景執行不搶前景
 2. 搜尋頁面廣度巡檢 (Search Query Engine)：
    - 針對未加入購物車的品項，透過首頁預熱 + 動態 traceId 執行全網比價
 """
@@ -65,7 +65,6 @@ def send_telegram_alert(message: str) -> bool:
         with urllib.request.urlopen(req, timeout=10.0) as resp:
             return resp.status == 200
     except urllib.error.HTTPError as e:
-        # 降級容錯：若因 Markdown 特殊字元 (如底線) 造成 400，轉以純文字重試
         try:
             payload.pop("parse_mode", None)
             retry_data = json.dumps(payload).encode("utf-8")
@@ -83,7 +82,7 @@ def send_telegram_alert(message: str) -> bool:
 
 class CoupangPriceTracker:
     def __init__(self):
-        self.client = br.ChromeAssistantClient()
+        self.client = br.ChromeAssistantClient.for_patrol()
         self.last_login_valid: bool = True
         DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -95,182 +94,190 @@ class CoupangPriceTracker:
     def fetch_cart_items_with_status(self) -> Tuple[List[Dict[str, Any]], bool]:
         """
         軌道一：從已登入的購物車取得即時商品與價格，並嚴謹回傳登入驗證狀態
-        - 包含購物車中商品
-        - 嚴謹區分「已登入但車內為空」與「Session 過期/未登入」
+        - 全程透過原生 CDP background target 執行，不搶前景視窗
         - 回傳: (parsed_items, is_logged_in)
         """
-        self.client.ensure_chrome()
+        self.client.ensure_chrome(headless=False, foreground=False)
         cart_url = "https://cart.tw.coupang.com/cart"
         is_logged_in = True
+        dom_items: List[Dict[str, Any]] = []
+        body_text = ""
 
         with self.client.session_lock("coupang_tracker:cart", timeout=30.0):
-            with br.sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.client.cdp_url)
-                context = browser.contexts[0]
-
-                target_page = None
-                for page in context.pages:
-                    if "cart.tw.coupang.com" in page.url or "cart" in page.url:
-                        target_page = page
+            try:
+                targets = self.client.list_targets()
+                target_id: Optional[str] = None
+                for t in targets:
+                    if t.get("type") == "page" and ("cart.tw.coupang.com" in t.get("url", "") or "cart" in t.get("url", "")):
+                        target_id = t.get("id")
                         break
-                if not target_page:
-                    target_page = self.client.create_background_page(browser)
+                if not target_id:
+                    target_id = self.client.create_background_target("about:blank", background=True)
 
-                target_page.goto(cart_url, timeout=30000, wait_until="domcontentloaded")
-                target_page.wait_for_timeout(2000)
+                with self.client.connect_target(target_id, timeout=30.0) as session:
+                    session.navigate(cart_url, wait_sec=2.0, timeout=30.0)
 
-                # 💡 自動勾選「全選」核取方塊以觸發酷澎折扣與折價券計算
-                target_page.evaluate("""() => {
-                    const cbs = Array.from(document.querySelectorAll("input[type=checkbox]"));
-                    const selectAll = cbs.find(cb => {
-                        const p = cb.closest("label") || cb.parentElement;
-                        return p && p.innerText.includes("全選");
-                    }) || cbs[cbs.length - 1];
-                    if (selectAll && !selectAll.checked) {
-                        selectAll.click();
-                    }
-                    for (const cb of cbs) {
-                        if (!cb.checked) cb.click();
-                    }
-                }""")
-                target_page.wait_for_timeout(2500)
+                    # 自動勾選「全選」核取方塊以觸發酷澎折扣與折價券計算
+                    session.evaluate("""() => {
+                        const cbs = Array.from(document.querySelectorAll("input[type=checkbox]"));
+                        const selectAll = cbs.find(cb => {
+                            const p = cb.closest("label") || cb.parentElement;
+                            return p && p.innerText.includes("全選");
+                        }) || cbs[cbs.length - 1];
+                        if (selectAll && !selectAll.checked) {
+                            selectAll.click();
+                        }
+                        for (const cb of cbs) {
+                            if (!cb.checked) cb.click();
+                        }
+                    }""")
+                    time.sleep(2.5)
 
-                # 讀取結構化 DOM (第一優先，精準抗干擾) 與純文字 (備援)
-                dom_items = target_page.evaluate("""() => {
-                    const items = [];
-                    const itemEls = document.querySelectorAll("div[id^='item_']");
-                    for (const el of itemEls) {
-                        let title = "";
-                        let option = "";
+                    dom_items = session.evaluate("""() => {
+                        const items = [];
+                        const itemEls = document.querySelectorAll("div[id^='item_']");
+                        for (const el of itemEls) {
+                            let title = "";
+                            let option = "";
 
-                        const aEl = el.querySelector("a[href*='/products/']");
-                        if (aEl) {
-                            const spans = Array.from(aEl.querySelectorAll("span"));
-                            if (spans.length > 0) {
-                                title = spans[0].innerText.trim();
-                                for (let k = 1; k < spans.length; k++) {
-                                    const st = spans[k].innerText.trim();
-                                    if (st.startsWith("選項:")) {
-                                        option = st.replace("選項:", "").trim();
-                                        break;
+                            const aEl = el.querySelector("a[href*='/products/']");
+                            if (aEl) {
+                                const spans = Array.from(aEl.querySelectorAll("span"));
+                                if (spans.length > 0) {
+                                    title = spans[0].innerText.trim();
+                                    for (let k = 1; k < spans.length; k++) {
+                                        const st = spans[k].innerText.trim();
+                                        if (st.startsWith("選項:")) {
+                                            option = st.replace("選項:", "").trim();
+                                            break;
+                                        }
                                     }
-                                }
-                            } else {
-                                title = aEl.innerText.trim();
-                            }
-                        }
-
-                        if (!title) {
-                            const lines = el.innerText.split("\\n").map(s => s.trim()).filter(Boolean);
-                            title = lines[0] || "";
-                        }
-
-                        if (!option) {
-                            const optEl = Array.from(el.querySelectorAll("div, span, p")).find(n => n.innerText && n.innerText.startsWith("選項:"));
-                            if (optEl) {
-                                option = optEl.innerText.replace("選項:", "").trim();
-                            }
-                        }
-
-                        if (option && title.includes(option)) {
-                            title = title.replace(`選項: ${option}`, "").replace(`選項:${option}`, "").replace(option, "").trim();
-                        }
-
-                        let originalPrice = null;
-                        let salePrice = null;
-                        const priceArea = el.querySelector("[data-component-id='price-area']");
-                        if (priceArea) {
-                            const lineThroughEl = priceArea.querySelector("[class*='line-through']");
-                            if (lineThroughEl) {
-                                const num = parseInt(lineThroughEl.innerText.replace(/[^0-9]/g, ""), 10);
-                                if (!isNaN(num) && num > 10) originalPrice = num;
-                            }
-
-                            // 1. 優先精準抓取大字體主售價標籤 (text-[20px])
-                            const priceSpans = priceArea.querySelectorAll("span[class*='text-[20px]']");
-                            for (const s of priceSpans) {
-                                if (s.closest("[class*='line-through']")) continue;
-                                if (s.closest("button") || s.closest("[data-component-id='best-ccid-nudge']")) continue;
-                                const sText = s.innerText || "";
-                                if (sText.includes("折") || sText.includes("%")) continue;
-                                const num = parseInt(sText.replace(/[^0-9]/g, ""), 10);
-                                if (!isNaN(num) && num > 10) {
-                                    salePrice = num;
-                                    break;
+                                } else {
+                                    title = aEl.innerText.trim();
                                 }
                             }
 
-                            // 2. 備援一：尋找包含 $ 的 translate='no' 價格區塊
-                            if (!salePrice) {
-                                const priceBlocks = priceArea.querySelectorAll("div[translate='no']");
-                                for (const pb of priceBlocks) {
-                                    if (pb.closest("[class*='line-through']") || pb.querySelector("[class*='line-through']")) continue;
-                                    if (pb.closest("button") || pb.closest("[data-component-id='best-ccid-nudge']")) continue;
-                                    const pbText = pb.innerText || "";
-                                    if (pbText.includes("折") || pbText.includes("%") || pbText.includes("/")) continue;
-                                    const num = parseInt(pbText.replace(/[^0-9]/g, ""), 10);
-                                    if (!isNaN(num) && num > 10) {
-                                        salePrice = num;
-                                        break;
-                                    }
+                            if (!title) {
+                                const lines = el.innerText.split("\\n").map(s => s.trim()).filter(Boolean);
+                                title = lines[0] || "";
+                            }
+
+                            if (!option) {
+                                const optEl = Array.from(el.querySelectorAll("div, span, p")).find(n => n.innerText && n.innerText.startsWith("選項:"));
+                                if (optEl) {
+                                    option = optEl.innerText.replace("選項:", "").trim();
                                 }
                             }
 
-                            // 3. 備援二：尋找 font-bold，但嚴格排除所有折數與行銷標籤 (折、%、已套用、再省、滿、券)
-                            if (!salePrice) {
-                                const boldSpans = priceArea.querySelectorAll("span[class*='font-bold']");
-                                for (const s of boldSpans) {
+                            if (option && title.includes(option)) {
+                                title = title.replace(`選項: ${option}`, "").replace(`選項:${option}`, "").replace(option, "").trim();
+                            }
+
+                            let originalPrice = null;
+                            let salePrice = null;
+                            const priceArea = el.querySelector("[data-component-id='price-area']");
+                            if (priceArea) {
+                                const lineThroughEl = priceArea.querySelector("[class*='line-through']");
+                                if (lineThroughEl) {
+                                    const num = parseInt(lineThroughEl.innerText.replace(/[^0-9]/g, ""), 10);
+                                    if (!isNaN(num) && num > 10) originalPrice = num;
+                                }
+
+                                const priceSpans = priceArea.querySelectorAll("span[class*='text-[20px]']");
+                                for (const s of priceSpans) {
                                     if (s.closest("[class*='line-through']")) continue;
                                     if (s.closest("button") || s.closest("[data-component-id='best-ccid-nudge']")) continue;
                                     const sText = s.innerText || "";
-                                    const pText = s.parentElement ? s.parentElement.innerText : "";
-                                    if (sText.includes("折") || sText.includes("%") || pText.includes("折") || pText.includes("%") || pText.includes("已套用") || pText.includes("再省") || pText.includes("滿")) {
-                                        continue;
-                                    }
+                                    if (sText.includes("折") || sText.includes("%")) continue;
                                     const num = parseInt(sText.replace(/[^0-9]/g, ""), 10);
                                     if (!isNaN(num) && num > 10) {
                                         salePrice = num;
                                         break;
                                     }
                                 }
+
+                                if (!salePrice) {
+                                    const priceBlocks = priceArea.querySelectorAll("div[translate='no']");
+                                    for (const pb of priceBlocks) {
+                                        if (pb.closest("[class*='line-through']") || pb.querySelector("[class*='line-through']")) continue;
+                                        if (pb.closest("button") || pb.closest("[data-component-id='best-ccid-nudge']")) continue;
+                                        const pbText = pb.innerText || "";
+                                        if (pbText.includes("折") || pbText.includes("%") || pbText.includes("/")) continue;
+                                        const num = parseInt(pbText.replace(/[^0-9]/g, ""), 10);
+                                        if (!isNaN(num) && num > 10) {
+                                            salePrice = num;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if (!salePrice) {
+                                    const boldSpans = priceArea.querySelectorAll("span[class*='font-bold']");
+                                    for (const s of boldSpans) {
+                                        if (s.closest("[class*='line-through']")) continue;
+                                        if (s.closest("button") || s.closest("[data-component-id='best-ccid-nudge']")) continue;
+                                        const sText = s.innerText || "";
+                                        const pText = s.parentElement ? s.parentElement.innerText : "";
+                                        if (sText.includes("折") || sText.includes("%") || pText.includes("折") || pText.includes("%") || pText.includes("已套用") || pText.includes("再省") || pText.includes("滿")) {
+                                            continue;
+                                        }
+                                        const num = parseInt(sText.replace(/[^0-9]/g, ""), 10);
+                                        if (!isNaN(num) && num > 10) {
+                                            salePrice = num;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (salePrice) {
+                                items.push({
+                                    source: "cart",
+                                    title: title,
+                                    option: option,
+                                    original_price: originalPrice || salePrice,
+                                    sale_price: salePrice,
+                                    url: aEl ? aEl.href : "https://cart.tw.coupang.com/cart"
+                                });
                             }
                         }
+                        return items;
+                    }""") or []
 
-                        if (salePrice) {
-                            items.push({
-                                source: "cart",
-                                title: title,
-                                option: option,
-                                original_price: originalPrice || salePrice,
-                                sale_price: salePrice,
-                                url: aEl ? aEl.href : "https://cart.tw.coupang.com/cart"
-                            });
+                    body_text = session.evaluate("document.body.innerText") or ""
+
+                    auth_check = session.evaluate("""() => {
+                        const title = document.title || "";
+                        const url = window.location.href || "";
+                        const bodyText = document.body ? (document.body.innerText || "") : "";
+                        if (title.includes("Access Denied")) return { logged_in: false, reason: "Access Denied" };
+                        if (url.includes("login") || url.includes("member.tw.coupang.com")) return { logged_in: false, reason: "Login page redirected" };
+                        if (bodyText.includes("登錄後，您可以查看購物車中的商品") || bodyText.includes("登入後，您可以查看購物車中的商品")) {
+                            return { logged_in: false, reason: "Guest cart prompt detected" };
                         }
-                    }
-                    return items;
-                }""")
 
-                body_text = target_page.evaluate("document.body.innerText")
-
-                auth_check = target_page.evaluate("""() => {
-                    const title = document.title || "";
-                    const url = window.location.href || "";
-                    if (title.includes("Access Denied")) return { logged_in: false, reason: "Access Denied" };
-                    if (url.includes("login") || url.includes("member.tw.coupang.com")) return { logged_in: false, reason: "Login page redirected" };
-
-                    const elements = Array.from(document.querySelectorAll("a, button, span, div"));
-                    const hasLogin = elements.some(el => (el.innerText || "").trim() === "登入");
-                    const hasUser = elements.some(el => {
-                        const t = (el.innerText || "").trim();
-                        return t.includes("我的酷澎") || t.includes("登出") || t.includes("會員專區") || t.includes("訂單查詢");
-                    });
-                    if (hasLogin && !hasUser) {
-                        return { logged_in: false, reason: "Login button detected without active user session" };
-                    }
-                    return { logged_in: true, reason: "OK" };
-                }""")
-                is_logged_in = auth_check.get("logged_in", True)
-                self.last_login_valid = is_logged_in
+                        const elements = Array.from(document.querySelectorAll("a, button, span, div"));
+                        const hasLogin = elements.some(el => {
+                            const t = (el.innerText || "").trim();
+                            return t === "登入" || t === "登錄";
+                        });
+                        const hasUser = elements.some(el => {
+                            const t = (el.innerText || "").trim();
+                            return t.includes("我的酷澎") || t.includes("登出") || t.includes("會員專區") || t.includes("訂單查詢");
+                        });
+                        if (hasLogin && !hasUser) {
+                            return { logged_in: false, reason: "Login button detected without active user session" };
+                        }
+                        return { logged_in: true, reason: "OK" };
+                    }""") or {"logged_in": True}
+                    is_logged_in = bool(auth_check.get("logged_in", True))
+                    self.last_login_valid = is_logged_in
+            finally:
+                try:
+                    self.client.cleanup_domain_targets(("cart.tw.coupang.com", "coupang.com"))
+                    self.client.gc_tabs(max_tabs=8)
+                except Exception as e:
+                    print(f"⚠️ [酷澎購物車] 關閉分頁警告: {e}", file=sys.stderr)
 
         parsed_cart = []
         if dom_items:
@@ -278,7 +285,6 @@ class CoupangPriceTracker:
                 if not any(it["title"] == item["title"] and it.get("option", "") == item.get("option", "") for it in parsed_cart):
                     parsed_cart.append(item)
 
-        # 備援容錯：若 DOM 提取完全為空，才走降級純文字切塊解析
         if not parsed_cart and body_text:
             cart_main = body_text.split("預計訂單金額")[0] if "預計訂單金額" in body_text else body_text
             lines = [l.strip() for l in cart_main.split("\n") if l.strip()]
@@ -298,14 +304,12 @@ class CoupangPriceTracker:
                 if is_item_title:
                     title = line
                     prices = []
-                    # 在商品區域內尋找所有價格 (嚴格排除「比加入購物車時」、「再省」、「已套用」等折價標籤)
                     for j in range(i + 1, min(len(lines), i + 25)):
                         if j > i + 2 and (lines[j].startswith("選項:") or (j + 1 < len(lines) and lines[j+1].startswith("選項:"))):
                             break
                         if lines[j] in ["添加火箭速配商品", "全選", "刪除選擇"]:
                             break
 
-                        # 排除干擾行：降價差額、滿額折扣、優惠券
                         prev_line = lines[j-1] if j > 0 else ""
                         cur_line = lines[j]
                         if any(kw in prev_line for kw in ["比加入購物車時", "加入購物車後", "再省", "滿", "已套用"]):
@@ -335,69 +339,60 @@ class CoupangPriceTracker:
                                 "url": "https://cart.tw.coupang.com/cart"
                             })
 
-        # 2. 保留清單（你之前想購買的商品）已依指示停用追蹤，僅專注於購物車主區
-        # （若未來需要啟用可開啟）
-
         if not is_logged_in:
             print("⚠️ [酷澎購物車] 偵測到登入已過期或處於訪客模式，無法同步個人購物車商品。", file=sys.stderr)
-
-        # 巡檢完成後，精準關閉購物車分頁，釋放記憶體與視窗（與 FB 巡檢保持一致）
-        try:
-            self.client.cleanup_domain_targets(("cart.tw.coupang.com", "coupang.com"))
-            self.client.gc_tabs(max_tabs=8)
-        except Exception as e:
-            print(f"⚠️ [酷澎購物車] 關閉分頁警告: {e}", file=sys.stderr)
 
         return parsed_cart, is_logged_in
 
     def search_products(self, query: str, wait_seconds: float = 3.0) -> List[Dict[str, Any]]:
-        """軌道二：透過 Chrome-Assistant 開啟搜尋頁並抓取解析商品列表"""
-        self.client.ensure_chrome()
+        """軌道二：透過原生 CDP 開啟背景搜尋頁並抓取解析商品列表"""
+        self.client.ensure_chrome(headless=False, foreground=False)
 
         trace_id = hex(int(time.time() * 1000))[2:]
         encoded_query = urllib.parse.quote(query)
         search_url = f"https://www.tw.coupang.com/search?component=&q={encoded_query}&traceId={trace_id}&channel=user"
+        raw_items: List[Dict[str, str]] = []
 
         with self.client.session_lock("coupang_tracker:search", timeout=30.0):
-            with br.sync_playwright() as p:
-                browser = p.chromium.connect_over_cdp(self.client.cdp_url)
-                context = browser.contexts[0]
-
-                target_page = None
-                for page in context.pages:
-                    if "coupang.com" in page.url and "cart" not in page.url:
-                        target_page = page
+            try:
+                targets = self.client.list_targets()
+                target_id: Optional[str] = None
+                for t in targets:
+                    if t.get("type") == "page" and "coupang.com" in t.get("url", "") and "cart" not in t.get("url", ""):
+                        target_id = t.get("id")
                         break
-                if not target_page:
-                    target_page = self.client.create_background_page(browser)
+                if not target_id:
+                    target_id = self.client.create_background_target("about:blank", background=True)
 
-                # 首頁預熱流程
+                with self.client.connect_target(target_id, timeout=30.0) as session:
+                    try:
+                        session.navigate("https://www.tw.coupang.com/", wait_sec=1.0, timeout=15.0)
+                    except Exception:
+                        pass
+
+                    session.send("Page.enable")
+                    session.send("Page.navigate", {"url": search_url, "referrer": "https://www.tw.coupang.com/"}, timeout=30.0)
+                    session.wait_for_ready(timeout=15.0)
+                    time.sleep(max(0.5, wait_seconds))
+
+                    self.client.check_and_bypass_captcha(session)
+
+                    raw_items = session.evaluate("""() => {
+                        const links = Array.from(document.querySelectorAll('a[href*="products"]'));
+                        return links.map(a => {
+                            const rawText = a.innerText.replace(/\\s+/g, ' ').trim();
+                            return {
+                                raw_text: rawText,
+                                href: a.href
+                            };
+                        });
+                    }""") or []
+            finally:
                 try:
-                    target_page.goto("https://www.tw.coupang.com/", timeout=15000, wait_until="domcontentloaded")
-                    target_page.wait_for_timeout(1000)
+                    self.client.cleanup_domain_targets(("coupang.com",))
+                    self.client.gc_tabs(max_tabs=8)
                 except Exception:
                     pass
-
-                target_page.goto(
-                    search_url,
-                    timeout=30000,
-                    wait_until="domcontentloaded",
-                    referer="https://www.tw.coupang.com/"
-                )
-                target_page.wait_for_timeout(int(wait_seconds * 1000))
-
-                self.client.check_and_bypass_captcha(target_page)
-
-                raw_items = target_page.evaluate("""() => {
-                    const links = Array.from(document.querySelectorAll('a[href*="products"]'));
-                    return links.map(a => {
-                        const rawText = a.innerText.replace(/\\s+/g, ' ').trim();
-                        return {
-                            raw_text: rawText,
-                            href: a.href
-                        };
-                    });
-                }""")
 
         return self._parse_items(raw_items, query)
 
@@ -411,7 +406,6 @@ class CoupangPriceTracker:
             if not text or not href:
                 continue
 
-            # 產品關鍵字比對
             if "iphone" in query.lower():
                 if "iphone" not in text.lower():
                     continue
@@ -420,7 +414,6 @@ class CoupangPriceTracker:
                 if not all(k.lower() in text.lower() for k in keywords if len(k) > 1):
                     continue
 
-            # 擷取商品型號
             if re.search(r"iPhone-?17e", href, re.IGNORECASE) or re.search(r"\b17e\b", text, re.IGNORECASE) or "17e" in text.lower():
                 model_name = "Apple iPhone 17e"
             elif re.search(r"iPhone-?16e", href, re.IGNORECASE) or re.search(r"\b16e\b", text, re.IGNORECASE) or "16e" in text.lower():
@@ -431,16 +424,12 @@ class CoupangPriceTracker:
                 model_match = re.search(r"(Apple\s+iPhone\s+(?:1[78]\s+Pro(?:\s+Max)?|17e|16e|1[78]))(?=[^a-zA-Z0-9]|$)", text, re.IGNORECASE)
                 model_name = model_match.group(1) if model_match else query
 
-            # 擷取顏色
             color_match = re.search(r"(冰川藍色|勃根地紅色|銀色|黑色|沙漠色|原色鈦金屬|白色鈦金屬|黑色鈦金屬|宇宙橙色|藏藍色|白色|黑色|藍色|綠色|粉色|黃色)", text)
             color = color_match.group(1) if color_match else "標準款"
 
-            # 擷取容量
             cap_match = re.search(r"(\d+\s*(?:GB|TB|kg|g))", text, re.IGNORECASE)
             capacity = cap_match.group(1).upper().replace(" ", "") if cap_match else "未標示"
 
-            # 擷取價格資訊 (過濾掉每公克單價)
-            # 先拿掉 (100g 54元) 或 ($74.2/100g) 這類干擾
             clean_text = re.sub(r"\([^)]*100g[^)]*\)", "", text)
             all_prices_str = re.findall(r"\$([0-9,]+)", clean_text)
             all_prices = [int(p.replace(",", "")) for p in all_prices_str if int(p.replace(",", "")) > 100]

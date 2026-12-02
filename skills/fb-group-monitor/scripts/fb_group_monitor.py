@@ -41,7 +41,6 @@ ensure_venv()
 
 from config import settings
 from browser_relay import ChromeAssistantClient
-from playwright.sync_api import sync_playwright, Page
 
 try:
     from scripts.ios_notify import send_live_activity, send_critical_alert, send_imessage
@@ -636,35 +635,29 @@ def compute_text_hash(text: str) -> str:
 
 
 def _create_persistent_cdp_tab(cdp_url: str, url: str) -> None:
-    """透過 Chrome 原生 HTTP CDP 端點建立持久化分頁（不會隨 Playwright session 結束而自動關閉）"""
-    encoded = urllib.parse.quote(url, safe=":/?&=#")
-    req = urllib.request.Request(f"{cdp_url}/json/new?{encoded}", method="PUT")
-    try:
-        with urllib.request.urlopen(req, timeout=5.0):
-            pass
-    except Exception:
-        with urllib.request.urlopen(f"{cdp_url}/json/new?{encoded}", timeout=5.0):
-            pass
+    """透過原生 CDP 建立背景持久化分頁（background=True，不搶前景）"""
+    client = ChromeAssistantClient.for_patrol()
+    client.create_persistent_tab(url, background=True)
 
 
 def _cleanup_cdp_targets(cdp_url: str, domain_keywords: Tuple[str, ...] = ("facebook.com", "fbsbx.com")) -> None:
     """
-    巡檢完畢後，透過 ChromeAssistantClient 確保保留至少 1 個空白分頁保活視窗，
-    並精準關閉工作分頁與所有殘留之 shared_worker / iframe，再執行殭屍分頁 GC。
+    巡檢完畢後，透過 ChromeAssistantClient.for_patrol() 確保保留至少 1 個背景空白分頁保活視窗，
+    並精準關閉工作分頁與所有殘留之 shared_worker / iframe，再執行殭屍分頁 GC（全程背景不搶前景）。
     """
-    client = ChromeAssistantClient()
+    client = ChromeAssistantClient.for_patrol()
     client.cleanup_domain_targets(domain_keywords)
     client.gc_tabs(max_tabs=8)
 
 
 def fetch_group_posts(group_key: str, chronological_url: str, max_posts: int = 8) -> Dict[str, Any]:
     """
-    透過 Chrome-Assistant (Playwright CDP) 連線至目標社團頁面，
-    在跨進程 CDP 互斥鎖保護下確保以 CHRONOLOGICAL 排序載入，並在分段捲動過程中收集最新貼文。
-    嚴格隔離分頁所有權，絕不挪用非 Facebook / 非空白之前景分頁。
+    透過純原生 WebSocket CDP (ChromeAssistantClient.for_patrol) 連線至目標社團頁面，
+    使用獨立巡檢 Profile + --use-mock-keychain，在跨進程 CDP 互斥鎖保護下以 CHRONOLOGICAL 排序載入並分段收集貼文。
+    全程使用背景分頁 (background=True)，100% Silent 不把 Chrome 視窗帶到前景。
     """
-    client = ChromeAssistantClient()
-    client.ensure_chrome(headless=False)
+    client = ChromeAssistantClient.for_patrol()
+    client.ensure_chrome(headless=False, foreground=False)
 
     collected_posts: List[Dict[str, Any]] = []
     seen_keys = set()
@@ -674,6 +667,8 @@ def fetch_group_posts(group_key: str, chronological_url: str, max_posts: int = 8
 
     def merge_batch(batch_res: Dict[str, Any]) -> None:
         nonlocal page_status, page_url, page_title
+        if not isinstance(batch_res, dict):
+            return
         if batch_res.get("status") == "NOT_LOGGED_IN":
             page_status = "NOT_LOGGED_IN"
         page_url = batch_res.get("url") or page_url
@@ -690,103 +685,81 @@ def fetch_group_posts(group_key: str, chronological_url: str, max_posts: int = 8
                 collected_posts.append(post)
 
     with client.session_lock(f"fb-monitor:{group_key}", timeout=45.0):
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(client.cdp_url)
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-
-            # [INFRA-02] 嚴格分頁隔離：僅重用已開啟的 facebook.com 分頁或空白保活分頁，絕不搶奪其他前景任務分頁
-            target_page: Optional[Page] = None
-            for page in context.pages:
-                if f"/groups/{group_key}" in (page.url or ""):
-                    target_page = page
+        try:
+            targets = client.list_targets()
+            target_id: Optional[str] = None
+            for t in targets:
+                if t.get("type") == "page" and f"/groups/{group_key}" in t.get("url", ""):
+                    target_id = t.get("id")
                     break
-            if target_page is None:
-                for page in context.pages:
-                    if "facebook.com" in (page.url or ""):
-                        target_page = page
+            if target_id is None:
+                for t in targets:
+                    if t.get("type") == "page" and "facebook.com" in t.get("url", ""):
+                        target_id = t.get("id")
                         break
-            if target_page is None:
-                for page in context.pages:
-                    if page.url in ("about:blank", "chrome://newtab/"):
-                        target_page = page
-                        break
-            if target_page is None:
-                client.create_persistent_tab(chronological_url)
-                time.sleep(1.0)
-                for page in context.pages:
-                    if "facebook.com" in (page.url or ""):
-                        target_page = page
-                        break
-                if target_page is None:
-                    # 開啟全新獨立背景分頁，不搶前景也不劫持既有分頁
-                    target_page = client.create_background_page(browser)
+            if target_id is None:
+                target_id = client.create_background_target("about:blank", background=True)
 
-            # 導向最新貼文排序網址
-            try:
-                target_page.goto(chronological_url, wait_until="domcontentloaded", timeout=35000)
-            except Exception as e:
-                print(f"[FBMonitor] ⚠️ 頁面載入超時或警告 ({e})，嘗試繼續解析 DOM...")
-
-            # 等待 [role="feed"] 渲染出貼文節點
-            try:
-                target_page.wait_for_function(
-                    "() => { const f = document.querySelector('[role=\"feed\"]'); return f && f.children.length >= 3; }",
-                    timeout=8000
-                )
-            except Exception:
-                time.sleep(2.0)
-
-            target_page.evaluate("window.scrollTo(0, 0)")
-            time.sleep(0.8)
-
-            # 分段捲動 + 展開全文 + 即時提取（避免 FB 虛擬 DOM 把滑過的貼文清空）
-            for step in range(4):
+            with client.connect_target(target_id, timeout=35.0) as session:
                 try:
-                    target_page.evaluate(FB_EXPAND_SEE_MORE_JS)
-                    time.sleep(0.25)
-                    batch = target_page.evaluate(FB_EXTRACT_POSTS_JS, group_key)
-                    merge_batch(batch)
-                    if page_status == "NOT_LOGGED_IN" or len(collected_posts) >= max_posts:
-                        break
-                    target_page.evaluate("window.scrollBy(0, 800)")
-                    time.sleep(0.8)
+                    session.navigate(chronological_url, wait_sec=2.0, timeout=35.0)
                 except Exception as e:
-                    print(f"[FBMonitor] ⚠️ 第 {step+1} 段捲動擷取時發生小異常: {e}")
+                    print(f"[FBMonitor] ⚠️ 頁面載入超時或警告 ({e})，嘗試繼續解析 DOM...")
 
-            # 提取 FB 原生精準發布時間 (creation_time / publish_time)
-            try:
-                post_times = target_page.evaluate(r"""() => {
-                    const map = {};
-                    const scripts = Array.from(document.querySelectorAll("script"));
-                    for (const s of scripts) {
-                        const txt = s.innerText || "";
-                        if (!txt.includes("creation_time") && !txt.includes("publish_time")) continue;
-                        const m1 = txt.matchAll(/"post_id":"(\d+)"[^{}]{0,200}?"(?:creation_time|publish_time)":(\d+)/g);
-                        for (const m of m1) map[m[1]] = parseInt(m[2]);
-                        const m2 = txt.matchAll(/"(?:creation_time|publish_time)":(\d+)[^{}]{0,200}?"post_id":"(\d+)"/g);
-                        for (const m of m2) map[m[2]] = parseInt(m[1]);
-                    }
-                    return map;
-                }""")
-                if isinstance(post_times, dict):
-                    for p in collected_posts:
-                        pid = p.get("post_id")
-                        if pid and pid in post_times:
-                            ts = post_times[pid]
-                            p["created_timestamp"] = ts
-                            p["created_at"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-            except Exception as e:
-                print(f"[FBMonitor] ⚠️ 提取貼文精確發布時間異常: {e}", file=sys.stderr)
+                if not session.wait_for_function(
+                    "() => { const f = document.querySelector('[role=\"feed\"]'); return !!(f && f.children.length >= 3); }",
+                    timeout=8.0
+                ):
+                    time.sleep(2.0)
 
-        # 巡檢完畢後（若非等待主人登入狀態），立即關閉 FB 分頁與背景 Worker，確保待機期間 0% CPU
-        if page_status != "NOT_LOGGED_IN":
-            _cleanup_cdp_targets(client.cdp_url, ("facebook.com", "fbsbx.com"))
+                session.evaluate("window.scrollTo(0, 0)")
+                time.sleep(0.8)
+
+                for step in range(4):
+                    try:
+                        session.call_function(FB_EXPAND_SEE_MORE_JS)
+                        time.sleep(0.25)
+                        batch = session.call_function(FB_EXTRACT_POSTS_JS, group_key)
+                        merge_batch(batch)
+                        if page_status == "NOT_LOGGED_IN" or len(collected_posts) >= max_posts:
+                            break
+                        session.evaluate("window.scrollBy(0, 800)")
+                        time.sleep(0.8)
+                    except Exception as e:
+                        print(f"[FBMonitor] ⚠️ 第 {step+1} 段捲動擷取時發生小異常: {e}")
+
+                try:
+                    post_times = session.call_function(r"""() => {
+                        const map = {};
+                        const scripts = Array.from(document.querySelectorAll("script"));
+                        for (const s of scripts) {
+                            const txt = s.innerText || "";
+                            if (!txt.includes("creation_time") && !txt.includes("publish_time")) continue;
+                            const m1 = txt.matchAll(/"post_id":"(\d+)"[^{}]{0,200}?"(?:creation_time|publish_time)":(\d+)/g);
+                            for (const m of m1) map[m[1]] = parseInt(m[2]);
+                            const m2 = txt.matchAll(/"(?:creation_time|publish_time)":(\d+)[^{}]{0,200}?"post_id":"(\d+)"/g);
+                            for (const m of m2) map[m[2]] = parseInt(m[1]);
+                        }
+                        return map;
+                    }""")
+                    if isinstance(post_times, dict):
+                        for p in collected_posts:
+                            pid = p.get("post_id")
+                            if pid and pid in post_times:
+                                ts = post_times[pid]
+                                p["created_timestamp"] = ts
+                                p["created_at"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception as e:
+                    print(f"[FBMonitor] ⚠️ 提取貼文精確發布時間異常: {e}", file=sys.stderr)
+        finally:
+            if page_status != "NOT_LOGGED_IN":
+                _cleanup_cdp_targets(client.cdp_url, ("facebook.com", "fbsbx.com"))
 
     return {
         "status": page_status,
         "url": page_url,
         "title": page_title,
-        "posts": collected_posts
+        "posts": collected_posts,
     }
 
 
@@ -932,33 +905,45 @@ def format_match_notification(
 # ============================================================================
 
 def auto_login_fb() -> bool:
-    """自動從 .env 讀取 FB_USERNAME 與 FB_PASSWORD 嘗試自動補登"""
+    """自動從 .env 讀取 FB_USERNAME 與 FB_PASSWORD 透過原生 CDP 嘗試自動補登"""
     fb_user = os.getenv("FB_USERNAME", "").strip()
     fb_pass = os.getenv("FB_PASSWORD", "").strip()
     if not fb_user or not fb_pass:
         return False
     try:
-        client = ChromeAssistantClient()
-        client.ensure_chrome(headless=False)
-        with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(client.cdp_url)
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-            target_page = None
-            for page in context.pages:
-                if "facebook.com" in (page.url or ""):
-                    target_page = page
-                    break
-            if not target_page:
-                return False
+        client = ChromeAssistantClient.for_patrol()
+        client.ensure_chrome(headless=False, foreground=False)
+        targets = client.list_targets()
+        target_id = None
+        for t in targets:
+            if t.get("type") == "page" and "facebook.com" in t.get("url", ""):
+                target_id = t.get("id")
+                break
+        if not target_id:
+            return False
 
-            email_input = target_page.locator('input[name="email"], input[placeholder*="電子郵件"], input[placeholder*="Email"]').first
-            pass_input = target_page.locator('input[name="pass"], input[type="password"], input[placeholder*="密碼"]').first
-            if email_input.is_visible(timeout=3000):
-                email_input.fill(fb_user)
+        with client.connect_target(target_id, timeout=15.0) as session:
+            filled = session.call_function(
+                """(user, pass) => {
+                    const emailEl = document.querySelector('input[name="email"], input[placeholder*="電子郵件"], input[placeholder*="Email"]');
+                    const passEl = document.querySelector('input[name="pass"], input[type="password"], input[placeholder*="密碼"]');
+                    if (!emailEl || !passEl) return false;
+                    const setNativeValue = (el, val) => {
+                        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                        setter.call(el, val);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    };
+                    setNativeValue(emailEl, user);
+                    setNativeValue(passEl, pass);
+                    return true;
+                }""",
+                fb_user,
+                fb_pass,
+            )
+            if filled:
                 time.sleep(0.3)
-                pass_input.fill(fb_pass)
-                time.sleep(0.3)
-                pass_input.press("Enter")
+                session.press_key("Enter")
                 time.sleep(3.0)
                 return True
     except Exception as e:
@@ -968,36 +953,31 @@ def auto_login_fb() -> bool:
 
 def cmd_login(target_url: Optional[str] = None) -> int:
     url = target_url or "https://www.facebook.com/"
-    client = ChromeAssistantClient()
-    client.ensure_chrome(headless=False)
-    with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(client.cdp_url)
-        context = browser.contexts[0] if browser.contexts else browser.new_context()
-        target_page: Optional[Page] = None
-        for page in context.pages:
-            if "facebook.com" in (page.url or ""):
-                target_page = page
-                break
-        if target_page is None:
-            _create_persistent_cdp_tab(client.cdp_url, url)
-            time.sleep(1.0)
-            for page in context.pages:
-                if "facebook.com" in (page.url or ""):
-                    target_page = page
-                    break
-            if target_page is None:
-                target_page = context.pages[-1]
+    client = ChromeAssistantClient.for_patrol()
+    client.ensure_chrome(headless=False, foreground=True)
+    targets = client.list_targets()
+    target_id: Optional[str] = None
+    for t in targets:
+        if t.get("type") == "page" and "facebook.com" in t.get("url", ""):
+            target_id = t.get("id")
+            break
+    if target_id is None:
+        target_id = client.create_background_target(url, background=False)
+    else:
+        client.activate_target(target_id)
+
+    with client.connect_target(target_id, timeout=30.0) as session:
         try:
-            target_page.bring_to_front()
-            if url != "https://www.facebook.com/" or "facebook.com" not in (target_page.url or ""):
-                target_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            cur_url = session.get_url()
+            if url != "https://www.facebook.com/" or "facebook.com" not in cur_url:
+                session.navigate(url, wait_sec=1.5, timeout=30.0)
         except Exception:
             pass
-        detail = {"title": target_page.title(), "url": target_page.url}
+        detail = {"title": session.get_title(), "url": session.get_url()}
 
     print(json.dumps({
         "status": "OK",
-        "message": "已在 Chrome-Assistant 開啟並置頂 Facebook 分頁，請在 Mac mini 畫面上完成登入（Session 將永久保存）。",
+        "message": f"已在獨立巡檢 Chrome ({client.profile_dir}, port={client.port}, --use-mock-keychain) 開啟並置頂 Facebook 分頁，請在 Mac mini 畫面上完成登入（Session 將永久保存）。",
         "detail": detail
     }, ensure_ascii=False, indent=2))
     return 0
