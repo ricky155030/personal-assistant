@@ -148,7 +148,62 @@ def test_execute_brain_event_sync_proactive_report_to_chat():
     log_args, log_kwargs = mock_log.call_args
     assert log_args[0] == ""
     assert "背景派工已完成" in log_args[1]
+    assert log_kwargs["actions"] == ["engine:omp", "proactive_chat_report (herdr:omp-worker-1)"]
+    assert not any(str(a).startswith("task_report") for a in log_kwargs["actions"])
+    assert app_main._infer_history_source(log_args[0], log_kwargs["actions"]) == "telegram"
+    assert app_main._infer_history_source("", ["task_report (herdr:omp-worker-1)"]) == "background_report"
     assert log_kwargs["metadata"] == {"proactive_report": True}
     assert "task_name" not in log_kwargs["metadata"]
     assert "task_status" not in log_kwargs["metadata"]
     mock_notify.assert_called_once()
+
+
+def test_proactive_chat_report_history_endpoint_not_background_report(tmp_path):
+    from history_store import HistoryStore
+
+    store = HistoryStore(db_path=tmp_path / "history.db")
+    with patch("history_store.get_history_store", return_value=store):
+        proactive_req = app_main.InternalBrainEventRequest(
+            event_type="task_summary",
+            source="herdr:omp-worker-proactive",
+            title="專案 · 主動彙報",
+            worker_output="✅ 任務完成",
+            task_status="ok",
+            exit_code=0,
+            log_to_chat_history=True,
+            report_to_chat=True,
+            notify_app=False,
+        )
+        bg_req = app_main.InternalBrainEventRequest(
+            event_type="task_summary",
+            source="task:bg-1",
+            title="背景巡檢",
+            worker_output="巡檢正常",
+            task_status="ok",
+            exit_code=0,
+            log_to_chat_history=True,
+            report_to_chat=False,
+            notify_app=False,
+        )
+        with patch.object(
+            app_main.brain_router,
+            "send_query",
+            side_effect=[
+                ("🎉 任務已完成，這是主動彙報。", ["engine:omp"], 0.1, 0.2),
+                ("- 背景巡檢正常", ["engine:omp"], 0.1, 0.2),
+            ],
+        ), patch.object(app_main, "_notify_app_unread_reply"):
+            app_main._execute_brain_event_sync(proactive_req)
+            app_main._execute_brain_event_sync(bg_req)
+
+        resp = app_main.chat_history(limit=10, _authorized=True)
+
+    items = resp["history"]
+    assert len(items) == 2
+    proactive_item, bg_item = items[0], items[1]
+    assert proactive_item["source"] != "background_report"
+    assert proactive_item["source"] == "telegram"
+    assert "proactive_chat_report (herdr:omp-worker-proactive)" in proactive_item["actions"]
+    assert not any(str(a).startswith("task_report") for a in proactive_item["actions"])
+    assert bg_item["source"] == "background_report"
+    assert any(str(a).startswith("task_report") for a in bg_item["actions"])

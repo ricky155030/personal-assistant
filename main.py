@@ -1704,10 +1704,11 @@ def _execute_brain_event_sync(payload: InternalBrainEventRequest) -> dict:
                         "task_status": "error" if is_error else "ok",
                         "exit_code": payload.exit_code if payload.exit_code is not None else (1 if is_error else 0),
                     }
+                report_action = f"proactive_chat_report ({payload.source})" if report_to_chat else f"task_report ({payload.source})"
                 memory_manager.log_interaction(
                     history_query,
                     summary_text,
-                    actions=list(actions or []) + [f"task_report ({payload.source})"],
+                    actions=list(actions or []) + [report_action],
                     metadata=history_meta,
                 )
             except Exception as log_ex:
