@@ -1469,7 +1469,7 @@ def _infer_history_source(raw_query: str, actions: Optional[List[str]] = None) -
         str(a).startswith("memory_distill") for a in (actions or [])
     ):
         return "memory_distill"
-    if raw_query.startswith("[背景任務 · ") or any(
+    if raw_query.startswith(("[背景任務 · ", "[系統內部事件")) or any(
         str(a).startswith(("task_report", "task_manager", "herdr_coordinator")) for a in (actions or [])
     ):
         return "background_report"
@@ -1497,7 +1497,7 @@ def chat_history(
     entries = []
     for item in raw_items:
         raw_q = item.get("query", "") or ""
-        clean_q = "" if raw_q.startswith(("[背景任務 · ", "[系統排程] ")) else _clean_history_query(raw_q)
+        clean_q = "" if raw_q.startswith(("[背景任務 · ", "[系統排程] ", "[系統內部事件")) else _clean_history_query(raw_q)
         meta_obj = item.get("metadata")
         qr_list = (meta_obj.get("quick_replies") if isinstance(meta_obj, dict) else None) or item.get("quick_replies") or []
         entries.append({
@@ -1585,6 +1585,166 @@ class InternalMemorySyncRequest(BaseModel):
     exit_code: Optional[int] = None
 
 
+class InternalBrainEventRequest(BaseModel):
+    event_type: str = "task_summary"  # "herdr_review" | "task_summary"
+    source: str = "system"
+    title: str = ""
+    task_prompt: str = ""
+    criteria: str = ""
+    worker_output: str = ""
+    git_evidence: str = ""
+    tool_calls: List[str] = []
+    retries_used: int = 0
+    max_retries: int = 3
+    task_status: str = "ok"
+    exit_code: Optional[int] = None
+    log_to_chat_history: bool = True
+    report_to_chat: bool = False
+    notify_app: bool = False
+    timeout_sec: float = 600.0
+
+
+def _parse_brain_review_json(raw_text: str, fallback_summary: str) -> dict:
+    text = (raw_text or "").strip()
+    m = re.search(r"\{[\s\S]*\}", text)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict):
+                verdict = str(parsed.get("verdict", "PASS")).strip().upper()
+                if verdict not in {"PASS", "REJECT"}:
+                    verdict = "PASS"
+                summary = str(parsed.get("summary") or "").strip() or fallback_summary
+                feedback = str(parsed.get("feedback") or "").strip()
+                return {"verdict": verdict, "summary": summary, "feedback": feedback}
+        except Exception:
+            pass
+    return {"verdict": "PASS", "summary": text[:600] or fallback_summary, "feedback": ""}
+
+
+def _execute_brain_event_sync(payload: InternalBrainEventRequest) -> dict:
+    """透過 _TURN_QUEUE 排隊喚醒當前活躍主大腦（brain_router），帶著完整對話上下文進行有狀態審核或背景結果統整。"""
+    event_type = (payload.event_type or "task_summary").strip().lower()
+    title = (payload.title or payload.source or "背景任務").strip()
+    queue_label = f"[背景任務 · {title}]"
+    cancel_ev = _threading.Event()
+    turn_id, is_active_now, _ = _TURN_QUEUE.enqueue_or_activate(
+        queue_label,
+        cancel_ev,
+        level="med",
+        client="system-event",
+    )
+
+    try:
+        if not is_active_now:
+            activated = _TURN_QUEUE.wait_until_active_or_cancelled(turn_id, cancel_ev)
+            if not activated:
+                return {"status": "cancelled", "handled_by_brain": False, "reason": "cancelled"}
+
+        if event_type == "herdr_review":
+            criteria_text = (payload.criteria or "").strip() or "確認核心需求已完成、無未修復錯誤且有實際驗證結果。"
+            tools_text = ", ".join((payload.tool_calls or [])[-12:]) or "無紀錄"
+            prompt = (
+                f"[系統內部事件 · Herdr 派工完工驗收（來源：{payload.source}，目前重修次數：{payload.retries_used}/{payload.max_retries}）]\n"
+                "你是主對話大腦，請結合我們先前的任務脈絡與以下工人實際交付證據，進行務實品管驗收（勿呼叫任何工具，若核心需求已達成且驗證通過即判 PASS，勿吹毛求疵）：\n\n"
+                f"【任務對象】{title}\n"
+                f"【原始交辦需求】\n{(payload.task_prompt or '')[:1500]}\n\n"
+                f"【驗收標準】\n{criteria_text[:600]}\n\n"
+                f"【工人呼叫工具】{tools_text}\n\n"
+                f"【工人回報內容】\n{(payload.worker_output or '')[:2200]}\n\n"
+                + (f"【Git 變更證據】\n{payload.git_evidence[:1000]}\n\n" if payload.git_evidence else "")
+                + "請嚴格輸出合法 JSON（不要加 markdown 圍欄），summary 必須為繁體中文精簡條列摘要（<= 280 字）：\n"
+                '{"verdict": "PASS" 或 "REJECT", '
+                '"summary": "✅ 完成項目\n- 重點 1（25字內）\n- 重點 2（25字內）\n🧪 驗證結果\n- 驗證結論（25字內）", '
+                '"feedback": "若判 REJECT 請寫具體可執行的修改指示；若 PASS 請留空字串"}'
+            )
+            raw_reply, actions, _, _ = brain_router.send_query(prompt, level="med", record_history=False)
+            review_res = _parse_brain_review_json(raw_reply, (payload.worker_output or "任務已完成。")[:300])
+            return {
+                "status": "ok",
+                "handled_by_brain": True,
+                "engine": brain_router.active_engine_id,
+                **review_res,
+            }
+
+        # task_summary: 背景長任務完成後的結果判讀與統整
+        is_error = (payload.task_status or "ok").strip().lower() == "error" or (payload.exit_code not in (0, None))
+        report_to_chat = bool(payload.report_to_chat)
+        if report_to_chat:
+            prompt = (
+                f"[系統內部事件 · 背景派工完工主動彙報（來源：{payload.source}）]\n"
+                "你是主對話大腦，請勿呼叫任何工具。請結合我們先前的任務脈絡與以下背景派工驗收結果，"
+                "以自然流暢的繁體中文結構化條列（直接向主人主動彙報重點、完成項目與驗證結果，語氣親切精煉，適合閱讀與語音聆聽，2~5 點）：\n\n"
+                f"【任務名稱】{title}\n"
+                f"【客觀狀態】{payload.task_status} (exit_code={payload.exit_code})\n"
+                + (f"【原始交辦需求】\n{payload.task_prompt[:800]}\n\n" if payload.task_prompt else "")
+                + f"【驗收與執行摘要】\n{(payload.worker_output or '任務已完成。')[:2200]}"
+            )
+            query_level = "med"
+        else:
+            prompt = (
+                f"[系統內部事件 · 背景作業執行完畢回報（來源：{payload.source}）]\n"
+                "請勿呼叫任何工具。請結合對話上下文與以下執行紀錄，以繁體中文精簡條列（2~4 點，<= 260 字）統整此背景作業做了什麼、最終是否成功、關鍵數據或異常原因，方便主人隨時追問：\n\n"
+                f"【作業名稱】{title}\n"
+                f"【客觀狀態】{payload.task_status} (exit_code={payload.exit_code})\n"
+                + (f"【任務目標】{payload.task_prompt[:600]}\n" if payload.task_prompt else "")
+                + f"【執行輸出與檢核摘要】\n{(payload.worker_output or '無輸出')[:2000]}"
+            )
+            query_level = "low"
+        raw_reply, actions, _, _ = brain_router.send_query(prompt, level=query_level, record_history=False)
+        summary_text = (raw_reply or payload.worker_output or f"背景作業「{title}」已結束。").strip()
+        if payload.log_to_chat_history:
+            try:
+                history_query = "" if report_to_chat else queue_label
+                history_meta = {
+                    "task_name": title,
+                    "task_status": "error" if is_error else "ok",
+                    "exit_code": payload.exit_code if payload.exit_code is not None else (1 if is_error else 0),
+                }
+                if report_to_chat:
+                    history_meta["proactive_report"] = True
+                memory_manager.log_interaction(
+                    history_query,
+                    summary_text,
+                    actions=list(actions or []) + [f"task_report ({payload.source})"],
+                    metadata=history_meta,
+                )
+            except Exception as log_ex:
+                print(f"[BrainEvent] ⚠️ 寫入 history.jsonl 失敗: {log_ex}")
+        if payload.notify_app or report_to_chat:
+            icon = "⚠️" if is_error else ("🎉" if report_to_chat else "📋")
+            notify_title = f"{icon} {title} 完工彙報" if report_to_chat else f"{icon} {title} 結果統整"
+            _notify_app_unread_reply(summary_text, title=notify_title)
+        return {
+            "status": "ok",
+            "handled_by_brain": True,
+            "engine": brain_router.active_engine_id,
+            "summary": summary_text,
+        }
+    except Exception as ex:
+        print(f"[BrainEvent] ⚠️ 主大腦處理系統事件異常: {ex}")
+        return {"status": "error", "handled_by_brain": False, "reason": str(ex)}
+    finally:
+        _TURN_QUEUE.finish_active(turn_id)
+
+
+@app.post("/api/internal/brain-event")
+async def internal_brain_event(
+    payload: InternalBrainEventRequest,
+    _authorized: bool = Depends(verify_token),
+):
+    """統一背景回呼端點：透過 TurnQueue 排隊喚醒主對話大腦，進行有狀態驗收打回或背景結果統整。"""
+    loop = asyncio.get_running_loop()
+    timeout_val = max(5.0, min(float(payload.timeout_sec or 600.0), 900.0))
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, _execute_brain_event_sync, payload),
+            timeout=timeout_val,
+        )
+    except asyncio.TimeoutError:
+        return {"status": "timeout", "handled_by_brain": False, "reason": "brain_event_timeout"}
+
+
 @app.post("/api/internal/memory-sync")
 async def internal_memory_sync(
     payload: InternalMemorySyncRequest,
@@ -1625,7 +1785,6 @@ async def internal_memory_sync(
         )
         return {"status": "queued", "synced": False, "reason": reason, "queued_count": q_len}
     return {"status": "skipped", "synced": False, "reason": reason}
-
 
 class SharedFileItem(BaseModel):
     filename: str

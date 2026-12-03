@@ -27,14 +27,15 @@ from scripts.herdr_coordinator import (
 )
 
 from scripts.herdr_coordinator import _push_pending_action as _REAL_PUSH_PENDING_ACTION
+from scripts.herdr_coordinator import trigger_brain_completion_report as _REAL_TRIGGER_BRAIN_REPORT
 
 
 @pytest.fixture(autouse=True)
 def _isolate_pending_actions():
-    """避免單元測試呼叫本機後端 /api/actions/pending 寫入正式佇列。"""
-    with patch("scripts.herdr_coordinator._push_pending_action"):
+    """避免單元測試呼叫本機後端 /api/actions/pending 或 /api/internal/brain-event。"""
+    with patch("scripts.herdr_coordinator._push_pending_action"), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report"):
         yield
-
 
 def test_inject_coordination_rule():
     prompt = "請重構 database.py 中的連線池模組"
@@ -1228,3 +1229,205 @@ def test_herdr_bubble_title_unifies_with_clean_short_title():
         _build_herdr_bubble_title("Herdr Agent [finlab-pnl-bot-fix]", boilerplate_prompt)
         == "Herdr · 排查並修正每日損益排程通知機器人"
     )
+
+
+def test_review_worker_output_uses_main_brain_and_falls_back():
+    from unittest.mock import patch
+    from scripts.herdr_coordinator import review_worker_output
+
+    turn_data = {
+        "latest_reply": "已完成資料表遷移並通過驗證。",
+        "tool_calls": ["edit", "bash"],
+    }
+
+    with patch(
+        "scripts.herdr_coordinator._review_via_main_brain",
+        return_value={
+            "verdict": "REJECT",
+            "summary": "- 缺少邊界測試",
+            "feedback": "請補上空陣列輸入的單元測試並重新執行 pytest。",
+            "reviewed_by": "main_brain",
+        },
+    ) as mock_brain:
+        res = review_worker_output(
+            task_prompt="實作資料遷移",
+            criteria="需包含完整單元測試",
+            turn_data=turn_data,
+            agent="omp_1",
+            display_title="專案 · 遷移",
+        )
+
+    mock_brain.assert_called_once()
+    assert res["verdict"] == "REJECT"
+    assert "單元測試" in res["feedback"]
+
+    # 當主大腦未就緒或超時時，應優雅降級且不拋出例外
+    with patch("scripts.herdr_coordinator._review_via_main_brain", return_value=None), \
+         patch("scripts.herdr_coordinator.get_agy_bin", return_value=None):
+        fb_res = review_worker_output(
+            task_prompt="實作資料遷移",
+            criteria="需包含完整單元測試",
+            turn_data=turn_data,
+        )
+    assert fb_res["verdict"] == "PASS"
+    assert fb_res["summary"]
+
+
+def test_refine_question_auto_answer_policy_allows_edits_and_arch_choices():
+    import inspect
+    from unittest.mock import patch
+    from scripts.herdr_coordinator import refine_question_for_action_queue
+
+    src = inspect.getsource(refine_question_for_action_queue)
+    assert "檔案修改" in src
+    assert "架構選型" in src
+    assert "方向不明確" in src
+
+    captured_prompts = []
+
+    class _FakeCompleted:
+        def __init__(self, stdout: str):
+            self.stdout = stdout
+
+    def _fake_run(cmd, **kwargs):
+        captured_prompts.append(cmd[-1])
+        return _FakeCompleted(
+            '{"summary": "- 準備寫入日經期貨程式", "question": "- 是否修改 fetcher.py 並跑測試？", '
+            '"options": ["確認修改並測試"], "question_items": [], '
+            '"auto_answer": "請直接修改並執行測試驗證"}'
+        )
+
+    with patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
+         patch("scripts.herdr_coordinator.subprocess.run", side_effect=_fake_run):
+        res = refine_question_for_action_queue("market-ticker", "是否套用 fetcher.py 修改並執行 pytest？")
+
+    assert len(captured_prompts) == 1
+    assert res.get("auto_answer") == "請直接修改並執行測試驗證"
+
+
+def test_trigger_brain_completion_report_posts_expected_payload():
+    import json
+
+    captured = {}
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"status": "ok"}'
+
+    def _fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.headers)
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeResp()
+
+    with patch("scripts.herdr_coordinator._get_assistant_endpoint_config", return_value=(8899, "test-secret")), \
+         patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        ok = _REAL_TRIGGER_BRAIN_REPORT(
+            agent="omp-worker-1",
+            display_title="專案 · 測試任務",
+            task_prompt="實作完工主動彙報",
+            worker_output="✅ 全部測試通過",
+            is_error=False,
+            timeout_sec=12.0,
+            async_fire=False,
+        )
+
+    assert ok is True
+    assert captured["url"].endswith("/api/internal/brain-event") and ":8899/" in captured["url"]
+    assert captured["headers"].get("X-agent-key") == "test-secret"
+    assert captured["body"]["event_type"] == "task_summary"
+    assert captured["body"]["report_to_chat"] is True
+    assert captured["body"]["notify_app"] is True
+    assert captured["body"]["task_prompt"] == "實作完工主動彙報"
+    assert captured["body"]["worker_output"] == "✅ 全部測試通過"
+
+
+def test_trigger_brain_completion_report_handles_backend_offline_gracefully():
+
+    with patch("scripts.herdr_coordinator._get_assistant_endpoint_config", return_value=(8899, "")), \
+         patch("urllib.request.urlopen", side_effect=ConnectionRefusedError("Connection refused")):
+        ok = _REAL_TRIGGER_BRAIN_REPORT(
+            agent="omp-worker-1",
+            display_title="專案 · 離線容錯",
+            task_prompt="測試離線容錯",
+            worker_output="完成",
+            async_fire=False,
+        )
+    assert ok is False
+
+
+def test_finalize_watch_completion_single_and_batch_triggers_brain_report_once(tmp_path):
+    from scripts.herdr_coordinator import _finalize_watch_completion
+
+    with patch("scripts.herdr_coordinator.BASE_DIR", tmp_path), \
+         patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "done", "tool_calls": [], "log_path": ""}), \
+         patch("scripts.herdr_coordinator.extract_completion_summary", return_value="完成摘要"), \
+         patch("scripts.herdr_coordinator.notify_completion"), \
+         patch("scripts.herdr_coordinator.record_task_to_history_and_memory"), \
+         patch("scripts.herdr_coordinator._push_pending_action"), \
+         patch("scripts.herdr_coordinator.send_telegram_alert") as mock_tg, \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report") as mock_report:
+        # 1. 單任務完工 -> 觸發 1 次
+        _finalize_watch_completion(
+            agent="omp-single",
+            visible_text="done",
+            agent_info={"agent": "omp-single", "cwd": str(tmp_path)},
+            name="單任務",
+            task_prompt="執行單一任務",
+            criteria=None,
+            baseline_lines=0,
+            retries_used=0,
+            max_retries=3,
+            auto_review=False,
+            batch_id=None,
+            batch_total=None,
+        )
+        assert mock_report.call_count == 1
+        assert mock_report.call_args.kwargs["agent"] == "omp-single"
+
+        # 2. 多任務批次 (2 件)：第 1 件完成不觸發，第 2 件最後完工才觸發 1 次總彙報
+        mock_report.reset_mock()
+        _finalize_watch_completion(
+            agent="omp-b1",
+            visible_text="done 1",
+            agent_info={"agent": "omp-b1", "cwd": str(tmp_path)},
+            name="子任務1",
+            task_prompt="批次任務第一部分",
+            criteria=None,
+            baseline_lines=0,
+            retries_used=0,
+            max_retries=3,
+            auto_review=False,
+            batch_id="batch-xyz",
+            batch_total=2,
+        )
+        assert mock_report.call_count == 0
+
+        _finalize_watch_completion(
+            agent="omp-b2",
+            visible_text="done 2",
+            agent_info={"agent": "omp-b2", "cwd": str(tmp_path)},
+            name="子任務2",
+            task_prompt="批次任務第二部分",
+            criteria=None,
+            baseline_lines=0,
+            retries_used=0,
+            max_retries=3,
+            auto_review=False,
+            batch_id="batch-xyz",
+            batch_total=2,
+        )
+        assert mock_report.call_count == 1
+        mock_tg.assert_called_once()
+        assert "批次任務 (2/2)" in mock_report.call_args.kwargs["display_title"]
+        assert "子任務1" in mock_report.call_args.kwargs["worker_output"]
+        assert "子任務2" in mock_report.call_args.kwargs["worker_output"]

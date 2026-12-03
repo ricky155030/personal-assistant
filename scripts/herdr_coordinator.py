@@ -1310,7 +1310,7 @@ def refine_question_for_action_queue(
         '"question": "- 核心請示問題（若有多題請簡要列出 Q1、Q2 重點，80字內）", '
         '"options": ["選項 1：具體動作（25字內）", "選項 2：具體動作（25字內）"], '
         '"question_items": [{"id": "Q1", "title": "Q1: 題目標題（25字內）", "options": ["選項 1: 簡明選項（30字內）", "選項 2: 簡明選項（30字內）"]}], '
-        '"auto_answer": "若該提問僅為詢問是否執行標準無害工程驗證（如是否跑 pytest 測試、lint 檢查、格式化），請直接填入簡短肯定回覆代答；若涉及產品方向、功能抉擇、架構選型或有任何外部副作用，必須填寫空字串 \"\""}'
+        '"auto_answer": "預設積極代答放行：只要提問為確認是否執行檔案修改、套用變更、執行指令/測試/編譯/重啟，或屬於技術架構選型與具外部副作用的操作，皆請直接選擇最務實安全的方案並填入簡短肯定執行指令代答；【唯一例外】僅當產品需求方向不明確、存在數個業務做法需由主人拍板時，才將此欄填寫空字串 \"\"（並於 summary 與 options 簡要評估各做法利弊供主人決定）"}'
         "注意：若原始輸出包含多個問題（如 Q1、Q2），必須在 question_items 中逐題完整列出各題與對應選項，不可遺漏任何一題；若僅單一問題，question_items 可為 [] 或單元素陣列；嚴禁編造未出現的選項。\n\n"
         f"【終端原始內容】\n{raw_clean[-2500:]}"
     )
@@ -1575,6 +1575,7 @@ def collect_workspace_evidence(cwd: Optional[str]) -> str:
 
 
 REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_REVIEW_TIMEOUT", "35.0"))
+MAIN_BRAIN_REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_MAIN_BRAIN_TIMEOUT", "600.0"))
 
 _OBJECTIVE_FAIL_RE = re.compile(
     r"(Traceback \(most recent call last\)|\bBUILD FAILED\b|\bAssertionError\b|\d+\s+failed\b|EXIT CODE:\s*[1-9])",
@@ -1596,19 +1597,85 @@ def _objective_review_precheck(worker_reply: str) -> Optional[str]:
     return None
 
 
+def _review_via_main_brain(
+    agent: str,
+    display_title: str,
+    task_prompt: str,
+    criteria_block: str,
+    worker_reply: str,
+    tool_calls: List[str],
+    git_evidence: str = "",
+    retries_used: int = 0,
+    max_retries: int = 3,
+) -> Optional[Dict[str, Any]]:
+    """喚醒主對話大腦（透過 /api/internal/brain-event）進行有狀態品管驗收與打回決策。"""
+    import urllib.request
+
+    port, api_key = _get_assistant_endpoint_config()
+    url = f"http://127.0.0.1:{port}/api/internal/brain-event"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["X-Agent-Key"] = api_key
+    timeout_sec = max(15.0, MAIN_BRAIN_REVIEW_TIMEOUT_SECONDS)
+    payload = {
+        "event_type": "herdr_review",
+        "source": f"herdr:{agent}" if agent else "herdr:coordinator",
+        "title": display_title or agent or "Herdr 派工任務",
+        "task_prompt": task_prompt,
+        "criteria": criteria_block,
+        "worker_output": worker_reply,
+        "git_evidence": git_evidence,
+        "tool_calls": tool_calls[-12:],
+        "retries_used": retries_used,
+        "max_retries": max_retries,
+        "timeout_sec": timeout_sec,
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec + 5.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if isinstance(body, dict) and body.get("handled_by_brain"):
+            verdict = str(body.get("verdict", "PASS")).strip().upper()
+            if verdict not in {"PASS", "REJECT"}:
+                verdict = "PASS"
+            return {
+                "verdict": verdict,
+                "summary": str(body.get("summary") or "").strip(),
+                "feedback": str(body.get("feedback") or "").strip(),
+                "reviewed_by": "main_brain",
+            }
+    except Exception as e:
+        print(f"[HerdrCoordinator] ℹ️ 主大腦有狀態驗收略過，降級無狀態評審: {e}", file=sys.stderr)
+    return None
+
+
 def review_worker_output(
     task_prompt: str,
     criteria: Optional[str],
     turn_data: Dict[str, Any],
     git_evidence: str = "",
     fallback_summary: str = "",
+    agent: str = "",
+    display_title: str = "",
+    retries_used: int = 0,
+    max_retries: int = 3,
+    use_main_brain: bool = True,
 ) -> Dict[str, Any]:
     """
-    客觀檢核優先 + 輕量無狀態 `agy -p` 品管驗收（快速超時降級，避免反覆卡死）：
+    三層品管驗收管線：
+    1. 客觀檢核優先（未修復 Traceback / BUILD FAILED / AssertionError / N failed 直接打回）
+    2. 有狀態主大腦驗收（透過 /api/internal/brain-event 喚醒主對話大腦審核，保留完整上下文）
+    3. 無狀態 `agy -p` 輕量快檢（主大腦離線或逾時時自動降級）
     回傳 {"verdict": "PASS"|"REJECT", "feedback": str, "summary": str}
     """
     worker_reply = (turn_data.get("latest_reply") or fallback_summary or "").strip()
-    tool_list = ", ".join((turn_data.get("tool_calls") or [])[-12:]) or "無紀錄"
+    raw_tools = [str(t) for t in (turn_data.get("tool_calls") or []) if str(t).strip()]
+    tool_list = ", ".join(raw_tools[-12:]) or "無紀錄"
     criteria_block = criteria.strip() if criteria else "確認任務需求已完成、無明顯錯誤且有實際驗證結果。"
 
     obj_err = _objective_review_precheck(worker_reply)
@@ -1618,6 +1685,25 @@ def review_worker_output(
             "summary": worker_reply[:1200] or "任務尚未通過客觀檢核。",
             "feedback": obj_err,
         }
+
+    fallback_bullet_summary = _compact_bullet_fallback(worker_reply, max_chars=300) or "- 任務已完成。"
+
+    if use_main_brain:
+        brain_review = _review_via_main_brain(
+            agent=agent,
+            display_title=display_title,
+            task_prompt=task_prompt,
+            criteria_block=criteria_block,
+            worker_reply=worker_reply,
+            tool_calls=raw_tools,
+            git_evidence=git_evidence,
+            retries_used=retries_used,
+            max_retries=max_retries,
+        )
+        if brain_review:
+            if not brain_review.get("summary"):
+                brain_review["summary"] = fallback_bullet_summary
+            return brain_review
 
     review_prompt = (
         "你是務實的技術品管審查員。請快速判斷工程 Agent 是否已完成核心需求（若已實作且有驗證通過證據即判 PASS，勿吹毛求疵）：\n\n"
@@ -1632,7 +1718,6 @@ def review_worker_output(
         '"feedback": "若 REJECT 給具體簡短修正指示；若 PASS 留空"}'
     )
 
-    fallback_bullet_summary = _compact_bullet_fallback(worker_reply, max_chars=300) or "- 任務已完成。"
     agy_bin = get_agy_bin()
     if not agy_bin:
         return {
@@ -1671,7 +1756,6 @@ def review_worker_output(
         "summary": fallback_bullet_summary,
         "feedback": "",
     }
-
 
 def _build_herdr_bubble_title(display_title: str, task_prompt: str) -> str:
     """產出折疊氣泡標頭的精簡任務說明文字（統一使用乾淨短標題，並過濾前置規範模板）。"""
@@ -2018,6 +2102,61 @@ def _extract_live_progress(
         "elapsed_seconds": max(0, int(elapsed_seconds)),
     }
 
+def trigger_brain_completion_report(
+    agent: str,
+    display_title: str,
+    task_prompt: str,
+    worker_output: str,
+    is_error: bool = False,
+    timeout_sec: float = 15.0,
+    async_fire: bool = True,
+) -> bool:
+    """背景派工完工通過品管驗收後，非阻塞呼叫 /api/internal/brain-event 排隊喚醒主對話大腦並主動向主視窗重整彙報。"""
+    import threading
+    import urllib.request
+
+    port, api_key = _get_assistant_endpoint_config()
+    url = f"http://127.0.0.1:{port}/api/internal/brain-event"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["X-Agent-Key"] = api_key
+
+    payload = {
+        "event_type": "task_summary",
+        "source": f"herdr:{agent}" if agent else "herdr:coordinator",
+        "title": display_title or agent or "Herdr 派工任務",
+        "task_prompt": (task_prompt or "")[:1500],
+        "worker_output": (worker_output or "")[:2500],
+        "task_status": "error" if is_error else "ok",
+        "exit_code": 1 if is_error else 0,
+        "log_to_chat_history": True,
+        "report_to_chat": True,
+        "notify_app": True,
+        "timeout_sec": max(15.0, MAIN_BRAIN_REVIEW_TIMEOUT_SECONDS),
+    }
+
+    def _post_event() -> bool:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                resp.read()
+            return True
+        except Exception as e:
+            print(f"[HerdrCoordinator] ℹ️ 喚醒主大腦主動彙報略過: {e}", file=sys.stderr)
+            return False
+
+    if async_fire:
+        t = threading.Thread(target=_post_event, name=f"herdr-brain-report-{agent or 'task'}", daemon=False)
+        t.start()
+        return True
+    return _post_event()
+
+
 
 def _finalize_watch_completion(
     agent: str,
@@ -2056,6 +2195,10 @@ def _finalize_watch_completion(
             turn_data=turn_data,
             git_evidence=git_evidence,
             fallback_summary=raw_summary,
+            agent=agent,
+            display_title=display_title,
+            retries_used=retries_used,
+            max_retries=max_retries,
         )
         verdict = review.get("verdict", "PASS")
         reviewed_summary = review.get("summary") or _compact_bullet_fallback(raw_summary, max_chars=300)
@@ -2122,6 +2265,7 @@ def _finalize_watch_completion(
             context_tokens=ctx_meta["context_tokens"],
         )
     notify_completion(agent, final_text, name=name, agent_info=agent_info)
+    is_task_error = final_text.lstrip().startswith("⚠️")
     if task_prompt:
         record_task_to_history_and_memory(
             agent=agent,
@@ -2129,7 +2273,7 @@ def _finalize_watch_completion(
             task_prompt=task_prompt,
             summary=final_text,
             log_path=turn_data.get("log_path", ""),
-            is_error=final_text.lstrip().startswith("⚠️"),
+            is_error=is_task_error,
         )
     if batch_id:
         batch_entry = update_batch_progress(
@@ -2146,7 +2290,26 @@ def _finalize_watch_completion(
             if done_cnt >= total_cnt:
                 lines = [f"• <b>{html.escape(t.get('title', k))}</b>：{html.escape(t.get('summary', '')[:120])}" for k, t in batch_entry["tasks"].items()]
                 send_telegram_alert(f"🏁 <b>批次任務 {done_cnt}/{total_cnt} 全部驗收完成</b>\n\n" + "\n".join(lines))
-
+                if task_prompt:
+                    batch_digest = "\n".join(
+                        f"- {t.get('title', k)}：{t.get('summary', '')[:240]}"
+                        for k, t in batch_entry["tasks"].items()
+                    )
+                    trigger_brain_completion_report(
+                        agent=agent,
+                        display_title=f"批次任務 ({done_cnt}/{total_cnt})",
+                        task_prompt=task_prompt,
+                        worker_output=batch_digest,
+                        is_error=any(str(t.get("summary", "")).lstrip().startswith("⚠️") for t in batch_entry["tasks"].values()),
+                    )
+    elif task_prompt:
+        trigger_brain_completion_report(
+            agent=agent,
+            display_title=display_title,
+            task_prompt=task_prompt,
+            worker_output=final_text,
+            is_error=is_task_error,
+        )
     return {
         "action": "done",
         "result": {
