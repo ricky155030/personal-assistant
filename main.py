@@ -1696,13 +1696,14 @@ def _execute_brain_event_sync(payload: InternalBrainEventRequest) -> dict:
         if payload.log_to_chat_history:
             try:
                 history_query = "" if report_to_chat else queue_label
-                history_meta = {
-                    "task_name": title,
-                    "task_status": "error" if is_error else "ok",
-                    "exit_code": payload.exit_code if payload.exit_code is not None else (1 if is_error else 0),
-                }
                 if report_to_chat:
-                    history_meta["proactive_report"] = True
+                    history_meta = {"proactive_report": True}
+                else:
+                    history_meta = {
+                        "task_name": title,
+                        "task_status": "error" if is_error else "ok",
+                        "exit_code": payload.exit_code if payload.exit_code is not None else (1 if is_error else 0),
+                    }
                 memory_manager.log_interaction(
                     history_query,
                     summary_text,

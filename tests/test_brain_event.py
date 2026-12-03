@@ -57,6 +57,9 @@ def test_execute_brain_event_sync_review_and_summary():
     assert s_res["status"] == "ok"
     assert s_res["handled_by_brain"] is True
     mock_log.assert_called_once()
+    _, std_log_kwargs = mock_log.call_args
+    assert std_log_kwargs["metadata"]["task_name"] == "CI 監控"
+    assert std_log_kwargs["metadata"]["task_status"] == "ok"
     mock_notify.assert_called_once()
 
 
@@ -145,6 +148,7 @@ def test_execute_brain_event_sync_proactive_report_to_chat():
     log_args, log_kwargs = mock_log.call_args
     assert log_args[0] == ""
     assert "背景派工已完成" in log_args[1]
-    assert log_kwargs["metadata"]["proactive_report"] is True
-    assert log_kwargs["metadata"]["task_status"] == "ok"
+    assert log_kwargs["metadata"] == {"proactive_report": True}
+    assert "task_name" not in log_kwargs["metadata"]
+    assert "task_status" not in log_kwargs["metadata"]
     mock_notify.assert_called_once()

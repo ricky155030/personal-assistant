@@ -1372,11 +1372,11 @@ def test_finalize_watch_completion_single_and_batch_triggers_brain_report_once(t
          patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "done", "tool_calls": [], "log_path": ""}), \
          patch("scripts.herdr_coordinator.extract_completion_summary", return_value="完成摘要"), \
          patch("scripts.herdr_coordinator.notify_completion"), \
-         patch("scripts.herdr_coordinator.record_task_to_history_and_memory"), \
-         patch("scripts.herdr_coordinator._push_pending_action"), \
+         patch("scripts.herdr_coordinator.record_task_to_history_and_memory") as mock_record, \
+         patch("scripts.herdr_coordinator._push_pending_action") as mock_push, \
          patch("scripts.herdr_coordinator.send_telegram_alert") as mock_tg, \
          patch("scripts.herdr_coordinator.trigger_brain_completion_report") as mock_report:
-        # 1. 單任務完工 -> 觸發 1 次
+        # 1. 單任務完工 -> 觸發 1 次主動彙報，且不重複寫入背景回報卡片 (log_to_chat_history=False)
         _finalize_watch_completion(
             agent="omp-single",
             visible_text="done",
@@ -1393,9 +1393,12 @@ def test_finalize_watch_completion_single_and_batch_triggers_brain_report_once(t
         )
         assert mock_report.call_count == 1
         assert mock_report.call_args.kwargs["agent"] == "omp-single"
-
+        mock_push.assert_called_once()
+        mock_record.assert_called_once()
+        assert mock_record.call_args.kwargs["log_to_chat_history"] is False
         # 2. 多任務批次 (2 件)：第 1 件完成不觸發，第 2 件最後完工才觸發 1 次總彙報
         mock_report.reset_mock()
+        mock_record.reset_mock()
         _finalize_watch_completion(
             agent="omp-b1",
             visible_text="done 1",
@@ -1411,7 +1414,9 @@ def test_finalize_watch_completion_single_and_batch_triggers_brain_report_once(t
             batch_total=2,
         )
         assert mock_report.call_count == 0
+        assert mock_record.call_args.kwargs["log_to_chat_history"] is True
 
+        mock_record.reset_mock()
         _finalize_watch_completion(
             agent="omp-b2",
             visible_text="done 2",
@@ -1427,6 +1432,7 @@ def test_finalize_watch_completion_single_and_batch_triggers_brain_report_once(t
             batch_total=2,
         )
         assert mock_report.call_count == 1
+        assert mock_record.call_args.kwargs["log_to_chat_history"] is False
         mock_tg.assert_called_once()
         assert "批次任務 (2/2)" in mock_report.call_args.kwargs["display_title"]
         assert "子任務1" in mock_report.call_args.kwargs["worker_output"]

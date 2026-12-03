@@ -2266,15 +2266,8 @@ def _finalize_watch_completion(
         )
     notify_completion(agent, final_text, name=name, agent_info=agent_info)
     is_task_error = final_text.lstrip().startswith("⚠️")
-    if task_prompt:
-        record_task_to_history_and_memory(
-            agent=agent,
-            display_title=display_title,
-            task_prompt=task_prompt,
-            summary=final_text,
-            log_path=turn_data.get("log_path", ""),
-            is_error=is_task_error,
-        )
+    batch_entry: Optional[Dict[str, Any]] = None
+    batch_all_done = False
     if batch_id:
         batch_entry = update_batch_progress(
             batch_id=batch_id,
@@ -2287,22 +2280,36 @@ def _finalize_watch_completion(
         if batch_entry and batch_entry.get("total", 0) > 0:
             done_cnt = len(batch_entry.get("tasks", {}))
             total_cnt = batch_entry["total"]
-            if done_cnt >= total_cnt:
-                lines = [f"• <b>{html.escape(t.get('title', k))}</b>：{html.escape(t.get('summary', '')[:120])}" for k, t in batch_entry["tasks"].items()]
-                send_telegram_alert(f"🏁 <b>批次任務 {done_cnt}/{total_cnt} 全部驗收完成</b>\n\n" + "\n".join(lines))
-                if task_prompt:
-                    batch_digest = "\n".join(
-                        f"- {t.get('title', k)}：{t.get('summary', '')[:240]}"
-                        for k, t in batch_entry["tasks"].items()
-                    )
-                    trigger_brain_completion_report(
-                        agent=agent,
-                        display_title=f"批次任務 ({done_cnt}/{total_cnt})",
-                        task_prompt=task_prompt,
-                        worker_output=batch_digest,
-                        is_error=any(str(t.get("summary", "")).lstrip().startswith("⚠️") for t in batch_entry["tasks"].values()),
-                    )
-    elif task_prompt:
+            batch_all_done = done_cnt >= total_cnt
+    will_trigger_brain_report = bool(task_prompt) and (not batch_id or batch_all_done)
+    if task_prompt:
+        record_task_to_history_and_memory(
+            agent=agent,
+            display_title=display_title,
+            task_prompt=task_prompt,
+            summary=final_text,
+            log_path=turn_data.get("log_path", ""),
+            log_to_chat_history=not will_trigger_brain_report,
+            is_error=is_task_error,
+        )
+    if batch_entry and batch_all_done:
+        done_cnt = len(batch_entry.get("tasks", {}))
+        total_cnt = batch_entry["total"]
+        lines = [f"• <b>{html.escape(t.get('title', k))}</b>：{html.escape(t.get('summary', '')[:120])}" for k, t in batch_entry["tasks"].items()]
+        send_telegram_alert(f"🏁 <b>批次任務 {done_cnt}/{total_cnt} 全部驗收完成</b>\n\n" + "\n".join(lines))
+        if task_prompt:
+            batch_digest = "\n".join(
+                f"- {t.get('title', k)}：{t.get('summary', '')[:240]}"
+                for k, t in batch_entry["tasks"].items()
+            )
+            trigger_brain_completion_report(
+                agent=agent,
+                display_title=f"批次任務 ({done_cnt}/{total_cnt})",
+                task_prompt=task_prompt,
+                worker_output=batch_digest,
+                is_error=any(str(t.get("summary", "")).lstrip().startswith("⚠️") for t in batch_entry["tasks"].values()),
+            )
+    elif not batch_id and task_prompt:
         trigger_brain_completion_report(
             agent=agent,
             display_title=display_title,
