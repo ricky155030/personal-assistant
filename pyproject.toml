@@ -23,4 +23,5 @@ dependencies = [
     "urllib3>=2.8.0",
     "uvicorn>=0.30.0",
     "uvloop>=0.21.0; sys_platform != 'win32'",
+    "websocket-client>=1.8.0",
 ]

@@ -52,8 +52,7 @@ ensure_venv()
 try:
     import websocket
 except ImportError:
-    print("請使用虛擬環境中的 Python 執行並確認已安裝 websocket-client：.venv/bin/python", file=sys.stderr)
-    sys.exit(1)
+    websocket = None
 
 
 def detect_chrome_bin() -> str:
