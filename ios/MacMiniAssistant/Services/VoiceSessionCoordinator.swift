@@ -1304,37 +1304,35 @@ public final class VoiceSessionCoordinator: ObservableObject {
             self.unreadCount = effectiveUnread
             self.firstUnreadMessageId = firstId
             self.highestUnreadTurnId = maxUnreadId
-            self.scheduleAutoMarkReadIfForeground()
+        } else {
+            self.unreadCount = 0
+            self.firstUnreadMessageId = nil
+            self.highestUnreadTurnId = nil
         }
         saveUnifiedTimeline()
     }
 
     public func scheduleAutoMarkReadIfForeground() {
-        guard unreadCount > 0 else { return }
-        guard UIApplication.shared.applicationState == .active else { return }
+        // 已取消進前景 2.5 秒自動已讀：必須由使用者實際滑到底部看到 bottom_anchor 才標記已讀
         autoMarkReadTask?.cancel()
-        let targetTurnId = highestUnreadTurnId
-        autoMarkReadTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard !Task.isCancelled, let self = self else { return }
-            guard UIApplication.shared.applicationState == .active else { return }
-            await self.apiClient.markHistoryRead(maxTurnId: targetTurnId)
-        }
+        autoMarkReadTask = nil
     }
-
-    public func acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: Bool = false) {
+    public func acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: Bool = true) {
         autoMarkReadTask?.cancel()
+        autoMarkReadTask = nil
         let targetTurnId = highestUnreadTurnId
+        self.unreadCount = 0
+        self.highestUnreadTurnId = nil
         if clearVisualDivider {
-            self.unreadCount = 0
             self.firstUnreadMessageId = nil
-            self.highestUnreadTurnId = nil
-            for idx in messages.indices where messages[idx].isUnread {
-                messages[idx].isUnread = false
-            }
+        }
+        var clearedAny = false
+        for idx in messages.indices where messages[idx].isUnread {
+            messages[idx].isUnread = false
+            clearedAny = true
+        }
+        if clearedAny || clearVisualDivider {
             saveUnifiedTimeline()
-        } else {
-            self.unreadCount = 0
         }
         Task {
             await self.apiClient.markHistoryRead(maxTurnId: targetTurnId)
@@ -1531,7 +1529,6 @@ public final class VoiceSessionCoordinator: ObservableObject {
             if let maxId = newlyDetectedMaxId {
                 self.highestUnreadTurnId = max(self.highestUnreadTurnId ?? maxId, maxId)
             }
-            self.scheduleAutoMarkReadIfForeground()
         }
 
         if changed {

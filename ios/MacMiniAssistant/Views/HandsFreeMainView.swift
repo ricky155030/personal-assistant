@@ -1436,7 +1436,7 @@ struct HandsFreeMainView: View {
                                 userScrolledUp = false
                                 hasUnseenUpdates = false
                                 if coordinator.unreadCount > 0 {
-                                    coordinator.acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: false)
+                                    coordinator.acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: true)
                                 }
                             }
                             .onDisappear {
@@ -1553,7 +1553,6 @@ struct HandsFreeMainView: View {
                 Button(action: {
                     haptic.impactOccurred()
                     let targetToScroll = targetId
-                    coordinator.acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: false)
                     isAtBottom = false
                     userScrolledUp = true
                     lastUserScrollUpGestureAt = Date()
@@ -1590,20 +1589,35 @@ struct HandsFreeMainView: View {
         }
         .onAppear {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    userScrolledUp = false
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    if !userScrolledUp {
+                    if coordinator.unreadCount > 0, let firstUnreadId = coordinator.firstUnreadMessageId {
+                        scrollToFirstUnread(proxy: proxy, targetId: firstUnreadId, animated: false)
+                    } else {
+                        userScrolledUp = false
                         scrollToBottom(proxy: proxy, animated: false)
                     }
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    if coordinator.unreadCount > 0, let firstUnreadId = coordinator.firstUnreadMessageId {
+                        scrollToFirstUnread(proxy: proxy, targetId: firstUnreadId, animated: false)
+                    } else if !userScrolledUp {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                }
+            }
+            .onChange(of: coordinator.firstUnreadMessageId) { _, newFirstUnreadId in
+                if coordinator.unreadCount > 0, let targetId = newFirstUnreadId {
+                    scrollToFirstUnread(proxy: proxy, targetId: targetId, animated: false)
+                }
+            }
             .onChange(of: coordinator.messages.count) { _, _ in
-                // 使用者送出新訊息、或是新回覆氣泡跳出（且使用者並非剛在 4 秒內手動上滑）時，強制自動置底並恢復跟隨
                 let isNewUserTurn = coordinator.messages.last?.role == .user
+                if !isNewUserTurn && coordinator.unreadCount > 0, let firstUnreadId = coordinator.firstUnreadMessageId {
+                    scrollToFirstUnread(proxy: proxy, targetId: firstUnreadId, animated: false)
+                    return
+                }
+                // 使用者送出新訊息、或是新回覆氣泡跳出（且使用者並非剛在 4 秒內手動上滑）時，強制自動置底並恢復跟隨
                 let isActivelyReadingHistory = userScrolledUp && (isDraggingBottom || Date().timeIntervalSince(lastUserScrollUpGestureAt) < 4.0)
                 if isNewUserTurn || !isActivelyReadingHistory {
                     userScrolledUp = false
@@ -1721,6 +1735,25 @@ struct HandsFreeMainView: View {
                 .frame(height: 1)
         }
         .padding(.vertical, 4)
+    }
+
+    /// 定位至第一則未讀訊息頂端：先鎖定目標訊息以觸發 LazyVStack 實體化，再微調對齊 unread_divider，
+    /// 並標記 userScrolledUp = true 避免其他監聽器將畫面搶回底部。
+    private func scrollToFirstUnread(proxy: ScrollViewProxy, targetId: UUID, animated: Bool) {
+        isAtBottom = false
+        userScrolledUp = true
+        lastUserScrollUpGestureAt = Date()
+        if animated {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(targetId, anchor: .top)
+            }
+        } else {
+            proxy.scrollTo(targetId, anchor: .top)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            guard coordinator.unreadCount > 0, coordinator.firstUnreadMessageId == targetId else { return }
+            proxy.scrollTo("unread_divider", anchor: .top)
+        }
     }
 
     /// 置底：若原本不在底部（LazyVStack 底部氣泡尚未實體化），先定位最後一則訊息再沉降至 bottom_anchor，
@@ -3792,16 +3825,13 @@ struct GeminiMessageRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, (message.isReportCard || message.isUnread) ? 14 : 0)
-            .padding(.vertical, (message.isReportCard || message.isUnread) ? 12 : 0)
+            .padding(.horizontal, message.isReportCard ? 14 : 0)
+            .padding(.vertical, message.isReportCard ? 12 : 0)
             .background(
                 Group {
                     if message.isReportCard {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(reportCardFill)
-                    } else if message.isUnread {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.cyan.opacity(0.06))
                     }
                 }
             )
@@ -3810,9 +3840,6 @@ struct GeminiMessageRow: View {
                     if message.isReportCard {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .stroke(message.isUnread ? Color.cyan.opacity(0.55) : reportCardStroke, lineWidth: message.isUnread ? 1.2 : 1)
-                    } else if message.isUnread {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.cyan.opacity(0.32), lineWidth: 1)
                     }
                 }
             )
