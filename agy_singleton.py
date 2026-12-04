@@ -224,29 +224,42 @@ def extract_quick_replies(reply_text: str, user_query: str = "") -> List[str]:
         return []
 
     agy_bin = getattr(settings, "AGY_BIN", "") or "agy"
+    model_name = getattr(settings, "AGY_MODEL_LOW", "gemini-4-hydrogen-low") or "gemini-4-hydrogen-low"
+    safe_cwd = "/tmp" if Path("/tmp").is_dir() else str(settings.BASE_DIR)
     query_ctx = (user_query or "").strip()[:300]
     reply_ctx = text[:1200]
     prompt = (
         "你是行動裝置快速回覆按鈕生成器。請根據以下對話判斷「助理回覆」是否真的在向主人提出選擇題、反問缺漏參數或請求確認執行。\n"
         "判斷規則：\n"
-        "1. 若只是單純陳述事實、教學、或禮貌性結尾問句（例如「還有什麼需要幫忙的嗎？」「這樣清楚嗎？」），請回傳空陣列 {\"options\": []}。\n"
-        "2. 只有當助理真的在等主人挑選分店、時間、方案、規格，或確認是否執行時，才生成 2 到 4 個主人會直接點擊送出的簡短自然口語選項（每個 2~14 字）。\n"
-        "3. 若為明確的是非/執行確認，可回傳例如 [\"好，請執行\", \"先不用\"]。\n"
+        "1. 純禮貌結尾（例如「還有什麼需要幫忙的嗎？」「這樣清楚嗎？」「有需要再跟我說」），一律回傳空陣列 {\"options\": []}。\n"
+        "2. 行動執行徵詢（例如「需要我順手……嗎？」「要幫你……嗎？」「要我現在……嗎？」「是否執行……？」），回傳 [\"好，請執行\", \"先不用\"]。\n"
+        "3. 當助理在等主人挑選分店、時間、方案或規格時，生成 2 到 4 個主人會直接點擊送出的簡短自然口語選項（每個 2~14 字）。\n"
         "4. 嚴禁把一般說明條列或專有名詞硬湊成選項；只輸出合法 JSON，格式為 {\"options\": [...]}。\n\n"
         f"主人提問：{query_ctx or '(未提供)'}\n"
         f"助理回覆：{reply_ctx}\n"
     )
+
+    def _fallback_action_confirm() -> List[str]:
+        tail = text[-120:]
+        action_cues = ("需要我", "要幫你", "要幫您", "要我", "是否執行", "要不要", "順手幫", "替你", "替您")
+        if any(cue in tail for cue in action_cues):
+            return ["好，請執行", "先不用"]
+        return []
+
     try:
         res = subprocess.run(
-            [agy_bin, "-p", prompt, "--model", "gemini-3.8-flash-low"],
+            [agy_bin, "-p", prompt, "--model", model_name, "--disable-slash-commands"],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
-            timeout=8,
-            cwd=str(settings.BASE_DIR),
+            timeout=15,
+            cwd=safe_cwd,
         )
         if res.returncode == 0 and res.stdout.strip():
             return _parse_quick_replies_json(res.stdout.strip())
+    except subprocess.TimeoutExpired as e:
+        print(f"[QuickReplies] ⚠️ LLM 語意判斷超時: {e}")
+        return _fallback_action_confirm()
     except Exception as e:
         print(f"[QuickReplies] ⚠️ LLM 語意判斷略過: {e}")
     return []

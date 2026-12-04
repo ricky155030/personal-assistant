@@ -17,10 +17,18 @@ def test_extract_quick_replies_uses_llm_semantic_options(monkeypatch):
     fake_res.stdout = '```json\n{"options": ["屋馬文心店", "屋馬崇德店", "屋馬文心店", "好"]}\n```'
     mock_run = MagicMock(return_value=fake_res)
     monkeypatch.setattr(agy_singleton.subprocess, "run", mock_run)
+    monkeypatch.setattr(agy_singleton.settings, "AGY_MODEL_LOW", "gemini-4-hydrogen-low", raising=False)
 
     opts = agy_singleton.extract_quick_replies("請問您想訂哪一間分店？", user_query="幫我訂屋馬")
     assert opts == ["屋馬文心店", "屋馬崇德店"]
     mock_run.assert_called_once()
+    args, kwargs = mock_run.call_args
+    cmd = args[0]
+    assert "--model" in cmd
+    assert cmd[cmd.index("--model") + 1] == "gemini-4-hydrogen-low"
+    assert "--disable-slash-commands" in cmd
+    assert kwargs["timeout"] == 15
+    assert kwargs["cwd"] == "/tmp"
 
 
 def test_extract_quick_replies_returns_empty_when_llm_declines(monkeypatch):
@@ -33,12 +41,23 @@ def test_extract_quick_replies_returns_empty_when_llm_declines(monkeypatch):
     assert opts == []
 
 
-def test_extract_quick_replies_handles_timeout_gracefully(monkeypatch):
+def test_extract_quick_replies_timeout_polite_ending_returns_empty(monkeypatch):
     monkeypatch.setattr(
         agy_singleton.subprocess,
         "run",
-        MagicMock(side_effect=agy_singleton.subprocess.TimeoutExpired(cmd="agy", timeout=8)),
+        MagicMock(side_effect=agy_singleton.subprocess.TimeoutExpired(cmd="agy", timeout=15)),
+    )
+
+    opts = agy_singleton.extract_quick_replies("以上是設定步驟，這樣清楚嗎？")
+    assert opts == []
+
+
+def test_extract_quick_replies_timeout_action_prompt_returns_fallback(monkeypatch):
+    monkeypatch.setattr(
+        agy_singleton.subprocess,
+        "run",
+        MagicMock(side_effect=agy_singleton.subprocess.TimeoutExpired(cmd="agy", timeout=15)),
     )
 
     opts = agy_singleton.extract_quick_replies("要幫您執行嗎？")
-    assert opts == []
+    assert opts == ["好，請執行", "先不用"]
