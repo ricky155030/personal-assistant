@@ -185,6 +185,50 @@ def _dispatch_notifications(
         _send_ios_notification(title=f"{icon} {name}", message=f"{status_label}（{dur_str}）\n{short_tail}")
 
 
+_TASK_LOG_ERROR_RE = re.compile(
+    r"(Traceback \(most recent call last\)|\bBUILD FAILED\b|\bAssertionError\b|\bCRITICAL\b|\bFATAL\b)",
+    re.IGNORECASE,
+)
+
+
+def _audit_task_outcome(
+    returncode: Optional[int],
+    timed_out: bool,
+    tail_text: str,
+) -> Dict[str, Any]:
+    """客觀檢核背景任務執行結果（逾時、退出碼、日誌尾端致命錯誤訊號）。"""
+    if timed_out:
+        return {
+            "task_status": "error",
+            "exit_code": -1,
+            "status_str": "逾時終止",
+            "audit_note": "任務超過 TTL 上限被強制終止",
+        }
+    if returncode not in (0, None):
+        return {
+            "task_status": "error",
+            "exit_code": returncode,
+            "status_str": f"失敗 (exit={returncode})",
+            "audit_note": f"程序以非零退出碼 {returncode} 結束",
+        }
+    cleaned = (tail_text or "").strip()
+    if cleaned and not re.search(r"(0\s+failed|0\s+error|全部通過|BUILD SUCCEEDED)", cleaned, re.IGNORECASE):
+        m = _TASK_LOG_ERROR_RE.search(cleaned)
+        if m:
+            return {
+                "task_status": "error",
+                "exit_code": 1,
+                "status_str": f"異常訊號 ({m.group(0)})",
+                "audit_note": f"退出碼為 0 但日誌尾端偵測到未排除錯誤：{m.group(0)}",
+            }
+    return {
+        "task_status": "ok",
+        "exit_code": 0 if returncode == 0 else returncode,
+        "status_str": "成功完成",
+        "audit_note": "客觀檢核通過",
+    }
+
+
 def _sync_task_result_to_memory(
     task_id: str,
     name: str,
@@ -192,65 +236,77 @@ def _sync_task_result_to_memory(
     timed_out: bool,
     elapsed_sec: float,
     tail_text: str,
+    cmd_summary: str = "",
 ) -> None:
-    """通知主大腦釐清本次任務內容與結果並寫入純助理回報紀錄；若主大腦離線則降級本地留底"""
+    """經客觀檢核閘門後，優先喚醒主大腦（/api/internal/brain-event）判讀統整；主大腦離線時降級本地留底。"""
     dur_str = _format_duration(elapsed_sec)
-    is_error = timed_out or (returncode not in (0, None))
-    task_status = "error" if is_error else "ok"
-    exit_code = -1 if timed_out else returncode
+    audit = _audit_task_outcome(returncode=returncode, timed_out=timed_out, tail_text=tail_text)
+    task_status = audit["task_status"]
+    exit_code = audit["exit_code"]
+    status_str = audit["status_str"]
     task_meta = {
         "task_name": name,
         "task_status": task_status,
         "exit_code": exit_code,
     }
-    status_str = "逾時終止" if timed_out else ("成功完成" if returncode == 0 else f"失敗 (exit={returncode})")
-    snippet = tail_text[-800:].strip() if tail_text else "無輸出"
-    summary = f"背景任務「{name}」（{task_id}）{status_str}，耗時 {dur_str}。"
+    snippet = tail_text[-1200:].strip() if tail_text else "無輸出"
+    fallback_summary = f"背景任務「{name}」（{task_id}）{status_str}，耗時 {dur_str}。"
     if tail_text:
         last_line = tail_text.splitlines()[-1][:220]
-        summary += f" 最後輸出：{last_line}"
+        fallback_summary += f" 最後輸出：{last_line}"
+
+    port = getattr(settings, "PORT", 8899)
+    api_key = getattr(settings, "ASSISTANT_API_KEY", "") or os.getenv("ASSISTANT_API_KEY", "")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["X-Agent-Key"] = api_key
+
+    worker_output = (
+        f"任務 ID：{task_id}\n"
+        f"執行狀態：{status_str}（耗時 {dur_str}）\n"
+        f"客觀檢核：{audit['audit_note']}\n"
+        f"日誌尾端輸出：\n{snippet}"
+    )
 
     synced_via_brain = False
     try:
-        port = getattr(settings, "PORT", 8899)
-        api_key = getattr(settings, "ASSISTANT_API_KEY", "") or os.getenv("ASSISTANT_API_KEY", "")
-        url = f"http://127.0.0.1:{port}/api/internal/memory-sync"
-        memo = (
-            f"背景任務：{name}（{task_id}）\n"
-            f"執行結果：{status_str}（耗時 {dur_str}）\n"
-            f"執行輸出節錄：\n{snippet}"
-        )
-        req_data = json.dumps({
-            "summary": memo,
+        event_url = f"http://127.0.0.1:{port}/api/internal/brain-event"
+        event_payload = {
+            "event_type": "task_summary",
             "source": f"task:{task_id}",
-            "report_to_user": True,
-            "task_name": name,
+            "title": name,
+            "task_prompt": cmd_summary,
+            "worker_output": worker_output,
             "task_status": task_status,
             "exit_code": exit_code,
-        }).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["X-Agent-Key"] = api_key
-        req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=20.0) as resp:
-            resp.read()
-        synced_via_brain = True
+            "log_to_chat_history": True,
+            "notify_app": task_status == "error",
+            "timeout_sec": 600.0,
+        }
+        req = urllib.request.Request(
+            event_url,
+            data=json.dumps(event_payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=610.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if isinstance(body, dict) and body.get("handled_by_brain"):
+            synced_via_brain = True
     except Exception as e:
-        print(f"[TaskManager] ℹ️ 主大腦任務回報略過，改為本地留底: {e}", file=sys.stderr)
+        print(f"[TaskManager] ℹ️ 主大腦事件統整略過，改為本地留底: {e}", file=sys.stderr)
 
     if not synced_via_brain:
         try:
             from memory_manager import memory_manager
             memory_manager.log_interaction(
                 "",
-                summary,
+                fallback_summary,
                 actions=[f"task_report ({task_id})", f"status={status_str}"],
                 metadata=task_meta,
             )
         except Exception as e:
             print(f"[TaskManager] ⚠️ 寫入 history.jsonl 失敗: {e}", file=sys.stderr)
-
-
 def _run_lifecycle_hook(
     hook_cmd: Optional[str],
     cwd: str,
@@ -355,6 +411,7 @@ def _run_wrapped_task(
     )
 
     if sync_memory:
+        cmd_desc = cmd or (f"{script} {script_args_json}" if script else "")
         _sync_task_result_to_memory(
             task_id=task_id,
             name=name,
@@ -362,8 +419,8 @@ def _run_wrapped_task(
             timed_out=timed_out,
             elapsed_sec=elapsed,
             tail_text=tail_text,
+            cmd_summary=cmd_desc,
         )
-
     if not timed_out and returncode == 0:
         _run_lifecycle_hook(on_success_cmd, work_dir, task_id, name, returncode, log_path)
     else:

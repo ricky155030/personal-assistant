@@ -28,13 +28,14 @@ from scripts.herdr_coordinator import (
 
 from scripts.herdr_coordinator import _push_pending_action as _REAL_PUSH_PENDING_ACTION
 from scripts.herdr_coordinator import trigger_brain_completion_report as _REAL_TRIGGER_BRAIN_REPORT
-
+from scripts.herdr_coordinator import _triage_question_via_main_brain as _REAL_TRIAGE_VIA_MAIN_BRAIN
 
 @pytest.fixture(autouse=True)
 def _isolate_pending_actions():
     """避免單元測試呼叫本機後端 /api/actions/pending 或 /api/internal/brain-event。"""
     with patch("scripts.herdr_coordinator._push_pending_action"), \
-         patch("scripts.herdr_coordinator.trigger_brain_completion_report"):
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report"), \
+         patch("scripts.herdr_coordinator._triage_question_via_main_brain", return_value=None):
         yield
 
 def test_inject_coordination_rule():
@@ -1437,3 +1438,121 @@ def test_finalize_watch_completion_single_and_batch_triggers_brain_report_once(t
         assert "批次任務 (2/2)" in mock_report.call_args.kwargs["display_title"]
         assert "子任務1" in mock_report.call_args.kwargs["worker_output"]
         assert "子任務2" in mock_report.call_args.kwargs["worker_output"]
+
+
+def test_triage_question_via_main_brain_and_auto_answer_skips_stateless_agy():
+    import urllib.error
+    from scripts.herdr_coordinator import (
+        _triage_question_via_main_brain,
+        notify_question,
+        refine_question_for_action_queue,
+    )
+
+    captured = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "status": "ok",
+                "handled_by_brain": True,
+                "auto_answer": "請使用 task_title 欄位並執行 pytest",
+                "summary": "- 確認 API 欄位命名",
+                "formatted_question": "是否使用 task_title？",
+                "options": [],
+                "question_items": [],
+            }).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["timeout"] = timeout
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    with patch("scripts.herdr_coordinator._get_assistant_endpoint_config", return_value=(8899, "test-key")), \
+         patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        triaged = _REAL_TRIAGE_VIA_MAIN_BRAIN(
+            workspace_label="personal-assistant-prod · omp · w1:p1",
+            raw_question_context="請問欄位名稱要用 task_title 還是 title？",
+            task_prompt="調整 API 欄位",
+            task_name="修改 API",
+            agent_name="omp-1",
+            timeout_sec=45.0,
+        )
+
+    assert captured["url"].endswith("/api/internal/brain-event")
+    assert captured["timeout"] == 50.0
+    assert captured["body"]["event_type"] == "herdr_question"
+    assert triaged is not None
+    assert triaged["handled_by_brain"] is True
+    assert triaged["auto_answer"] == "請使用 task_title 欄位並執行 pytest"
+
+    # 主大腦成功裁決時，refine_question_for_action_queue 與 notify_question 不得呼叫無狀態 agy -p
+    info = {"agent": "omp", "pane_id": "w1:p1", "cwd": "/Users/demo/Workspace/personal-assistant-prod"}
+    with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=info), \
+         patch("scripts.herdr_coordinator._triage_question_via_main_brain", return_value=triaged) as mock_brain, \
+         patch("scripts.herdr_coordinator.subprocess.run") as mock_agy_run, \
+         patch("scripts.herdr_coordinator.relay_answer", return_value={"success": True}) as mock_relay, \
+         patch("scripts.herdr_coordinator._push_pending_action") as mock_push, \
+         patch("scripts.herdr_coordinator._send_unified_app_alert") as mock_alert:
+        refined = refine_question_for_action_queue("personal-assistant-prod · omp · w1:p1", "請問欄位名稱？")
+        assert refined.get("handled_by_brain") is True
+        assert refined.get("auto_answer") == "請使用 task_title 欄位並執行 pytest"
+        mock_agy_run.assert_not_called()
+
+        ok = notify_question(
+            "w1:p1",
+            "請問欄位名稱要用 task_title 還是 title？",
+            task_prompt="調整 API 欄位",
+            task_title="修改 API",
+        )
+
+    assert ok is True
+    assert mock_brain.call_count == 2
+    mock_agy_run.assert_not_called()
+    mock_relay.assert_called_once_with("w1:p1", "請使用 task_title 欄位並執行 pytest")
+    mock_alert.assert_not_called()
+    assert mock_push.call_args.kwargs["status"] == "working"
+    assert "主大腦已自動代答" in mock_push.call_args.kwargs["question_text"]
+
+
+def test_triage_question_falls_back_to_stateless_agy_on_brain_timeout():
+    import urllib.error
+    from scripts.herdr_coordinator import (
+        _triage_question_via_main_brain,
+        refine_question_for_action_queue,
+    )
+
+    with patch("scripts.herdr_coordinator._get_assistant_endpoint_config", return_value=(8899, "test-key")), \
+         patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timed out")):
+        triaged = _REAL_TRIAGE_VIA_MAIN_BRAIN(
+            "market-ticker · omp · w2:p1",
+            "Q1: 請選擇 UI 風格\n選項 1: 深色模式\n選項 2: 淺色模式",
+        )
+    assert triaged is None
+
+    mock_proc = MagicMock(
+        returncode=0,
+        stdout=json.dumps({
+            "summary": "- 確認介面預設主題",
+            "question": "- 請選擇 UI 預設風格",
+            "options": ["選項 1: 深色模式", "選項 2: 淺色模式"],
+            "auto_answer": "",
+        }),
+    )
+    with patch("scripts.herdr_coordinator._triage_question_via_main_brain", return_value=None), \
+         patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
+         patch("scripts.herdr_coordinator.subprocess.run", return_value=mock_proc) as mock_agy_run:
+        res = refine_question_for_action_queue(
+            "market-ticker · omp · w2:p1",
+            "Q1: 請選擇 UI 風格\n選項 1: 深色模式\n選項 2: 淺色模式",
+        )
+
+    mock_agy_run.assert_called_once()
+    assert res.get("handled_by_brain") is not True
+    assert res["options"] == ["選項 1: 深色模式", "選項 2: 淺色模式"]

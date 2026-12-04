@@ -1279,14 +1279,76 @@ def _summarize_fallback_question(raw_clean: str) -> str:
     return _compact_bullet_fallback("\n".join(picked), max_chars=300)
 
 
+MAIN_BRAIN_QUESTION_TIMEOUT_SECONDS = float(os.getenv("HERDR_MAIN_BRAIN_QUESTION_TIMEOUT", "45.0"))
+
+
+def _triage_question_via_main_brain(
+    workspace_label: str,
+    raw_question_context: str,
+    task_prompt: str = "",
+    task_name: str = "",
+    agent_name: str = "",
+    context_summary: str = "",
+    timeout_sec: float = MAIN_BRAIN_QUESTION_TIMEOUT_SECONDS,
+) -> Optional[Dict[str, Any]]:
+    """透過 POST /api/internal/brain-event（event_type='herdr_question'）優先喚醒有狀態主大腦裁決中途提問。"""
+    import urllib.request
+
+    port, api_key = _get_assistant_endpoint_config()
+    if not port:
+        return None
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["X-Agent-Key"] = api_key
+    payload = {
+        "event_type": "herdr_question",
+        "source": f"herdr:{agent_name}" if agent_name else "herdr:coordinator",
+        "title": (task_name or workspace_label).strip(),
+        "task_prompt": (task_prompt or "")[:1500],
+        "question": (raw_question_context or "")[-2500:],
+        "workspace": workspace_label,
+        "agent_name": agent_name,
+        "context_summary": (context_summary or "")[:1000],
+        "log_to_chat_history": False,
+        "notify_app": False,
+        "timeout_sec": max(5.0, float(timeout_sec)),
+    }
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/internal/brain-event",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=max(5.0, float(timeout_sec)) + 5.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if isinstance(body, dict) and body.get("status") == "ok" and body.get("handled_by_brain"):
+            return {
+                "handled_by_brain": True,
+                "auto_answer": str(body.get("auto_answer") or "").strip(),
+                "summary": str(body.get("summary") or "").strip(),
+                "formatted_question": str(body.get("formatted_question") or "").strip(),
+                "options": list(body.get("options") or []),
+                "question_items": list(body.get("question_items") or []),
+            }
+    except Exception as e:
+        print(f"[HerdrCoordinator] ℹ️ 主大腦提問裁決不可用或逾時，降級無狀態備援: {e}", file=sys.stderr)
+    return None
+
+
 def refine_question_for_action_queue(
     workspace_label: str,
     raw_question_context: str,
     timeout_sec: float = 25.0,
+    task_prompt: str = "",
+    task_name: str = "",
+    agent_name: str = "",
+    context_summary: str = "",
+    brain_timeout_sec: float = MAIN_BRAIN_QUESTION_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     """
-    透過無狀態 `agy -p` 將終端機原始請示訊息精煉為極簡、易懂的繁體中文條列決策卡片內容。
-    失敗或超時時自動降級為精簡條列摘要（<=300字）與正則選項解析。
+    優先透過有狀態主大腦（/api/internal/brain-event, event_type='herdr_question'）裁決工人中途提問；
+    主大腦離線、異常或逾時時，平滑降級至無狀態 `agy -p` 與本地正則條列摘要（<=300字）。
     """
     raw_clean = (raw_question_context or "").strip()
     fallback_options = _parse_question_options(raw_clean)
@@ -1299,10 +1361,51 @@ def refine_question_for_action_queue(
     if not raw_clean:
         return fallback
 
+    brain_res = _triage_question_via_main_brain(
+        workspace_label=workspace_label,
+        raw_question_context=raw_clean,
+        task_prompt=task_prompt,
+        task_name=task_name,
+        agent_name=agent_name,
+        context_summary=context_summary,
+        timeout_sec=brain_timeout_sec,
+    )
+    if brain_res and brain_res.get("handled_by_brain"):
+        b_opts = [
+            str(o).strip()[:100]
+            for o in (brain_res.get("options") or [])
+            if str(o).strip()
+        ][:6] or fallback_options
+        b_items: List[Dict[str, Any]] = []
+        for idx, qi in enumerate(brain_res.get("question_items") or [], 1):
+            if not isinstance(qi, dict):
+                continue
+            qi_title = str(qi.get("title") or qi.get("question") or "").strip()[:120]
+            qi_opts = [
+                str(o).strip()[:120]
+                for o in (qi.get("options") or [])
+                if str(o).strip()
+            ][:6]
+            if qi_title and qi_opts:
+                qi_id = str(qi.get("id") or f"Q{idx}").strip() or f"Q{idx}"
+                b_items.append({"id": qi_id, "title": qi_title, "options": qi_opts})
+        if len(fallback_items) > len(b_items):
+            b_items = fallback_items
+        b_formatted = str(brain_res.get("formatted_question") or "").strip() or fallback["formatted_question"]
+        out_brain: Dict[str, Any] = {
+            "handled_by_brain": True,
+            "formatted_question": b_formatted,
+            "options": b_opts,
+            "question_items": b_items,
+        }
+        b_auto = str(brain_res.get("auto_answer") or "").strip()
+        if b_auto:
+            out_brain["auto_answer"] = b_auto
+        return out_brain
+
     agy_bin = get_agy_bin()
     if not agy_bin:
         return fallback
-
     refine_prompt = (
         f"你是工程師的隨身技術秘書與現場監工。以下來自終端專案「{workspace_label}」的原始輸出中，"
         "Agent 停下來等待決策。請嚴格輸出精簡繁體中文條列摘要（不輸出冗長段落），回傳合法 JSON（不要加 markdown 圍欄）：\n"
@@ -1479,28 +1582,52 @@ def notify_question(
     agent_info: Optional[Dict[str, Any]] = None,
     **progress_kwargs: Any,
 ) -> bool:
-    """將 Agent 請示主人的問題經無狀態 LLM 精煉；若監工能自動代答則直接解鎖，否則登記 Action Queue 請示主人。"""
+    """將 Agent 中途提問優先交由有狀態主大腦裁決，離線/逾時再降級無狀態備援；可自動代答則直接回寫解鎖，否則登記 Action Queue 請示主人。"""
     info = agent_info if agent_info is not None else get_herdr_agent(agent)
     display_title = resolve_agent_display_name(agent, custom_name=name, agent_info=info)
     workspace_label = resolve_workspace_label(agent, agent_info=info)
-    refined = refine_question_for_action_queue(workspace_label, question_text)
+    t_prompt = str(progress_kwargs.get("task_prompt") or "").strip()
+    t_name = str(progress_kwargs.get("task_title") or name or "").strip()
+    ctx_parts: List[str] = []
+    if progress_kwargs.get("tool_calls"):
+        ctx_parts.append(f"最近工具: {', '.join(list(progress_kwargs['tool_calls'])[-8:])}")
+    if progress_kwargs.get("terminal_tail"):
+        ctx_parts.append(f"終端尾部:\n{str(progress_kwargs['terminal_tail'])[-600:]}")
+    refined = refine_question_for_action_queue(
+        workspace_label,
+        question_text,
+        task_prompt=t_prompt,
+        task_name=t_name,
+        agent_name=agent,
+        context_summary="\n".join(ctx_parts),
+    )
     auto_ans = str(refined.get("auto_answer") or "").strip()
     if auto_ans:
         relay_answer(agent, auto_ans)
+        handled_by_brain = bool(refined.get("handled_by_brain"))
+        actor_label = "主大腦" if handled_by_brain else "監工"
+        action_note = (
+            f"🤖 主大腦已自動代答：{auto_ans}"
+            if handled_by_brain
+            else f"🤖 監工已自動代答常規確認：{auto_ans}"
+        )
+        preview_note = (
+            f"主大腦已自動代答：{auto_ans[:60]}"
+            if handled_by_brain
+            else f"監工自動代答：{auto_ans[:60]}"
+        )
         if progress_kwargs:
             _push_pending_action(
                 agent=agent,
                 title=workspace_label,
-                question_text=f"🤖 監工已自動代答常規確認：{auto_ans}",
+                question_text=action_note,
                 options=[],
                 status="working",
-                live_preview=f"監工自動代答：{auto_ans[:60]}",
+                live_preview=preview_note,
                 **progress_kwargs,
             )
-        print(f"\n[HerdrCoordinator] 🤖 監工自動代答常規問題 (Agent: {display_title}): {auto_ans}\n")
+        print(f"\n[HerdrCoordinator] 🤖 {actor_label}自動代答問題 (Agent: {display_title}): {auto_ans}\n")
         return True
-
-    if progress_kwargs:
         _push_pending_action(
             agent=agent,
             title=workspace_label,

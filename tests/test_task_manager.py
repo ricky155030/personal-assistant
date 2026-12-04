@@ -76,9 +76,8 @@ def test_run_wrapped_task_success_notify_and_sync(tmp_path):
          patch("memory_manager.memory_manager.log_interaction") as mock_log_interaction:
         mock_resp = MagicMock()
         mock_resp.__enter__.return_value = mock_resp
-        mock_resp.read.return_value = b'{"status":"synced"}'
+        mock_resp.read.return_value = b'{"status":"ok","handled_by_brain":true}'
         mock_urlopen.return_value = mock_resp
-
         rc = tm._run_wrapped_task(
             task_id="task_test_ok",
             name="Test OK",
@@ -171,3 +170,50 @@ def test_send_task_alert_dispatches_to_requested_channels():
     mock_ios.assert_called_once_with(title="🔐 蝦皮需要登入驗證", message="請完成 OTP 驗證 <test>")
     mock_tg.assert_called_once()
     assert "&lt;test&gt;" in mock_tg.call_args[0][0]
+
+
+def test_audit_task_outcome_and_brain_event_callback(tmp_path):
+    assert tm._audit_task_outcome(0, False, "all good")["task_status"] == "ok"
+    assert tm._audit_task_outcome(1, False, "")["task_status"] == "error"
+    assert tm._audit_task_outcome(0, True, "")["status_str"] == "逾時終止"
+    err_audit = tm._audit_task_outcome(0, False, "Traceback (most recent call last):\nValueError: bad")
+    assert err_audit["task_status"] == "error"
+    assert err_audit["exit_code"] == 1
+
+    log_file = tmp_path / "brain_evt.log"
+    cmd = f'"{sys.executable}" -c "import sys; sys.stdout.write(chr(84)+chr(114)+chr(97)+chr(99)+chr(101)+chr(98)+chr(97)+chr(99)+chr(107)+chr(32)+chr(40)+chr(109)+chr(111)+chr(115)+chr(116)+chr(32)+chr(114)+chr(101)+chr(99)+chr(101)+chr(110)+chr(116)+chr(32)+chr(99)+chr(97)+chr(108)+chr(108)+chr(32)+chr(108)+chr(97)+chr(115)+chr(116)+chr(41)+chr(58)+chr(10))"'
+    captured = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b'{"status":"ok","handled_by_brain":true}'
+
+    def _fake_urlopen(req, timeout=40.0):
+        captured.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return _FakeResp()
+
+    with patch("task_manager.urllib.request.urlopen", side_effect=_fake_urlopen), \
+         patch("memory_manager.memory_manager.log_interaction") as mock_log:
+        rc = tm._run_wrapped_task(
+            task_id="task_audit_1",
+            name="Audit Check",
+            log_file=str(log_file),
+            ttl_minutes=5,
+            notify="none",
+            sync_memory=True,
+            cwd=str(tmp_path),
+            cmd=cmd,
+        )
+
+    assert rc == 0
+    assert len(captured) == 1
+    url, payload = captured[0]
+    assert url.endswith("/api/internal/brain-event")
+    assert payload["event_type"] == "task_summary"
+    assert payload["task_status"] == "error"
+    assert payload["notify_app"] is True
+    mock_log.assert_not_called()
