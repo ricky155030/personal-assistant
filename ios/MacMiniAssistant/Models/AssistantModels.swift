@@ -327,6 +327,8 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
     public var attachedFileNames: [String]?
     public var metadata: TurnMetadata?
     public var source: String?
+    public var serverTurnId: Int?
+    public var isUnread: Bool
 
     public var isBackgroundReport: Bool {
         source == "background_report"
@@ -371,7 +373,9 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         attachedImagesData: [Data]? = nil,
         attachedFileNames: [String]? = nil,
         metadata: TurnMetadata? = nil,
-        source: String? = nil
+        source: String? = nil,
+        serverTurnId: Int? = nil,
+        isUnread: Bool = false
     ) {
         self.id = id
         self.role = role
@@ -387,10 +391,12 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         self.attachedFileNames = attachedFileNames
         self.metadata = metadata
         self.source = source
+        self.serverTurnId = serverTurnId
+        self.isUnread = isUnread
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, timestamp, status, toolHistory, thoughtProcess, quickReplies, reportUrl, attachedImageData, attachedImagesData, attachedFileNames, metadata, source
+        case id, role, content, timestamp, status, toolHistory, thoughtProcess, quickReplies, reportUrl, attachedImageData, attachedImagesData, attachedFileNames, metadata, source, serverTurnId, isUnread
     }
 
     public init(from decoder: Decoder) throws {
@@ -409,6 +415,8 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         self.attachedFileNames = try container.decodeIfPresent([String].self, forKey: .attachedFileNames)
         self.metadata = try container.decodeIfPresent(TurnMetadata.self, forKey: .metadata)
         self.source = try container.decodeIfPresent(String.self, forKey: .source)
+        self.serverTurnId = try container.decodeIfPresent(Int.self, forKey: .serverTurnId)
+        self.isUnread = try container.decodeIfPresent(Bool.self, forKey: .isUnread) ?? false
     }
 }
 

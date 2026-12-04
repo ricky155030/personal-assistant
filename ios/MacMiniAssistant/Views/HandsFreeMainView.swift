@@ -1295,14 +1295,19 @@ struct HandsFreeMainView: View {
     // MARK: - 3B. 主畫面直接顯示即時對話列表
     private var conversationScrollSection: some View {
         ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    LazyVStack(spacing: 20) {
-                        if coordinator.messages.isEmpty {
-                            zeroStateDashboard
-                                .padding(.top, 12)
-                        }
-                        ForEach(Array(coordinator.messages.enumerated()), id: \.element.id) { idx, msg in
+            ZStack(alignment: .top) {
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        LazyVStack(spacing: 20) {
+                            if coordinator.messages.isEmpty {
+                                zeroStateDashboard
+                                    .padding(.top, 12)
+                            }
+                            ForEach(Array(coordinator.messages.enumerated()), id: \.element.id) { idx, msg in
+                            if coordinator.unreadCount > 0, msg.id == coordinator.firstUnreadMessageId {
+                                unreadDividerRow(count: coordinator.unreadCount)
+                                    .id("unread_divider")
+                            }
                             if shouldShowTimestampSeparator(at: idx) {
                                 Text(formatMessageTimestamp(msg.timestamp))
                                     .font(.caption2)
@@ -1430,6 +1435,9 @@ struct HandsFreeMainView: View {
                                 isAtBottom = true
                                 userScrolledUp = false
                                 hasUnseenUpdates = false
+                                if coordinator.unreadCount > 0 {
+                                    coordinator.acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: false)
+                                }
                             }
                             .onDisappear {
                                 // 只有當使用者近期確實有手勢上滑（含慣性滑動）時，才視為離開底部；
@@ -1540,7 +1548,47 @@ struct HandsFreeMainView: View {
                     .transition(.scale.combined(with: .opacity))
                 }
             }
-            .onAppear {
+
+            if coordinator.unreadCount > 0, let targetId = coordinator.firstUnreadMessageId {
+                Button(action: {
+                    haptic.impactOccurred()
+                    let targetToScroll = targetId
+                    coordinator.acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: false)
+                    isAtBottom = false
+                    userScrolledUp = true
+                    lastUserScrollUpGestureAt = Date()
+                    withAnimation(.easeInOut(duration: 0.32)) {
+                        proxy.scrollTo(targetToScroll, anchor: .top)
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.cyan)
+                            .frame(width: 7, height: 7)
+                        Text("\(coordinator.unreadCount) 則未讀新訊息")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.cyan)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.08, green: 0.16, blue: 0.26).opacity(0.95))
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color.cyan.opacity(0.55), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.42), radius: 8, x: 0, y: 3)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 10)
+            }
+        }
+        .onAppear {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                     userScrolledUp = false
                     scrollToBottom(proxy: proxy, animated: false)
@@ -1628,6 +1676,51 @@ struct HandsFreeMainView: View {
                 }
             }
         }
+    }
+    private func unreadDividerRow(count: Int) -> some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [Color.clear, Color.cyan.opacity(0.45)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 1)
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.cyan)
+                    .frame(width: 6, height: 6)
+                Text("以下為未讀訊息（\(count) 則）")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.cyan)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.cyan.opacity(0.12))
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.cyan.opacity(0.35), lineWidth: 0.8)
+                    )
+            )
+
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [Color.cyan.opacity(0.45), Color.clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 1)
+        }
+        .padding(.vertical, 4)
     }
 
     /// 置底：若原本不在底部（LazyVStack 底部氣泡尚未實體化），先定位最後一則訊息再沉降至 bottom_anchor，
@@ -3354,9 +3447,17 @@ struct GeminiMessageRow: View {
                         .overlay(Capsule().stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
                         .clipShape(Capsule())
                     } else {
-                        Text(bubbleTimestampText)
-                            .font(.caption2)
-                            .foregroundColor(Color(white: 0.48))
+                        HStack(spacing: 5) {
+                            if message.isUnread {
+                                Circle()
+                                    .fill(Color.cyan)
+                                    .frame(width: 6, height: 6)
+                                    .shadow(color: .cyan.opacity(0.8), radius: 3)
+                            }
+                            Text(bubbleTimestampText)
+                                .font(.caption2)
+                                .foregroundColor(message.isUnread ? .cyan.opacity(0.9) : Color(white: 0.48))
+                        }
                     }
 
                     // 語音朗讀 / 停止按鈕（自由選字已收斂至長按選單，維持標題列乾淨單行）
@@ -3679,13 +3780,16 @@ struct GeminiMessageRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, message.isReportCard ? 14 : 0)
-            .padding(.vertical, message.isReportCard ? 12 : 0)
+            .padding(.horizontal, (message.isReportCard || message.isUnread) ? 14 : 0)
+            .padding(.vertical, (message.isReportCard || message.isUnread) ? 12 : 0)
             .background(
                 Group {
                     if message.isReportCard {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(reportCardFill)
+                    } else if message.isUnread {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.cyan.opacity(0.06))
                     }
                 }
             )
@@ -3693,7 +3797,10 @@ struct GeminiMessageRow: View {
                 Group {
                     if message.isReportCard {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(reportCardStroke, lineWidth: 1)
+                            .stroke(message.isUnread ? Color.cyan.opacity(0.55) : reportCardStroke, lineWidth: message.isUnread ? 1.2 : 1)
+                    } else if message.isUnread {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.cyan.opacity(0.32), lineWidth: 1)
                     }
                 }
             )

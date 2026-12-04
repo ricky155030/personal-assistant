@@ -514,9 +514,11 @@ public final class MacMiniAPIClient {
     }
 
     public struct RemoteHistoryItem: Codable {
+        public let id: Int?
         public let timestamp: String
         public let query: String
         public let reply: String
+        public let is_unread: Bool?
         public let source: String?
         public let metadata: TurnMetadata?
         public let images: [String]?
@@ -535,15 +537,22 @@ public final class MacMiniAPIClient {
 
     private struct RemoteHistoryResponse: Codable {
         let history: [RemoteHistoryItem]
+        let last_read_turn_id: Int?
+        let unread_count: Int?
         let active_turn: ActiveTurnSnapshot?
     }
 
     public func fetchHistory(limit: Int = 40, since: String? = nil) async -> [RemoteHistoryItem] {
-        let result = await fetchHistoryWithActiveTurn(limit: limit, since: since)
+        let result = await fetchHistoryPayload(limit: limit, since: since)
         return result.history
     }
 
     public func fetchHistoryWithActiveTurn(limit: Int = 40, since: String? = nil) async -> (history: [RemoteHistoryItem], activeTurn: ActiveTurnSnapshot?) {
+        let result = await fetchHistoryPayload(limit: limit, since: since)
+        return (result.history, result.activeTurn)
+    }
+
+    public func fetchHistoryPayload(limit: Int = 40, since: String? = nil) async -> (history: [RemoteHistoryItem], activeTurn: ActiveTurnSnapshot?, lastReadTurnId: Int?, unreadCount: Int) {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var components = URLComponents(string: "\(cleanBase)/api/history")
         var queryItems = [URLQueryItem(name: "limit", value: "\(limit)")]
@@ -551,7 +560,7 @@ public final class MacMiniAPIClient {
             queryItems.append(URLQueryItem(name: "since", value: since))
         }
         components?.queryItems = queryItems
-        guard let url = components?.url else { return ([], nil) }
+        guard let url = components?.url else { return ([], nil, nil, 0) }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 5.0
@@ -560,12 +569,44 @@ public final class MacMiniAPIClient {
         do {
             let (data, response) = try await session.data(for: request)
             guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
-                return ([], nil)
+                return ([], nil, nil, 0)
             }
             let decoded = try JSONDecoder().decode(RemoteHistoryResponse.self, from: data)
-            return (decoded.history, decoded.active_turn)
+            let computedUnread = decoded.unread_count ?? decoded.history.filter { $0.is_unread == true }.count
+            return (decoded.history, decoded.active_turn, decoded.last_read_turn_id, computedUnread)
         } catch {
-            return ([], nil)
+            return ([], nil, nil, 0)
+        }
+    }
+
+    @discardableResult
+    public func markHistoryRead(maxTurnId: Int? = nil) async -> (Bool, Int, Int) {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/history/mark-read") else {
+            return (false, 0, 0)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        var payload: [String: Any] = ["channel": "ios"]
+        if let maxId = maxTurnId {
+            payload["max_turn_id"] = maxId
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (root["status"] as? String) == "ok" else {
+                return (false, 0, 0)
+            }
+            let cursor = (root["last_read_turn_id"] as? NSNumber)?.intValue ?? 0
+            let remaining = (root["unread_count"] as? NSNumber)?.intValue ?? 0
+            return (true, cursor, remaining)
+        } catch {
+            return (false, 0, 0)
         }
     }
 

@@ -204,6 +204,11 @@ class AppStateRequest(BaseModel):
     active: bool = True
 
 
+class HistoryMarkReadRequest(BaseModel):
+    max_turn_id: Optional[int] = None
+    channel: str = "ios"
+
+
 class UnreadNotifyRequest(BaseModel):
     title: str = "AI助理新回覆"
     message: str = ""
@@ -1584,17 +1589,25 @@ def chat_history(
     from history_store import get_history_store
 
     limit = max(1, min(limit, 200))
-    raw_items = get_history_store().get_history(limit=limit, since=since, before=before)
+    store = get_history_store()
+    last_read_id = store.get_last_read_turn_id(channel="ios")
+    unread_count = store.count_unread_turns(channel="ios")
+    raw_items = store.get_history(limit=limit, since=since, before=before)
     entries = []
     for item in raw_items:
         raw_q = item.get("query", "") or ""
         clean_q = "" if raw_q.startswith(("[背景任務 · ", "[系統排程] ", "[系統內部事件")) else _clean_history_query(raw_q)
         meta_obj = item.get("metadata")
         qr_list = (meta_obj.get("quick_replies") if isinstance(meta_obj, dict) else None) or item.get("quick_replies") or []
+        item_id = item.get("id")
+        reply_text = item.get("reply", "") or ""
+        is_unread = bool(isinstance(item_id, int) and item_id > last_read_id and bool(reply_text.strip()))
         entries.append({
+            "id": item_id,
             "timestamp": item.get("timestamp", ""),
             "query": clean_q,
-            "reply": item.get("reply", ""),
+            "reply": reply_text,
+            "is_unread": is_unread,
             "source": item.get("source") or _infer_history_source(raw_q, item.get("actions")),
             "actions": item.get("actions", []),
             "metadata": meta_obj,
@@ -1603,8 +1616,30 @@ def chat_history(
         })
     return {
         "history": entries,
+        "last_read_turn_id": last_read_id,
+        "unread_count": unread_count,
         "active_turn": _get_active_turn_snapshot(),
         "pending_queue": _get_pending_queue_snapshot(),
+    }
+
+
+@app.post("/api/history/mark-read")
+def mark_history_read(
+    payload: Optional[HistoryMarkReadRequest] = None,
+    _authorized: bool = Depends(verify_token),
+):
+    """推進 iOS App 已讀遊標（單調遞增），使已檢視的未讀訊息不再重複提醒。"""
+    from history_store import get_history_store
+
+    store = get_history_store()
+    channel = (payload.channel if payload else "ios") or "ios"
+    target_id = payload.max_turn_id if payload else None
+    new_cursor = store.set_last_read_turn_id(turn_id=target_id, channel=channel)
+    remaining_unread = store.count_unread_turns(channel=channel)
+    return {
+        "status": "ok",
+        "last_read_turn_id": new_cursor,
+        "unread_count": remaining_unread,
     }
 
 

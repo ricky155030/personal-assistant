@@ -201,6 +201,10 @@ public final class VoiceSessionCoordinator: ObservableObject {
     @Published public var isCompactingContext: Bool = false
     @Published public var isRestartingBrain: Bool = false
     @Published public var compactStatusMessage: String? = nil
+    @Published public var unreadCount: Int = 0
+    @Published public var firstUnreadMessageId: UUID? = nil
+    private var autoMarkReadTask: Task<Void, Never>? = nil
+    private var highestUnreadTurnId: Int? = nil
 
     public let vad = AudioRecorderVAD()
     public let speechPlayer = NativeSpeechPlayer()
@@ -1170,19 +1174,24 @@ public final class VoiceSessionCoordinator: ObservableObject {
         isSyncingHistory = true
         defer { isSyncingHistory = false }
 
-        let (items, activeTurn) = await apiClient.fetchHistoryWithActiveTurn(limit: limit, since: nil)
+        let (items, activeTurn, _, serverUnreadCount) = await apiClient.fetchHistoryPayload(limit: limit, since: nil)
         guard !items.isEmpty || activeTurn != nil else { return }
 
         // 保留本機既有的照片附件與工具/思考軌跡，避免重建時遺失
         let existingSnapshot = messages
         var rebuilt: [ChatMessage] = []
         var latestTs: String? = nil
+        var detectedFirstUnreadId: UUID? = nil
+        var detectedUnreadCount: Int = 0
+        var maxUnreadId: Int? = nil
 
         for item in items {
             let parsedDate = parseServerTimestamp(item.timestamp)
             let qText = item.query.trimmingCharacters(in: .whitespacesAndNewlines)
             let rText = item.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemIsUnread = (item.is_unread == true) && !rText.isEmpty
 
+            var addedUserId: UUID? = nil
             if !qText.isEmpty {
                 let (cleanQText, parsedFiles) = Self.extractAttachedFiles(from: qText)
                 let normQ = normalizeForDedup(cleanQText)
@@ -1193,15 +1202,19 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     if !fetched.isEmpty { imgList = fetched }
                 }
                 let finalFileNames = parsedFiles.isEmpty ? oldUser?.attachedFileNames : parsedFiles
-                rebuilt.append(ChatMessage(
+                let uMsg = ChatMessage(
                     role: .user,
                     content: cleanQText.isEmpty && !(finalFileNames?.isEmpty ?? true) ? "📎 附加檔案" : cleanQText,
                     timestamp: parsedDate,
                     status: .completed,
                     attachedImageData: oldUser?.attachedImageData ?? imgList?.first,
                     attachedImagesData: imgList,
-                    attachedFileNames: finalFileNames
-                ))
+                    attachedFileNames: finalFileNames,
+                    serverTurnId: item.id,
+                    isUnread: itemIsUnread
+                )
+                addedUserId = uMsg.id
+                rebuilt.append(uMsg)
             }
 
             if !rText.isEmpty {
@@ -1209,7 +1222,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 let oldAst = existingSnapshot.last(where: { $0.role == .assistant && normalizeForDedup($0.content) == normR })
                 let serverQR = item.quick_replies ?? []
                 let resolvedQR = !serverQR.isEmpty ? serverQR : (oldAst?.quickReplies ?? [])
-                rebuilt.append(ChatMessage(
+                let aMsg = ChatMessage(
                     role: .assistant,
                     content: rText,
                     timestamp: parsedDate,
@@ -1219,15 +1232,26 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     quickReplies: resolvedQR,
                     reportUrl: oldAst?.reportUrl,
                     metadata: item.metadata ?? oldAst?.metadata,
-                    source: item.source ?? oldAst?.source
-                ))
+                    source: item.source ?? oldAst?.source,
+                    serverTurnId: item.id,
+                    isUnread: itemIsUnread
+                )
+                rebuilt.append(aMsg)
+                if itemIsUnread {
+                    detectedUnreadCount += 1
+                    if detectedFirstUnreadId == nil {
+                        detectedFirstUnreadId = addedUserId ?? aMsg.id
+                    }
+                    if let tid = item.id {
+                        maxUnreadId = max(maxUnreadId ?? tid, tid)
+                    }
+                }
             }
 
             if !item.timestamp.isEmpty {
                 latestTs = item.timestamp
             }
         }
-
         // 保留目前正在進行中的本地串流對話，或從伺服器接回 activeTurn
         if activeStreamTask != nil,
            let streamingIdx = existingSnapshot.lastIndex(where: { $0.role == .assistant && $0.status == .streaming }) {
@@ -1275,7 +1299,46 @@ public final class VoiceSessionCoordinator: ObservableObject {
         if let ts = latestTs {
             lastSyncedHistoryTimestamp = ts
         }
+        let effectiveUnread = max(serverUnreadCount, detectedUnreadCount)
+        if effectiveUnread > 0, let firstId = detectedFirstUnreadId {
+            self.unreadCount = effectiveUnread
+            self.firstUnreadMessageId = firstId
+            self.highestUnreadTurnId = maxUnreadId
+            self.scheduleAutoMarkReadIfForeground()
+        }
         saveUnifiedTimeline()
+    }
+
+    public func scheduleAutoMarkReadIfForeground() {
+        guard unreadCount > 0 else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        autoMarkReadTask?.cancel()
+        let targetTurnId = highestUnreadTurnId
+        autoMarkReadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            guard UIApplication.shared.applicationState == .active else { return }
+            await self.apiClient.markHistoryRead(maxTurnId: targetTurnId)
+        }
+    }
+
+    public func acknowledgeUnreadBannerAndMarkRead(clearVisualDivider: Bool = false) {
+        autoMarkReadTask?.cancel()
+        let targetTurnId = highestUnreadTurnId
+        if clearVisualDivider {
+            self.unreadCount = 0
+            self.firstUnreadMessageId = nil
+            self.highestUnreadTurnId = nil
+            for idx in messages.indices where messages[idx].isUnread {
+                messages[idx].isUnread = false
+            }
+            saveUnifiedTimeline()
+        } else {
+            self.unreadCount = 0
+        }
+        Task {
+            await self.apiClient.markHistoryRead(maxTurnId: targetTurnId)
+        }
     }
 
     /// 使用者在 Action Queue 拍板送出後，僅針對主大腦 (brain) 案件在主對話流顯示氣泡（Herdr 派工專注於督工抽屜內處理）
@@ -1336,9 +1399,11 @@ public final class VoiceSessionCoordinator: ObservableObject {
         isSyncingHistory = true
         defer { isSyncingHistory = false }
 
-        let (items, activeTurn) = await apiClient.fetchHistoryWithActiveTurn(limit: limit, since: lastSyncedHistoryTimestamp)
+        let (items, activeTurn, _, serverUnreadCount) = await apiClient.fetchHistoryPayload(limit: limit, since: lastSyncedHistoryTimestamp)
         var changed = false
-
+        var newlyDetectedUnreadCount = 0
+        var newlyDetectedFirstId: UUID? = nil
+        var newlyDetectedMaxId: Int? = nil
         // 若遠端進行中任務已結束（activeTurn == nil 或換了新 turn），先清理舊的進行中佔位狀態避免卡在轉圈
         if let prevAstId = activeRemoteAssistantMessageId,
            (activeTurn == nil || activeTurn?.turn_id != activeRemoteTurnId) {
@@ -1411,21 +1476,46 @@ public final class VoiceSessionCoordinator: ObservableObject {
             }
 
             // 僅追加真正來自其他裝置/頻道（或本地遺漏）的新對話輪次
+            let itemIsUnread = (item.is_unread == true) && !rText.isEmpty
+            var addedUserId: UUID? = nil
             if !qText.isEmpty {
                 let fetched = await fetchImagesForHistoryItem(item.images)
-                messages.append(ChatMessage(
+                let uMsg = ChatMessage(
                     role: .user,
                     content: qText,
                     timestamp: parsedDate,
                     status: .completed,
                     attachedImageData: fetched.first,
-                    attachedImagesData: fetched.isEmpty ? nil : fetched
-                ))
+                    attachedImagesData: fetched.isEmpty ? nil : fetched,
+                    serverTurnId: item.id,
+                    isUnread: itemIsUnread
+                )
+                addedUserId = uMsg.id
+                messages.append(uMsg)
                 changed = true
             }
             if !rText.isEmpty {
-                messages.append(ChatMessage(role: .assistant, content: rText, timestamp: parsedDate, status: .completed, metadata: item.metadata, source: item.source))
+                let aMsg = ChatMessage(
+                    role: .assistant,
+                    content: rText,
+                    timestamp: parsedDate,
+                    status: .completed,
+                    metadata: item.metadata,
+                    source: item.source,
+                    serverTurnId: item.id,
+                    isUnread: itemIsUnread
+                )
+                messages.append(aMsg)
                 changed = true
+                if itemIsUnread {
+                    newlyDetectedUnreadCount += 1
+                    if newlyDetectedFirstId == nil {
+                        newlyDetectedFirstId = addedUserId ?? aMsg.id
+                    }
+                    if let tid = item.id {
+                        newlyDetectedMaxId = max(newlyDetectedMaxId ?? tid, tid)
+                    }
+                }
             }
 
             if !item.timestamp.isEmpty {
@@ -1433,10 +1523,20 @@ public final class VoiceSessionCoordinator: ObservableObject {
             }
         }
 
+        if newlyDetectedUnreadCount > 0, let firstId = newlyDetectedFirstId {
+            if self.firstUnreadMessageId == nil {
+                self.firstUnreadMessageId = firstId
+            }
+            self.unreadCount = max(self.unreadCount + newlyDetectedUnreadCount, serverUnreadCount)
+            if let maxId = newlyDetectedMaxId {
+                self.highestUnreadTurnId = max(self.highestUnreadTurnId ?? maxId, maxId)
+            }
+            self.scheduleAutoMarkReadIfForeground()
+        }
+
         if changed {
             saveUnifiedTimeline()
         }
-
         // 若後端目前有正在進行中的對話回合，且本機沒有活躍的串流任務，立即接續顯示思考/工具進度
         if activeStreamTask == nil, let active = activeTurn {
             let parsedDate = parseServerTimestamp(active.timestamp)

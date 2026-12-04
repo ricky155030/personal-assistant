@@ -36,6 +36,12 @@ CREATE INDEX IF NOT EXISTS idx_turns_timestamp ON turns(timestamp);
 CREATE INDEX IF NOT EXISTS idx_turns_source ON turns(source);
 CREATE INDEX IF NOT EXISTS idx_turns_total_sec ON turns(total_sec);
 
+CREATE TABLE IF NOT EXISTS app_read_state (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
     query_idx,
     reply_idx,
@@ -553,6 +559,63 @@ class HistoryStore:
         self.ensure_ready()
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0])
+
+    @staticmethod
+    def _read_state_key(channel: str = "ios") -> str:
+        clean = (channel or "ios").strip().lower() or "ios"
+        return f"{clean}_last_read_turn_id"
+
+    def _ensure_read_cursor_initialized(self, conn: sqlite3.Connection, key: str) -> int:
+        row = conn.execute("SELECT value FROM app_read_state WHERE key = ?", (key,)).fetchone()
+        if row is not None:
+            return int(row["value"])
+        max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM turns").fetchone()
+        initial_val = int(max_row["max_id"]) if max_row is not None else 0
+        now_iso = datetime.now().isoformat()
+        conn.execute(
+            "INSERT OR IGNORE INTO app_read_state (key, value, updated_at) VALUES (?, ?, ?)",
+            (key, initial_val, now_iso),
+        )
+        row2 = conn.execute("SELECT value FROM app_read_state WHERE key = ?", (key,)).fetchone()
+        return int(row2["value"]) if row2 is not None else initial_val
+
+    def get_last_read_turn_id(self, channel: str = "ios") -> int:
+        """Return the persisted monotonic read cursor for `channel`, initializing to current MAX(id) if absent."""
+        self.ensure_ready()
+        key = self._read_state_key(channel)
+        with self._connect() as conn:
+            return self._ensure_read_cursor_initialized(conn, key)
+
+    def set_last_read_turn_id(self, turn_id: Optional[int] = None, channel: str = "ios") -> int:
+        """Advance the read cursor monotonically (never moves backwards). Defaults to current MAX(id) if `turn_id` is None."""
+        self.ensure_ready()
+        key = self._read_state_key(channel)
+        with self._connect() as conn:
+            current = self._ensure_read_cursor_initialized(conn, key)
+            if turn_id is None:
+                max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM turns").fetchone()
+                target = int(max_row["max_id"]) if max_row is not None else 0
+            else:
+                target = max(0, int(turn_id))
+            new_val = max(current, target)
+            if new_val > current:
+                conn.execute(
+                    "UPDATE app_read_state SET value = ?, updated_at = ? WHERE key = ?",
+                    (new_val, datetime.now().isoformat(), key),
+                )
+            return new_val
+
+    def count_unread_turns(self, channel: str = "ios") -> int:
+        """Count completed turns (non-empty reply) with id > last_read_turn_id."""
+        self.ensure_ready()
+        key = self._read_state_key(channel)
+        with self._connect() as conn:
+            last_read = self._ensure_read_cursor_initialized(conn, key)
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM turns WHERE id > ? AND TRIM(reply) != ''",
+                (last_read,),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
 
 
 _STORE_CACHE: Dict[Path, HistoryStore] = {}
