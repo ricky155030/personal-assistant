@@ -196,6 +196,29 @@ public final class VoiceSessionCoordinator: ObservableObject {
             UserDefaults.standard.set(showDebugHUD, forKey: "macmini_show_debug_hud")
         }
     }
+    @Published public var autoCompactEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "macmini_auto_compact_enabled") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "macmini_auto_compact_enabled")
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoCompactEnabled, forKey: "macmini_auto_compact_enabled")
+        }
+    }
+    @Published public var autoCompactThresholdPct: Double = {
+        let saved = UserDefaults.standard.double(forKey: "macmini_auto_compact_threshold_pct")
+        return (saved >= 10.0 && saved <= 80.0) ? saved : 20.0
+    }() {
+        didSet {
+            let clamped = min(80.0, max(10.0, autoCompactThresholdPct))
+            if clamped != autoCompactThresholdPct {
+                autoCompactThresholdPct = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: "macmini_auto_compact_threshold_pct")
+        }
+    }
     @Published public var quotaSnapshot: QuotaSnapshot? = nil
     @Published public var isRefreshingQuota: Bool = false
     @Published public var isCompactingContext: Bool = false
@@ -205,7 +228,6 @@ public final class VoiceSessionCoordinator: ObservableObject {
     @Published public var firstUnreadMessageId: UUID? = nil
     private var autoMarkReadTask: Task<Void, Never>? = nil
     private var highestUnreadTurnId: Int? = nil
-
     public let vad = AudioRecorderVAD()
     public let speechPlayer = NativeSpeechPlayer()
     public let apiClient = MacMiniAPIClient.shared
@@ -644,18 +666,48 @@ public final class VoiceSessionCoordinator: ObservableObject {
         }
     }
 
-    /// 觸發 ACP 原生 `/compact` 無損壓縮對話記憶
-    public func compactBrainContext() {
+    /// 觸發 ACP 原生 `/compact` 無損壓縮對話記憶（支援手動觸發與對話結束自動觸發，並於對話流顯示狀態氣泡）
+    public func compactBrainContext(isAutomatic: Bool = false, triggerPercent: Double? = nil) {
         guard !isCompactingContext && !isRestartingBrain else { return }
-        if case .listening = state {
+        if !isAutomatic, case .listening = state {
             stopSession()
         }
         isCompactingContext = true
-        compactStatusMessage = "正在執行 ACP /compact 無損壓縮..."
-        rigidHaptic.impactOccurred()
+        let pctLabel = triggerPercent.map { String(format: "%.0f%%", $0) }
+        let startBanner = isAutomatic
+            ? "正在自動壓縮對話記憶" + (pctLabel.map { "（目前 \($0)）" } ?? "") + "..."
+            : "正在執行 ACP /compact 無損壓縮..."
+        compactStatusMessage = startBanner
+        if !isAutomatic {
+            rigidHaptic.impactOccurred()
+        }
+
+        let noticeId = UUID()
+        let noticeText = isAutomatic
+            ? "正在自動壓縮對話記憶" + (pctLabel.map { "（已達 \($0) 門檻）" } ?? "") + "..."
+            : "正在壓縮對話記憶..."
+        messages.append(ChatMessage(
+            id: noticeId,
+            role: .system,
+            content: noticeText,
+            status: .streaming,
+            isSystemNotice: true,
+            systemNoticeIcon: "sparkles",
+            isSystemNoticeLoading: true
+        ))
+        saveUnifiedTimeline()
+
         Task {
             defer { self.isCompactingContext = false }
             let (ok, msg) = await apiClient.compactContext()
+            if let idx = self.messages.firstIndex(where: { $0.id == noticeId }) {
+                self.messages[idx].content = ok
+                    ? "✅ 已完成對話記憶壓縮（\(msg.replacingOccurrences(of: "壓縮完成", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "（）： ")))）"
+                    : "⚠️ 對話記憶壓縮未完成（\(msg)）"
+                self.messages[idx].systemNoticeIcon = ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                self.messages[idx].isSystemNoticeLoading = false
+                self.saveUnifiedTimeline()
+            }
             self.compactStatusMessage = (ok ? "✅ " : "⚠️ ") + msg
             if ok {
                 self.notifyHaptic.notificationOccurred(.success)
@@ -670,6 +722,26 @@ public final class VoiceSessionCoordinator: ObservableObject {
         }
     }
 
+    /// 每次對話回合完全結束後，檢查 Context 佔用百分比是否達自動壓縮門檻
+    private func evaluateAutoCompactAfterTurn() {
+        guard autoCompactEnabled, !isCompactingContext, !isRestartingBrain, !isProcessingOrSpeaking else { return }
+        let threshold = autoCompactThresholdPct
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            guard self.autoCompactEnabled, !self.isCompactingContext, !self.isRestartingBrain, !self.isProcessingOrSpeaking else { return }
+            let latestSnap = await self.apiClient.fetchQuotaStatus(forceRefresh: false)
+            if let snap = latestSnap {
+                self.quotaSnapshot = snap
+            }
+            guard let activeSnap = latestSnap ?? self.quotaSnapshot else { return }
+            let usagePct = activeSnap.contextLimit > 0
+                ? (Double(activeSnap.contextTokens) / Double(activeSnap.contextLimit)) * 100.0
+                : activeSnap.contextPercent
+            guard usagePct >= threshold else { return }
+            guard !self.isCompactingContext, !self.isRestartingBrain, !self.isProcessingOrSpeaking else { return }
+            self.compactBrainContext(isAutomatic: true, triggerPercent: usagePct)
+        }
+    }
     /// 強制重開目前主腦全新 Session（清除舊上下文）
     public func restartBrainSession() {
         guard !isRestartingBrain && !isCompactingContext else { return }
@@ -2023,8 +2095,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 self.speechPlayer.markGenerationFinished()
             } else {
                 self.handleQueueFinished()
+                self.evaluateAutoCompactAfterTurn()
             }
-
         case .error(let msg):
             print("Voice stream error: \(msg)")
             self.errorMessage = "助理回應異常: \(msg)"
@@ -2161,6 +2233,9 @@ public final class VoiceSessionCoordinator: ObservableObject {
             cancelIdleAutoStopTimer()
             vad.stopListening()
             state = .idle
+            if shouldSpeakCurrentTurn {
+                evaluateAutoCompactAfterTurn()
+            }
         }
     }
 

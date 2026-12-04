@@ -199,6 +199,23 @@ struct AssistantSettingsView: View {
                     Toggle("語音播報工具執行進度", isOn: $coordinator.speakToolStatusEnabled)
                 }
 
+                Section("記憶自動壓縮 (Context Guard)") {
+                    Toggle("對話結束後自動壓縮記憶", isOn: $coordinator.autoCompactEnabled)
+                    if coordinator.autoCompactEnabled {
+                        Stepper(value: $coordinator.autoCompactThresholdPct, in: 10...80, step: 5) {
+                            HStack {
+                                Text("自動壓縮觸發門檻")
+                                Spacer()
+                                Text("\(Int(coordinator.autoCompactThresholdPct))%")
+                                    .bold()
+                                    .foregroundColor(.purple)
+                            }
+                        }
+                    }
+                    Text("當一輪對話回覆完全結束且 Context 佔用達到門檻（預設 20%）時，系統將自動執行無損壓縮並於對話流顯示狀態氣泡。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
                 Section("維護與診斷") {
                     Toggle("顯示連線與收音診斷 HUD", isOn: $coordinator.showDebugHUD)
 

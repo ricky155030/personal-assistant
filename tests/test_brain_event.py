@@ -207,3 +207,72 @@ def test_proactive_chat_report_history_endpoint_not_background_report(tmp_path):
     assert not any(str(a).startswith("task_report") for a in proactive_item["actions"])
     assert bg_item["source"] == "background_report"
     assert any(str(a).startswith("task_report") for a in bg_item["actions"])
+
+
+def test_execute_brain_event_sync_herdr_question_auto_answer():
+    req = app_main.InternalBrainEventRequest(
+        event_type="herdr_question",
+        source="herdr:omp-worker-1",
+        title="專案 · 修改 API 欄位",
+        task_prompt="調整 /api/tasks 回傳欄位",
+        question="請問欄位名稱要用 task_title 還是 title？",
+        workspace="personal-assistant-prod · omp · w1:p1",
+        agent_name="omp-worker-1",
+        context_summary="最近工具: read, grep",
+    )
+    brain_json = (
+        '{"auto_answer": "請統一使用 task_title 並保留 title 向下相容", '
+        '"summary": "- 確認 API 欄位命名", '
+        '"question": "- 欄位名稱確認", '
+        '"options": [], "question_items": []}'
+    )
+    with patch.object(
+        app_main.brain_router,
+        "send_query",
+        return_value=(brain_json, ["engine:omp"], 0.1, 0.2),
+    ) as mock_send, patch.object(app_main.memory_manager, "log_interaction") as mock_log:
+        res = app_main._execute_brain_event_sync(req)
+
+    assert res["status"] == "ok"
+    assert res["handled_by_brain"] is True
+    assert res["auto_answer"] == "請統一使用 task_title 並保留 title 向下相容"
+    mock_send.assert_called_once()
+    assert mock_send.call_args.kwargs["level"] == "med"
+    assert mock_send.call_args.kwargs["record_history"] is False
+    mock_log.assert_not_called()
+
+
+def test_execute_brain_event_sync_herdr_question_escalate_to_owner():
+    req = app_main.InternalBrainEventRequest(
+        event_type="herdr_question",
+        source="herdr:omp-worker-2",
+        title="iOS 卡片排版調整",
+        task_prompt="調整督工卡片樣式",
+        question="Q1: 卡片預設要展開還是收合？\n- 選項 1: 預設展開\n- 選項 2: 預設收合",
+        workspace="personal-assistant-prod · omp · w2:p1",
+        agent_name="omp-worker-2",
+    )
+    brain_json = (
+        '{"auto_answer": "", '
+        '"summary": "- 督工卡片版面細節確認", '
+        '"question": "- 請確認卡片預設展開狀態", '
+        '"options": ["選項 1: 預設展開", "選項 2: 預設收合"], '
+        '"question_items": [{"id": "Q1", "title": "Q1: 卡片預設狀態", "options": ["選項 1: 預設展開", "選項 2: 預設收合"]}]}'
+    )
+    with patch.object(
+        app_main.brain_router,
+        "send_query",
+        return_value=(brain_json, ["engine:omp"], 0.1, 0.2),
+    ) as mock_send, patch.object(app_main.memory_manager, "log_interaction") as mock_log:
+        res = app_main._execute_brain_event_sync(req)
+
+    assert res["status"] == "ok"
+    assert res["handled_by_brain"] is True
+    assert res["auto_answer"] == ""
+    assert "督工卡片版面細節確認" in res["formatted_question"]
+    assert res["options"] == ["選項 1: 預設展開", "選項 2: 預設收合"]
+    assert len(res["question_items"]) == 1
+    assert res["question_items"][0]["id"] == "Q1"
+    mock_send.assert_called_once()
+    assert mock_send.call_args.kwargs["record_history"] is False
+    mock_log.assert_not_called()

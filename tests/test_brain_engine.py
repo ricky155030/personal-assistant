@@ -1139,11 +1139,11 @@ def test_brain_router_auto_compacts_at_threshold_for_all_engines(tmp_path):
             compact_calls.append(self.engine_id)
             self.tokens = 50000
             compacted.set()
-            return {"success": True, "before_tokens": 310000, "after_tokens": 50000}
+            return {"success": True, "before_tokens": 860000, "after_tokens": 50000}
 
     router = BrainRouter(prefs_path=tmp_path / "prefs.json", history_path=tmp_path / "history.jsonl")
-    eng_agy = _CompactEngine("agy", own_postprocess=True, tokens=310000)
-    eng_omp = _CompactEngine("omp", own_postprocess=False, tokens=310000)
+    eng_agy = _CompactEngine("agy", own_postprocess=True, tokens=860000)
+    eng_omp = _CompactEngine("omp", own_postprocess=False, tokens=860000)
     router.register_engine(eng_agy)
     router.register_engine(eng_omp)
 
@@ -1185,14 +1185,13 @@ def test_brain_router_skips_auto_compact_on_cancelled_or_timeout_and_deduplicate
             self.next_result = {"status": "OK", "clean_reply": "ok"}
 
         def get_status(self) -> dict:
-            return {"engine": self.engine_id, "ready": True, "current_tokens": 350000}
+            return {"engine": self.engine_id, "ready": True, "current_tokens": 900000}
 
         def compact_session(self, timeout: float = 45.0) -> dict:
             compact_calls.append(1)
             started.set()
             gate.wait(timeout=2.0)
-            return {"success": True, "before_tokens": 350000, "after_tokens": 60000}
-
+            return {"success": True, "before_tokens": 900000, "after_tokens": 60000}
         def send_query_stream(self, query, media=None, level=None, model_override=None):
             yield ("text", "ok")
             return dict(self.next_result)

@@ -138,6 +138,14 @@ public final class MacMiniAPIClient {
                 )
             }
 
+            let parsedTokens = (context["current_tokens"] as? NSNumber)?.intValue ?? 0
+            let parsedLimit = (context["context_window_limit"] as? NSNumber)?.intValue
+                ?? (context["limit"] as? NSNumber)?.intValue
+                ?? 1_000_000
+            let parsedRatio = (context["context_usage_ratio"] as? NSNumber)?.doubleValue
+                ?? (parsedLimit > 0 ? Double(parsedTokens) / Double(parsedLimit) : 0.0)
+            let parsedPercent = (context["percent"] as? NSNumber)?.doubleValue ?? (parsedRatio * 100.0)
+
             return QuotaSnapshot(
                 weeklyRemainingPct: (weekly["remaining_pct"] as? NSNumber)?.doubleValue ?? 100.0,
                 weeklyRefreshesIn: (weekly["refreshes_in"] as? String) ?? "--",
@@ -145,16 +153,16 @@ public final class MacMiniAPIClient {
                 rolling5hRemainingPct: (rolling5h["remaining_pct"] as? NSNumber)?.doubleValue ?? 100.0,
                 rolling5hRefreshesIn: (rolling5h["refreshes_in"] as? String) ?? "--",
                 rolling5hResetTimeTaipei: (rolling5h["reset_time_taipei"] as? String) ?? "",
-                contextPercent: (context["percent"] as? NSNumber)?.doubleValue ?? 0.0,
-                contextTokens: (context["current_tokens"] as? NSNumber)?.intValue ?? 0,
-                contextLimit: (context["limit"] as? NSNumber)?.intValue ?? 1_000_000,
+                contextPercent: parsedPercent,
+                contextTokens: parsedTokens,
+                contextLimit: parsedLimit,
+                contextUsageRatio: parsedRatio,
                 currentModel: (context["current_model"] as? String) ?? "gemini-3.8-flash-medium",
                 sessionId: (context["conversation_id"] as? String) ?? "N/A",
                 planTier: (quota["plan_tier"] as? String) ?? "Google AI Pro",
                 argonRemainingPct: (argon["remaining_pct"] as? NSNumber)?.doubleValue ?? 100.0,
                 argonRefreshesIn: (argon["refreshes_in"] as? String) ?? "--",
                 argonResetTimeTaipei: (argon["reset_time_taipei"] as? String) ?? "",
-                promptCredits: (credits["available_prompt_credits"] as? NSNumber)?.intValue ?? 0,
                 flowCredits: (credits["available_flow_credits"] as? NSNumber)?.intValue ?? 0,
                 monthlyPromptCredits: (credits["monthly_prompt_credits"] as? NSNumber)?.intValue ?? 0,
                 monthlyFlowCredits: (credits["monthly_flow_credits"] as? NSNumber)?.intValue ?? 0,
@@ -272,7 +280,11 @@ public final class MacMiniAPIClient {
             if ok {
                 let beforeTok = (compact["before_tokens"] as? NSNumber)?.intValue ?? 0
                 let afterTok = (compact["after_tokens"] as? NSNumber)?.intValue ?? 0
-                return (true, "壓縮完成：\(beforeTok.formatted()) ➔ \(afterTok.formatted()) tokens")
+                let limitTok = max(1, (compact["context_window_limit"] as? NSNumber)?.intValue ?? 1_000_000)
+                let beforePct = (compact["before_pct"] as? NSNumber)?.doubleValue ?? (Double(beforeTok) / Double(limitTok) * 100.0)
+                let afterPct = (compact["after_pct"] as? NSNumber)?.doubleValue ?? (Double(afterTok) / Double(limitTok) * 100.0)
+                let pctSummary = String(format: "%.0f%% ➔ %.0f%%", beforePct, afterPct)
+                return (true, "壓縮完成（\(pctSummary)，\(beforeTok.formatted()) ➔ \(afterTok.formatted()) tokens）")
             } else {
                 let err = (compact["error"] as? String) ?? "未知原因"
                 return (false, err)

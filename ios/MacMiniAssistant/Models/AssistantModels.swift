@@ -329,6 +329,9 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
     public var source: String?
     public var serverTurnId: Int?
     public var isUnread: Bool
+    public var isSystemNotice: Bool = false
+    public var systemNoticeIcon: String? = nil
+    public var isSystemNoticeLoading: Bool = false
 
     public var isBackgroundReport: Bool {
         source == "background_report"
@@ -346,7 +349,6 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         let trimmed = metadata?.widget_html?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty == false) ? trimmed : nil
     }
-
     public var assistantImageUrls: [URL] {
         guard let rawUrls = metadata?.image_urls, !rawUrls.isEmpty else { return [] }
         return rawUrls.compactMap { raw in
@@ -375,7 +377,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         metadata: TurnMetadata? = nil,
         source: String? = nil,
         serverTurnId: Int? = nil,
-        isUnread: Bool = false
+        isUnread: Bool = false,
+        isSystemNotice: Bool = false,
+        systemNoticeIcon: String? = nil,
+        isSystemNoticeLoading: Bool = false
     ) {
         self.id = id
         self.role = role
@@ -393,10 +398,13 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         self.source = source
         self.serverTurnId = serverTurnId
         self.isUnread = isUnread
+        self.isSystemNotice = isSystemNotice
+        self.systemNoticeIcon = systemNoticeIcon
+        self.isSystemNoticeLoading = isSystemNoticeLoading
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, role, content, timestamp, status, toolHistory, thoughtProcess, quickReplies, reportUrl, attachedImageData, attachedImagesData, attachedFileNames, metadata, source, serverTurnId, isUnread
+        case id, role, content, timestamp, status, toolHistory, thoughtProcess, quickReplies, reportUrl, attachedImageData, attachedImagesData, attachedFileNames, metadata, source, serverTurnId, isUnread, isSystemNotice, systemNoticeIcon, isSystemNoticeLoading
     }
 
     public init(from decoder: Decoder) throws {
@@ -417,6 +425,9 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         self.source = try container.decodeIfPresent(String.self, forKey: .source)
         self.serverTurnId = try container.decodeIfPresent(Int.self, forKey: .serverTurnId)
         self.isUnread = try container.decodeIfPresent(Bool.self, forKey: .isUnread) ?? false
+        self.isSystemNotice = try container.decodeIfPresent(Bool.self, forKey: .isSystemNotice) ?? false
+        self.systemNoticeIcon = try container.decodeIfPresent(String.self, forKey: .systemNoticeIcon)
+        self.isSystemNoticeLoading = try container.decodeIfPresent(Bool.self, forKey: .isSystemNoticeLoading) ?? false
     }
 }
 
@@ -513,10 +524,10 @@ public struct QuotaSnapshot: Equatable {
     public var contextPercent: Double
     public var contextTokens: Int
     public var contextLimit: Int
+    public var contextUsageRatio: Double
     public var currentModel: String
     public var sessionId: String
     public var planTier: String
-
     // Gemini 4 Argon
     public var argonRemainingPct: Double
     public var argonRefreshesIn: String
@@ -548,6 +559,7 @@ public struct QuotaSnapshot: Equatable {
         contextPercent: Double = 0.0,
         contextTokens: Int = 0,
         contextLimit: Int = 1_000_000,
+        contextUsageRatio: Double? = nil,
         currentModel: String = "gemini-3.8-flash-medium",
         sessionId: String = "N/A",
         planTier: String = "Google AI Pro",
@@ -574,6 +586,7 @@ public struct QuotaSnapshot: Equatable {
         self.contextPercent = contextPercent
         self.contextTokens = contextTokens
         self.contextLimit = contextLimit
+        self.contextUsageRatio = contextUsageRatio ?? (contextLimit > 0 ? Double(contextTokens) / Double(contextLimit) : contextPercent / 100.0)
         self.currentModel = currentModel
         self.sessionId = sessionId
         self.planTier = planTier

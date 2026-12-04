@@ -378,13 +378,27 @@ class BrainRouter:
         return {"cancelled": any_cancelled, "active_engine": self.active_engine_id, "details": results}
 
     def compact_session(self, timeout: float = 45.0) -> dict:
-        return self.get_engine().compact_session(timeout=timeout)
+        res = dict(self.get_engine().compact_session(timeout=timeout) or {})
+        limit = max(1, int(settings.CONTEXT_WINDOW_LIMIT or 1_000_000))
+        before_tokens = int(res.get("before_tokens") or 0)
+        after_tokens = int(res.get("after_tokens") or 0)
+        res["context_window_limit"] = limit
+        res["before_pct"] = round((before_tokens / limit) * 100.0, 1)
+        res["after_pct"] = round((after_tokens / limit) * 100.0, 1)
+        return res
 
     def get_status(self) -> dict:
         eng = self.get_engine()
-        status = eng.get_status()
+        status = dict(eng.get_status() or {})
         status["active_engine"] = eng.engine_id
         status["supports_quota"] = eng.supports_quota
+        limit = max(1, int(status.get("limit") or settings.CONTEXT_WINDOW_LIMIT or 1_000_000))
+        current_tokens = int(status.get("current_tokens") or 0)
+        ratio = round(current_tokens / limit, 6)
+        status["limit"] = limit
+        status["context_window_limit"] = limit
+        status["context_usage_ratio"] = ratio
+        status.setdefault("percent", round(ratio * 100.0, 2))
         status.setdefault("threshold", settings.CONTEXT_RESTART_THRESHOLD)
         return status
 
@@ -392,8 +406,9 @@ class BrainRouter:
         self.get_engine().trigger_restart_with_notification(reason=reason)
 
     def _maybe_schedule_auto_compact(self, engine: BaseBrainEngine) -> bool:
+        # 對話自動壓縮主控權交由前端自訂門檻（預設 20%）觸發；後端僅保留 >= 85% 極端高水位安全兜底
         limit = settings.CONTEXT_WINDOW_LIMIT
-        threshold = settings.CONTEXT_RESTART_THRESHOLD
+        threshold = max(0.85, float(settings.CONTEXT_RESTART_THRESHOLD))
         token_limit = int(limit * threshold)
         if token_limit <= 0:
             return False
@@ -409,7 +424,7 @@ class BrainRouter:
                 return False
             self._auto_compacting.add(engine.engine_id)
         print(
-            f"[BrainRouter] 🧹 {engine.engine_id} Context 已達門檻 "
+            f"[BrainRouter] 🧹 {engine.engine_id} Context 已達高水位安全門檻 "
             f"({current_tokens:,} >= {token_limit:,})，背景執行原生 /compact..."
         )
         threading.Thread(
@@ -442,6 +457,7 @@ class BrainRouter:
         media: Optional[List[dict]] = None,
         level: Optional[str] = None,
         model_override: Optional[str] = None,
+        record_history: bool = True,
     ) -> Generator[Tuple[str, str], None, dict]:
         eng = self.get_engine()
         effective_override = model_override or self.get_selected_model(eng.engine_id)
@@ -510,7 +526,7 @@ class BrainRouter:
                 meta["quick_replies"] = turn_result["quick_replies"]
                 turn_result["metadata"] = meta
 
-            if not turn_result.get("cancelled") or clean_reply:
+            if record_history and (not turn_result.get("cancelled") or clean_reply):
                 try:
                     saved_images = memory_manager.save_compressed_history_images(media)
                     actions = turn_result.get("actions") or [f"engine:{eng.engine_id}"]
@@ -534,12 +550,14 @@ class BrainRouter:
         media: Optional[List[dict]] = None,
         level: Optional[str] = None,
         model_override: Optional[str] = None,
+        record_history: bool = True,
     ) -> Tuple[str, List[str], float, float]:
         gen = self.send_query_stream(
             query,
             media=media,
             level=level,
             model_override=model_override,
+            record_history=record_history,
         )
         reply_parts: List[str] = []
         turn_result: dict = {}
