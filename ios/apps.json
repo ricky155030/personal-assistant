@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.11.2",
+          "buildVersion": "230",
+          "date": "2026-12-04T13:44:54Z",
+          "localizedDescription": "fix(ios): refine unread message styling and first-unread scroll anchoring",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.2/MacMiniAssistant.ipa",
+          "size": 5498750,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.11.1",
-          "buildVersion": "227",
-          "date": "2026-12-04T07:25:43Z",
-          "localizedDescription": "修正底部快捷列 Backlog 膠囊換行與排版對齊",
+          "buildVersion": "229",
+          "date": "2026-12-04T13:42:19Z",
+          "localizedDescription": "fix(ios): refine unread message styling and first-unread scroll anchoring",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.1/MacMiniAssistant.ipa",
-          "size": 5476730,
+          "size": 5498750,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "優化分享選單預覽徽章、雙模式快捷指令與多行輸入體驗",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.0/MacMiniAssistant.ipa",
           "size": 5219423,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.8.9",
-          "buildVersion": "211",
-          "date": "2026-11-30T10:08:38Z",
-          "localizedDescription": "重構設定頁並新增語音打斷開關、自動掛斷時間與快取診斷工具",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.8.9/MacMiniAssistant.ipa",
-          "size": 5161921,
           "minOSVersion": "17.0"
         }
       ]
