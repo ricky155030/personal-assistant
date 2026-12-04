@@ -15,7 +15,8 @@ import uuid
 from config import settings
 
 DEFAULT_BACKLOG_DB_PATH = settings.DATA_DIR / "backlog.db"
-VALID_STATUSES = {"pending", "dispatched", "completed", "archived"}
+VALID_STATUSES = {"pending", "refining", "ready", "dispatched", "completed", "archived"}
+ACTIVE_PENDING_STATUSES = ("pending", "refining", "ready")
 _LOCK = threading.Lock()
 
 
@@ -111,7 +112,13 @@ def list_backlog_items(
     with _LOCK:
         conn = _connect(db_path)
         try:
-            if filter_status and filter_status != "all":
+            if filter_status == "pending":
+                placeholders = ", ".join("?" for _ in ACTIVE_PENDING_STATUSES)
+                rows = conn.execute(
+                    f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY updated_at DESC LIMIT ?",
+                    (*ACTIVE_PENDING_STATUSES, safe_limit),
+                ).fetchall()
+            elif filter_status and filter_status != "all":
                 rows = conn.execute(
                     "SELECT * FROM backlog_items WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
                     (filter_status, safe_limit),
@@ -230,8 +237,10 @@ def count_pending_backlog(db_path: Optional[Path | str] = None) -> int:
     with _LOCK:
         conn = _connect(db_path)
         try:
+            placeholders = ", ".join("?" for _ in ACTIVE_PENDING_STATUSES)
             row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM backlog_items WHERE status = 'pending'"
+                f"SELECT COUNT(*) AS cnt FROM backlog_items WHERE status IN ({placeholders})",
+                ACTIVE_PENDING_STATUSES,
             ).fetchone()
             return int(row["cnt"]) if row else 0
         finally:
@@ -246,8 +255,8 @@ def build_dispatch_prompt(item: Dict[str, Any]) -> str:
 
     lines = [f"請執行 Backlog 提案任務（專案：`@{project}`）：**{title}**"]
     if context:
-        lines.append(f"\n【背景脈絡與技術方案】\n{context}")
+        lines.append(f"\n【背景脈絡與定案規格】\n{context}")
     if source_query:
         lines.append(f"\n【原始討論觸發】\n{source_query}")
-    lines.append("\n請依據專案規範直接規劃並完成實作與驗證。")
+    lines.append("\n請依據專案規範與上述規格直接規劃並完成實作與驗證。")
     return "".join(lines)

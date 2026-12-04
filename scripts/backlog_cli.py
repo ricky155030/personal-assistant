@@ -36,7 +36,7 @@ def main() -> int:
     p_add.add_argument("--source-query", default="", help="觸發時的使用者問題摘要")
 
     p_list = subparsers.add_parser("list", help="列出 Backlog 提案")
-    p_list.add_argument("--status", default="pending", help="狀態過濾（pending/dispatched/completed/archived/all）")
+    p_list.add_argument("--status", default="pending", help="狀態過濾（pending/refining/ready/dispatched/completed/archived/all）")
     p_list.add_argument("--limit", type=int, default=50, help="回傳筆數上限")
     p_list.add_argument("--json", action="store_true", help="以 JSON 格式輸出")
 
@@ -51,6 +51,7 @@ def main() -> int:
     p_update.add_argument("--title", default=None, help="更新提案標題")
     p_update.add_argument("--project", default=None, help="更新所屬專案名稱")
     p_update.add_argument("--context", default=None, help="更新技術脈絡與定案規格")
+    p_update.add_argument("--status", default=None, help="更新提案狀態（pending/refining/ready/dispatched/completed/archived）")
     args = parser.parse_args()
 
     if args.command == "add":
@@ -98,6 +99,7 @@ def main() -> int:
             title=args.title,
             project=args.project,
             context=args.context,
+            status=args.status,
             db_path=args.db,
         )
         if not updated:

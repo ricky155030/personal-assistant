@@ -10,7 +10,8 @@ struct BacklogDrawerView: View {
     @State private var filterMode: BacklogFilter = .pending
     @State private var items: [BacklogItem] = []
     @State private var isLoading: Bool = true
-    @State private var expandedIds: Set<String> = []
+    @State private var expandedItemId: String? = nil
+    @State private var readingSpecItem: BacklogItem? = nil
     @State private var dispatchingId: String? = nil
     @State private var deletingId: String? = nil
     @State private var quickTitle: String = ""
@@ -43,6 +44,7 @@ struct BacklogDrawerView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .onChange(of: filterMode) { _, _ in
+                    expandedItemId = nil
                     Task { await reload() }
                 }
 
@@ -147,6 +149,9 @@ struct BacklogDrawerView: View {
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
             }
+            .sheet(item: $readingSpecItem) { specItem in
+                BacklogSpecReaderSheet(item: specItem)
+            }
             .task {
                 await reload()
             }
@@ -155,10 +160,11 @@ struct BacklogDrawerView: View {
 
     @ViewBuilder
     private func backlogCardRow(_ item: BacklogItem) -> some View {
-        let isExpanded = expandedIds.contains(item.id)
+        let isExpanded = expandedItemId == item.id
         let isDispatching = dispatchingId == item.id
         let isDeleting = deletingId == item.id
-
+        let isReady = item.status == "ready"
+        let isPreDispatch = item.status == "pending" || item.status == "refining"
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("@\(item.project)")
@@ -191,26 +197,33 @@ struct BacklogDrawerView: View {
                         .lineLimit(isExpanded ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            if isExpanded {
-                                expandedIds.remove(item.id)
-                            } else {
-                                expandedIds.insert(item.id)
+                    HStack(spacing: 12) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                expandedItemId = isExpanded ? nil : item.id
                             }
+                        } label: {
+                            Text(isExpanded ? "收合脈絡" : "展開脈絡")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.cyan)
                         }
-                    } label: {
-                        Text(isExpanded ? "收合脈絡" : "展開脈絡")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.cyan)
+                        .buttonStyle(.plain)
+
+                        Button {
+                            readingSpecItem = item
+                        } label: {
+                            Label("檢視規格", systemImage: "doc.text.magnifyingglass")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.cyan.opacity(0.9))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    // 帶入討論（主推互動：保持 pending 狀態，關閉抽屜並帶入主對話討論）
+                    // 帶入討論（pending 顯示「帶入討論」，refining 顯示「繼續討論」）
                     Button {
                         dismiss()
                         onDiscussItem?(item)
@@ -218,7 +231,7 @@ struct BacklogDrawerView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "bubble.left.and.bubble.right.fill")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text("帶入討論")
+                            Text(item.status == "refining" ? "繼續討論" : "帶入討論")
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .foregroundColor(.white)
@@ -230,30 +243,31 @@ struct BacklogDrawerView: View {
                     .buttonStyle(.plain)
                     .disabled(isDispatching || isDeleting)
 
-                    // 一鍵派工
-                    Button {
-                        Task { await handleDispatch(item) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isDispatching {
-                                ProgressView()
-                                    .scaleEffect(0.7)
-                            } else {
-                                Image(systemName: "paperplane.fill")
-                                    .font(.system(size: 11, weight: .semibold))
+                    // 嚴格派工防護：唯有 ready 狀態才於操作列顯示醒目的橘色「一鍵派工」主按鈕
+                    if isReady {
+                        Button {
+                            Task { await handleDispatch(item) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isDispatching {
+                                    ProgressView()
+                                        .scaleEffect(0.7)
+                                } else {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                Text(isDispatching ? "派工中..." : "一鍵派工")
+                                    .font(.system(size: 12, weight: .semibold))
                             }
-                            Text(isDispatching ? "派工中..." : "一鍵派工")
-                                .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.orange)
+                            .clipShape(Capsule())
                         }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Color.orange)
-                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                        .disabled(isDispatching || isDeleting)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isDispatching || isDeleting)
-
                     if item.status != "completed" {
                         Button {
                             Task { await handleStatusChange(item, newStatus: "completed") }
@@ -314,6 +328,35 @@ struct BacklogDrawerView: View {
             .padding(.top, 2)
         }
         .padding(.vertical, 4)
+        .contextMenu {
+            if !item.context.isEmpty {
+                Button {
+                    readingSpecItem = item
+                } label: {
+                    Label("檢視規格全文", systemImage: "doc.text.magnifyingglass")
+                }
+            }
+
+            if isPreDispatch {
+                Button {
+                    Task { await handleStatusChange(item, newStatus: "ready") }
+                } label: {
+                    Label("標記為可派工 (Ready)", systemImage: "checkmark.seal.fill")
+                }
+
+                Button {
+                    Task { await handleDispatch(item) }
+                } label: {
+                    Label("直接派工（跳過討論）", systemImage: "paperplane.fill")
+                }
+            } else if isReady {
+                Button {
+                    Task { await handleDispatch(item) }
+                } label: {
+                    Label("一鍵派工", systemImage: "paperplane.fill")
+                }
+            }
+        }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) {
                 Task { await handleDelete(item) }
@@ -327,10 +370,13 @@ struct BacklogDrawerView: View {
     private func statusBadge(for status: String) -> some View {
         let (label, color): (String, Color) = {
             switch status {
+            case "pending": return ("待整理", .blue)
+            case "refining": return ("討論中", .cyan)
+            case "ready": return ("可派工", .green)
             case "dispatched": return ("已派工", .orange)
             case "completed": return ("已完成", .green)
             case "archived": return ("已封存", .gray)
-            default: return ("待處理", .blue)
+            default: return ("待整理", .blue)
             }
         }()
         Text(label)
@@ -462,5 +508,169 @@ private struct AddBacklogItemSheet: View {
                 }
             }
         }
+    }
+}
+
+/// 共用半屏 Markdown 規格全文閱讀抽屜：支援 Markdown 渲染預覽與原生 UITextView 自由反白選字切換。
+struct BacklogSpecReaderSheet: View {
+    let item: BacklogItem
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("chatBaseFontSize") private var chatBaseFontSize: Double = 15.0
+    @State private var isSelectableMode: Bool = false
+    @State private var copiedAll: Bool = false
+
+    private var specContent: String {
+        let trimmed = item.context.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "（尚無詳細規格內容，可先帶入對話與助理討論收斂。）" : item.context
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(red: 0.05, green: 0.07, blue: 0.14).ignoresSafeArea()
+
+                VStack(alignment: .leading, spacing: 12) {
+                    // 頂部標題、專案標籤與狀態徽章
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("@\(item.project)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.cyan.opacity(0.16))
+                                .clipShape(Capsule())
+
+                            readerStatusBadge(for: item.status)
+
+                            Spacer()
+                        }
+
+                        Text(item.title)
+                            .font(.system(size: 16.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+
+                    // 操作列：Markdown 預覽 / 自由選字模式切換 + 複製全文
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isSelectableMode.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: isSelectableMode ? "doc.richtext" : "selection.pin.in.out")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(isSelectableMode ? "Markdown 預覽" : "自由選字")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(Color.cyan.opacity(0.14))
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(Color.cyan.opacity(0.35), lineWidth: 0.8)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            UIPasteboard.general.string = specContent
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            copiedAll = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                                copiedAll = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copiedAll ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Text(copiedAll ? "已複製" : "複製全文")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(copiedAll ? .green : .cyan)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill((copiedAll ? Color.green : Color.cyan).opacity(0.15))
+                                    .overlay(
+                                        Capsule()
+                                            .stroke((copiedAll ? Color.green : Color.cyan).opacity(0.35), lineWidth: 0.8)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+
+                    // 內容視圖：Markdown 預覽 或 UITextView 自由反白複製
+                    Group {
+                        if isSelectableMode {
+                            SelectableUITextView(text: specContent, fontSize: max(15.0, chatBaseFontSize + 0.5))
+                        } else {
+                            ScrollView {
+                                MarkdownMessageView(content: specContent)
+                                    .padding(14)
+                            }
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                            )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
+                }
+            }
+            .navigationTitle("提案規格全文")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .bold()
+                }
+            }
+        }
+        .presentationDetents([.fraction(0.75), .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private func readerStatusBadge(for status: String) -> some View {
+        let (label, color): (String, Color) = {
+            switch status {
+            case "pending": return ("待整理", .blue)
+            case "refining": return ("討論中", .cyan)
+            case "ready": return ("可派工", .green)
+            case "dispatched": return ("已派工", .orange)
+            case "completed": return ("已完成", .green)
+            case "archived": return ("已封存", .gray)
+            default: return ("待整理", .blue)
+            }
+        }()
+        Text(label)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.16))
+            .clipShape(Capsule())
     }
 }

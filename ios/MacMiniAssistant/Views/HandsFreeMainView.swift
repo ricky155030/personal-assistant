@@ -189,6 +189,7 @@ struct HandsFreeMainView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var quotedMessage: ChatMessage? = nil
     @State private var discussingBacklogItem: BacklogItem? = nil
+    @State private var readingBacklogSpecItem: BacklogItem? = nil
     @State private var herdrProjects: [HerdrProjectInfo] = []
     @State private var showMentionPicker: Bool = false
     @State private var mentionQuery: String = ""
@@ -344,6 +345,9 @@ struct HandsFreeMainView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $readingBacklogSpecItem) { specItem in
+            BacklogSpecReaderSheet(item: specItem)
         }
         .sheet(isPresented: $showBackgroundTasksSheet) {
             BackgroundTasksSheetView(coordinator: coordinator)
@@ -2204,6 +2208,27 @@ struct HandsFreeMainView: View {
 
                     Spacer()
 
+                    if !backlogItem.context.isEmpty {
+                        Button(action: {
+                            haptic.impactOccurred()
+                            readingBacklogSpecItem = backlogItem
+                        }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("展開全文")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.cyan.opacity(0.18))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("展開 Backlog 規格全文")
+                    }
+
                     Button(action: {
                         haptic.impactOccurred()
                         discussingBacklogItem = nil
@@ -2518,9 +2543,22 @@ struct HandsFreeMainView: View {
                                 if !backlogItem.context.isEmpty {
                                     headerParts.append("提案脈絡：\(backlogItem.context)")
                                 }
-                                headerParts.append("（目前維持 pending 待處理狀態，先與主人討論確認作法與細節，尚未派工）")
+                                headerParts.append("（目前進入 refining 討論收斂狀態，先與主人討論確認作法與細節，尚未派工）")
                                 let header = headerParts.joined(separator: "\n")
                                 coordinator.textInput = userText.isEmpty ? header : "\(header)\n\n\(userText)"
+                                if backlogItem.status == "pending" {
+                                    let targetId = backlogItem.id
+                                    Task {
+                                        if let res = await MacMiniAPIClient.shared.updateBacklogStatus(id: targetId, status: "refining") {
+                                            await MainActor.run {
+                                                if var snap = coordinator.quotaSnapshot {
+                                                    snap.pendingBacklogCount = res.pendingCount
+                                                    coordinator.quotaSnapshot = snap
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 discussingBacklogItem = nil
                             }
                             let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)

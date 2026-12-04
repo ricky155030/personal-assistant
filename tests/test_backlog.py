@@ -152,3 +152,62 @@ def test_backlog_cli_workflow(tmp_path: Path):
         [sys.executable, str(script), "--db", str(db_file), "done", item_id]
     )
     assert store.count_pending_backlog(db_path=db_file) == 0
+
+
+def test_backlog_tri_state_lifecycle_and_counts(tmp_path: Path):
+    db_file = tmp_path / "tri_state.db"
+
+    it_pending = store.add_backlog_item(
+        title="三態待整理提案",
+        project="personal-assistant",
+        context="初步想法",
+        db_path=db_file,
+    )
+    it_refining = store.add_backlog_item(
+        title="三態討論中提案",
+        project="personal-assistant",
+        context="正在收斂取捨",
+        db_path=db_file,
+    )
+    it_ready = store.add_backlog_item(
+        title="三態可派工提案",
+        project="personal-assistant",
+        context="## 目標\n完成規格收斂與驗收條件",
+        db_path=db_file,
+    )
+
+    # 推進狀態：pending -> refining -> ready
+    u_refining = store.update_backlog_item(it_refining["id"], status="refining", db_path=db_file)
+    assert u_refining is not None and u_refining["status"] == "refining"
+    u_ready = store.update_backlog_item(it_ready["id"], status="ready", db_path=db_file)
+    assert u_ready is not None and u_ready["status"] == "ready"
+
+    # count_pending_backlog 與 list_backlog_items(status="pending") 應涵蓋三態活躍提案
+    assert store.count_pending_backlog(db_path=db_file) == 3
+    active_items = store.list_backlog_items(status="pending", db_path=db_file)
+    assert len(active_items) == 3
+    assert {it["id"] for it in active_items} == {it_pending["id"], it_refining["id"], it_ready["id"]}
+
+    # 單一狀態精準過濾
+    assert [it["id"] for it in store.list_backlog_items(status="refining", db_path=db_file)] == [it_refining["id"]]
+    assert [it["id"] for it in store.list_backlog_items(status="ready", db_path=db_file)] == [it_ready["id"]]
+
+    # build_dispatch_prompt 保留結構化標題
+    prompt = store.build_dispatch_prompt(u_ready)
+    assert "## 目標" in prompt
+    assert "完成規格收斂與驗收條件" in prompt
+
+    # 派工後自活躍計數扣除
+    store.mark_backlog_dispatched(it_ready["id"], task_id="herdr-tri", db_path=db_file)
+    assert store.count_pending_backlog(db_path=db_file) == 2
+
+    # CLI update --status 支援
+    script = Path(__file__).resolve().parent.parent / "scripts" / "backlog_cli.py"
+    subprocess.check_call([
+        sys.executable, str(script), "--db", str(db_file),
+        "update", it_pending["id"], "--status", "ready", "--context", "## 目標\nCLI 升級測試"
+    ])
+    refreshed = store.get_backlog_item(it_pending["id"], db_path=db_file)
+    assert refreshed is not None
+    assert refreshed["status"] == "ready"
+    assert "## 目標" in refreshed["context"]
