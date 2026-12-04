@@ -14,11 +14,11 @@
       "versions": [
         {
           "version": "1.12.1",
-          "buildVersion": "234",
-          "date": "2026-12-04T14:49:30Z",
-          "localizedDescription": "Backlog 新增快速輸入、帶入討論與卡片刪除按鈕",
+          "buildVersion": "235",
+          "date": "2026-12-04T21:19:16Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.12.1/MacMiniAssistant.ipa",
-          "size": 5570314,
+          "size": 5570315,
           "minOSVersion": "17.0"
         },
         {

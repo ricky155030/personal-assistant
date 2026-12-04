@@ -85,7 +85,6 @@ else:
 
 for p in [
     os.path.join(dir_path, "static", "apps.json"),
-    os.path.expanduser("~/Workspace/market-ticker/backend/static/apps.json"),
 ]:
     if os.path.exists(p):
         try:
@@ -233,7 +232,7 @@ with open(public_apps_json, "w", encoding="utf-8") as f:
     json.dump(public_data, f, ensure_ascii=False, indent=2)
 print(f"✅ 公開軟體源 ios/apps.json 已更新為 v{next_ver} (Build {next_build})")
 
-# 4b. 更新本機 static/apps.json（向下相容）
+# 4b. 更新本機統一 static/apps.json（保留既有其他 App 如 com.hungwei.MarketTicker）
 env_path = os.path.join(dir_path, ".env")
 tailscale_domain = ""
 if os.path.exists(env_path):
@@ -244,6 +243,16 @@ if os.path.exists(env_path):
 
 default_server_base = f"http://{tailscale_domain}:8899" if tailscale_domain else "http://127.0.0.1:8899"
 base_server_url = os.environ.get("BASE_SERVER_URL", default_server_base)
+
+local_apps_path = os.path.join(dir_path, "static", "apps.json")
+existing_local_apps = []
+if os.path.exists(local_apps_path):
+    try:
+        with open(local_apps_path, "r", encoding="utf-8") as lf:
+            existing_local_data = json.load(lf)
+        existing_local_apps = existing_local_data.get("apps", [])
+    except Exception:
+        existing_local_apps = []
 
 local_app_entry = dict(public_data["apps"][0])
 local_app_entry["iconURL"] = f"{base_server_url}/static/icon.png"
@@ -257,63 +266,28 @@ local_app_entry["versions"] = [{
     "minOSVersion": "17.0",
 }]
 
+target_bundle_id = local_app_entry["bundleIdentifier"]
+merged_local_apps = []
+replaced = False
+for app in existing_local_apps:
+    if app.get("bundleIdentifier") == target_bundle_id:
+        merged_local_apps.append(local_app_entry)
+        replaced = True
+    else:
+        merged_local_apps.append(app)
+if not replaced:
+    merged_local_apps.insert(0, local_app_entry)
+
 local_data = {
     "name": "Personal Assistant Repo",
     "identifier": os.environ.get("REPO_IDENTIFIER", "com.hungwei.altstore.repo"),
     "sourceURL": f"{base_server_url}/static/apps.json",
-    "apps": [local_app_entry],
+    "apps": merged_local_apps,
 }
 
-with open(os.path.join(dir_path, "static", "apps.json"), "w", encoding="utf-8") as f:
+with open(local_apps_path, "w", encoding="utf-8") as f:
     json.dump(local_data, f, ensure_ascii=False, indent=2)
-
-# 4c. 同步至外部已訂閱軟體源 (market-ticker/backend/static)
-default_market_repo = os.path.expanduser("~/Workspace/market-ticker/backend/static/apps.json")
-market_repo_path = os.environ.get("MARKET_TICKER_REPO_PATH", default_market_repo if os.path.exists(default_market_repo) else "")
-if market_repo_path and os.path.exists(market_repo_path):
-    try:
-        with open(market_repo_path, "r", encoding="utf-8") as mf:
-            mdata = json.load(mf)
-        target_dir = os.path.dirname(market_repo_path)
-        shutil.copyfile(os.path.join(dir_path, "static", "MacMiniAssistant.ipa"), os.path.join(target_dir, "MacMiniAssistant.ipa"))
-
-        apps_list = mdata.get("apps", [])
-        bundle_id = local_app_entry["bundleIdentifier"]
-        source_url = mdata.get("sourceURL", "")
-        if source_url and "/" in source_url:
-            inferred_base = "/".join(source_url.split("/")[:3])
-        elif tailscale_domain:
-            inferred_base = f"http://{tailscale_domain}:8765"
-        else:
-            inferred_base = "http://127.0.0.1:8765"
-        market_base_url = os.environ.get("MARKET_BASE_URL", inferred_base)
-
-        apps_list = [a for a in apps_list if not (a.get("name") == "MacMiniAssistant" and a.get("bundleIdentifier") != bundle_id)]
-        found = False
-        for app in apps_list:
-            if app.get("bundleIdentifier") == bundle_id:
-                app["versions"] = [{
-                    "version": next_ver,
-                    "buildVersion": str(next_build),
-                    "date": date_str,
-                    "localizedDescription": changelog,
-                    "downloadURL": f"{market_base_url}/static/MacMiniAssistant.ipa",
-                    "size": file_size,
-                    "minOSVersion": "17.0",
-                }]
-                found = True
-                break
-        if not found:
-            market_app_entry = dict(local_app_entry)
-            market_app_entry["iconURL"] = f"{market_base_url}/static/assistant_icon.png"
-            market_app_entry["versions"][0]["downloadURL"] = f"{market_base_url}/static/MacMiniAssistant.ipa"
-            apps_list.append(market_app_entry)
-        mdata["apps"] = apps_list
-        with open(market_repo_path, "w", encoding="utf-8") as mf:
-            json.dump(mdata, mf, ensure_ascii=False, indent=2)
-        print("✅ 同步至外部已訂閱軟體源 (market-ticker) 成功！")
-    except Exception as e:
-        print(f"⚠️ 同步至外部軟體源失敗: {e}")
+print(f"✅ 本機統一軟體源 static/apps.json 已更新為 v{next_ver} (Build {next_build})，並保留其他 App 條目！")
 PYEOF
 
 # 5. 若非 --local-only，提交版本清單並自動建立 GitHub Release
