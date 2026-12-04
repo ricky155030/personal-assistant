@@ -46,6 +46,11 @@ def main() -> int:
     p_archive = subparsers.add_parser("archive", help="封存提案 (archived)")
     p_archive.add_argument("item_id", help="提案 ID")
 
+    p_update = subparsers.add_parser("update", help="更新既有 Backlog 提案標題、專案或定案規格脈絡")
+    p_update.add_argument("item_id", help="提案 ID")
+    p_update.add_argument("--title", default=None, help="更新提案標題")
+    p_update.add_argument("--project", default=None, help="更新所屬專案名稱")
+    p_update.add_argument("--context", default=None, help="更新技術脈絡與定案規格")
     args = parser.parse_args()
 
     if args.command == "add":
@@ -87,6 +92,19 @@ def main() -> int:
         print(json.dumps({"status": "ok", "item": updated}, ensure_ascii=False))
         return 0
 
+    if args.command == "update":
+        updated = update_backlog_item(
+            args.item_id,
+            title=args.title,
+            project=args.project,
+            context=args.context,
+            db_path=args.db,
+        )
+        if not updated:
+            print(f"找不到提案 ID: {args.item_id}", file=sys.stderr)
+            return 1
+        print(json.dumps({"status": "ok", "item": updated}, ensure_ascii=False))
+        return 0
     return 1
 
 
