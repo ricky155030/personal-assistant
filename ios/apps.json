@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.12.1",
+          "buildVersion": "234",
+          "date": "2026-12-04T14:49:30Z",
+          "localizedDescription": "Backlog 新增快速輸入、帶入討論與卡片刪除按鈕",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.12.1/MacMiniAssistant.ipa",
+          "size": 5570314,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.12.0",
           "buildVersion": "232",
           "date": "2026-12-04T14:36:22Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "左上角模型名稱改為模型+XH/H/M/L簡寫並移除向下箭頭",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.2/MacMiniAssistant.ipa",
           "size": 5231518,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.9.1",
-          "buildVersion": "215",
-          "date": "2026-11-30T14:53:15Z",
-          "localizedDescription": "pre-flight: header capsule overflow and compact send guard",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.1/MacMiniAssistant.ipa",
-          "size": 5233979,
           "minOSVersion": "17.0"
         }
       ]
