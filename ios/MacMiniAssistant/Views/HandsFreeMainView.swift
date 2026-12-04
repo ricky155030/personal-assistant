@@ -188,6 +188,7 @@ struct HandsFreeMainView: View {
     @State private var showAttachmentSheet: Bool = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var quotedMessage: ChatMessage? = nil
+    @State private var discussingBacklogItem: BacklogItem? = nil
     @State private var herdrProjects: [HerdrProjectInfo] = []
     @State private var showMentionPicker: Bool = false
     @State private var mentionQuery: String = ""
@@ -322,6 +323,17 @@ struct HandsFreeMainView: View {
                         coordinator.quotaSnapshot = snap
                     }
                     coordinator.sendQuickReply(prompt)
+                },
+                onDiscussItem: { item in
+                    haptic.impactOccurred()
+                    quotedMessage = nil
+                    discussingBacklogItem = item
+                    if coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        coordinator.textInput = "我們來討論這個 Backlog 提案的作法與細節："
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        isInputFocused = true
+                    }
                 },
                 onPendingCountChanged: { newCount in
                     if var snap = coordinator.quotaSnapshot {
@@ -2159,6 +2171,60 @@ struct HandsFreeMainView: View {
                         .fill(Color.white.opacity(0.08))
                 )
             }
+            if let backlogItem = discussingBacklogItem {
+                HStack(spacing: 8) {
+                    Rectangle()
+                        .fill(Color.cyan)
+                        .frame(width: 3)
+                        .cornerRadius(2)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("討論 Backlog 提案：\(backlogItem.title)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(.cyan)
+                                .lineLimit(1)
+
+                            Text("@\(backlogItem.project)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan.opacity(0.9))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.cyan.opacity(0.16))
+                                .clipShape(Capsule())
+                        }
+
+                        if !backlogItem.context.isEmpty {
+                            Text(backlogItem.context.replacingOccurrences(of: "\n", with: " "))
+                                .font(.system(size: 12))
+                                .foregroundColor(Color(white: 0.78))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer()
+
+                    Button(action: {
+                        haptic.impactOccurred()
+                        discussingBacklogItem = nil
+                    }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(Color(white: 0.55))
+                    }
+                    .accessibilityLabel("取消討論 Backlog 提案")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.cyan.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
+                        )
+                )
+            }
 
             if coordinator.isFetchingLocation || coordinator.pendingLocationLabel != nil || !coordinator.pendingFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -2358,7 +2424,7 @@ struct HandsFreeMainView: View {
                     text: $coordinator.textInput,
                     prompt: Text(
                         coordinator.isCompactingContext
-                            ? "記憶壓縮中，請稍候..."
+                            ? "正在壓縮對話記憶，請稍候..."
                             : (coordinator.isRestartingBrain ? "大腦重開中，請稍候..." : "問問助理")
                     )
                     .foregroundColor(Color(white: 0.55)),
@@ -2428,7 +2494,8 @@ struct HandsFreeMainView: View {
                         || !coordinator.pendingImagesData.isEmpty
                         || coordinator.pendingImageData != nil
                         || !coordinator.pendingFiles.isEmpty
-                        || coordinator.pendingLocationLabel != nil {
+                        || coordinator.pendingLocationLabel != nil
+                        || discussingBacklogItem != nil {
                         // 有文字或已附加照片時：顯示藍色 ↑ 送出按鈕（若輸入框含 @已知專案，自動夾帶專案路徑與派工討論標記送交主大腦）
                         Button(action: {
                             haptic.impactOccurred()
@@ -2442,6 +2509,19 @@ struct HandsFreeMainView: View {
                                 let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                 coordinator.textInput = "【引用\(roleLabel)：『\(truncated)』】\n\(userText)"
                                 quotedMessage = nil
+                            }
+                            if let backlogItem = discussingBacklogItem {
+                                let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                var headerParts = [
+                                    "【討論 Backlog 提案｜ID: \(backlogItem.id)｜專案: @\(backlogItem.project)｜標題：\(backlogItem.title)】"
+                                ]
+                                if !backlogItem.context.isEmpty {
+                                    headerParts.append("提案脈絡：\(backlogItem.context)")
+                                }
+                                headerParts.append("（目前維持 pending 待處理狀態，先與主人討論確認作法與細節，尚未派工）")
+                                let header = headerParts.joined(separator: "\n")
+                                coordinator.textInput = userText.isEmpty ? header : "\(header)\n\n\(userText)"
+                                discussingBacklogItem = nil
                             }
                             let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
                             let mentionedProjects = matchedHerdrProjects(in: userText)

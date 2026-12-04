@@ -3,6 +3,7 @@ import SwiftUI
 /// 對話待辦提案池抽屜：管理對話中衍生之架構優化、技術債與跨專案待辦提案，支援篩選、新增、封存與一鍵派工。
 struct BacklogDrawerView: View {
     var onDispatchPrompt: (String, Int) -> Void
+    var onDiscussItem: ((BacklogItem) -> Void)? = nil
     var onPendingCountChanged: ((Int) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -11,6 +12,9 @@ struct BacklogDrawerView: View {
     @State private var isLoading: Bool = true
     @State private var expandedIds: Set<String> = []
     @State private var dispatchingId: String? = nil
+    @State private var deletingId: String? = nil
+    @State private var quickTitle: String = ""
+    @State private var isQuickCreating: Bool = false
     @State private var showAddSheet: Bool = false
     @State private var errorMessage: String? = nil
 
@@ -42,6 +46,44 @@ struct BacklogDrawerView: View {
                     Task { await reload() }
                 }
 
+                // 頂部內嵌快速新增列（僅需輸入一句話即可建立 general 待處理提案）
+                HStack(spacing: 8) {
+                    TextField("快速記下想法或待辦，按送出即收錄...", text: $quickTitle)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 14))
+                        .submitLabel(.send)
+                        .disabled(isQuickCreating)
+                        .onSubmit {
+                            Task { await handleQuickAdd() }
+                        }
+
+                    Button {
+                        Task { await handleQuickAdd() }
+                    } label: {
+                        Group {
+                            if isQuickCreating {
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.system(size: 20, weight: .semibold))
+                            }
+                        }
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            Circle()
+                                .fill(quickTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary.opacity(0.35) : Color.cyan)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(quickTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isQuickCreating)
+                    .accessibilityLabel("快速新增提案")
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+
                 if let err = errorMessage {
                     Text(err)
                         .font(.caption)
@@ -58,7 +100,7 @@ struct BacklogDrawerView: View {
                         ContentUnavailableView(
                             filterMode == .pending ? "目前無待處理提案" : "Backlog 尚無紀錄",
                             systemImage: "tray",
-                            description: Text("對話中討論到的架構優化或「先記下來」的技術待辦會自動收錄於此，也可點擊右上角 ＋ 手動新增。")
+                            description: Text("對話中討論到的架構優化或「先記下來」的技術待辦會自動收錄於此，也可點擊左上角 ＋ 手動新增。")
                         )
                     } else {
                         List {
@@ -115,6 +157,7 @@ struct BacklogDrawerView: View {
     private func backlogCardRow(_ item: BacklogItem) -> some View {
         let isExpanded = expandedIds.contains(item.id)
         let isDispatching = dispatchingId == item.id
+        let isDeleting = deletingId == item.id
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -165,73 +208,115 @@ struct BacklogDrawerView: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    Task { await handleDispatch(item) }
-                } label: {
-                    HStack(spacing: 5) {
-                        if isDispatching {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                        } else {
-                            Image(systemName: "paperplane.fill")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // 帶入討論（主推互動：保持 pending 狀態，關閉抽屜並帶入主對話討論）
+                    Button {
+                        dismiss()
+                        onDiscussItem?(item)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bubble.left.and.bubble.right.fill")
                                 .font(.system(size: 11, weight: .semibold))
+                            Text("帶入討論")
+                                .font(.system(size: 12, weight: .semibold))
                         }
-                        Text(isDispatching ? "派工中..." : "一鍵派工")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.orange)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isDispatching)
-
-                if item.status != "completed" {
-                    Button {
-                        Task { await handleStatusChange(item, newStatus: "completed") }
-                    } label: {
-                        Label("完成", systemImage: "checkmark.circle")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.green.opacity(0.14))
-                            .clipShape(Capsule())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.cyan)
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                }
+                    .disabled(isDispatching || isDeleting)
 
-                if item.status != "archived" {
+                    // 一鍵派工
                     Button {
-                        Task { await handleStatusChange(item, newStatus: "archived") }
+                        Task { await handleDispatch(item) }
                     } label: {
-                        Label("封存", systemImage: "archivebox")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.secondary.opacity(0.14))
-                            .clipShape(Capsule())
+                        HStack(spacing: 4) {
+                            if isDispatching {
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                            } else {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(isDispatching ? "派工中..." : "一鍵派工")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.orange)
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                }
+                    .disabled(isDispatching || isDeleting)
 
-                Spacer()
+                    if item.status != "completed" {
+                        Button {
+                            Task { await handleStatusChange(item, newStatus: "completed") }
+                        } label: {
+                            Label("完成", systemImage: "checkmark.circle")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.green)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.green.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDispatching || isDeleting)
+                    }
+
+                    if item.status != "archived" {
+                        Button {
+                            Task { await handleStatusChange(item, newStatus: "archived") }
+                        } label: {
+                            Label("封存", systemImage: "archivebox")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.secondary.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDispatching || isDeleting)
+                    }
+
+                    // 直接刪除按鈕
+                    Button {
+                        Task { await handleDelete(item) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isDeleting {
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                            } else {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text("刪除")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundColor(.red)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.14))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDispatching || isDeleting)
+                }
             }
             .padding(.top, 2)
         }
         .padding(.vertical, 4)
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) {
-                Task {
-                    if let res = await MacMiniAPIClient.shared.deleteBacklogItem(id: item.id) {
-                        onPendingCountChanged?(res.pendingCount)
-                        await reload()
-                    }
-                }
+                Task { await handleDelete(item) }
             } label: {
                 Label("刪除", systemImage: "trash")
             }
@@ -288,6 +373,38 @@ struct BacklogDrawerView: View {
             dispatchingId = nil
             errorMessage = "派工請求失敗，請稍後再試。"
         }
+    }
+
+    private func handleQuickAdd() async {
+        let trimmed = quickTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isQuickCreating else { return }
+        isQuickCreating = true
+        errorMessage = nil
+        if let res = await MacMiniAPIClient.shared.createBacklogItem(
+            title: trimmed,
+            project: "general",
+            context: ""
+        ) {
+            quickTitle = ""
+            onPendingCountChanged?(res.pendingCount)
+            await reload()
+        } else {
+            errorMessage = "快速新增失敗，請確認 Mac mini 連線。"
+        }
+        isQuickCreating = false
+    }
+
+    private func handleDelete(_ item: BacklogItem) async {
+        guard deletingId == nil else { return }
+        deletingId = item.id
+        errorMessage = nil
+        if let res = await MacMiniAPIClient.shared.deleteBacklogItem(id: item.id) {
+            onPendingCountChanged?(res.pendingCount)
+            await reload()
+        } else {
+            errorMessage = "刪除失敗，請稍後再試。"
+        }
+        deletingId = nil
     }
 
     private func formattedTime(_ iso: String) -> String {
