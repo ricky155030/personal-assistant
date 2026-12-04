@@ -162,6 +162,7 @@ public final class MacMiniAPIClient {
                 thirdPartyRefreshesIn: (p3Weekly["refreshes_in"] as? String) ?? "--",
                 activeTaskCount: (bgTasks["running_count"] as? NSNumber)?.intValue ?? activeNames.count,
                 activeTaskNames: activeNames,
+                pendingBacklogCount: (root["pending_backlog_count"] as? NSNumber)?.intValue ?? 0,
                 gateways: parsedGateways
             )
         } catch {
@@ -1041,6 +1042,114 @@ public final class MacMiniAPIClient {
             }
             let decoded = try JSONDecoder().decode(ArtifactsResponse.self, from: data)
             return decoded.artifacts
+        } catch {
+            return nil
+        }
+
+    // MARK: - 對話待辦提案池 (Backlog)
+
+    public func fetchBacklog(status: String = "pending") async -> BacklogListResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var components = URLComponents(string: "\(cleanBase)/api/backlog")
+        components?.queryItems = [URLQueryItem(name: "status", value: status)]
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BacklogListResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    public func createBacklogItem(
+        title: String,
+        project: String = "general",
+        context: String = "",
+        sourceQuery: String = ""
+    ) async -> BacklogMutationResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        let payload: [String: String] = [
+            "title": title,
+            "project": project,
+            "context": context,
+            "source_query": sourceQuery
+        ]
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BacklogMutationResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    public func updateBacklogStatus(id: String, status: String) async -> BacklogMutationResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog/\(id)") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["status": status])
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BacklogMutationResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    public func deleteBacklogItem(id: String) async -> BacklogMutationResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog/\(id)") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BacklogMutationResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    public func dispatchBacklogItem(id: String) async -> BacklogDispatchResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog/\(id)/dispatch") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BacklogDispatchResponse.self, from: data)
         } catch {
             return nil
         }

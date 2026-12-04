@@ -164,7 +164,7 @@ struct HandsFreeMainView: View {
 
     @State private var showQuotaSheet: Bool = false
     @State private var showQuickPromptDrawer: Bool = false
-    @State private var showArtifactsSheet: Bool = false
+    @State private var showBacklogDrawer: Bool = false
     @State private var showBackgroundTasksSheet: Bool = false
     @State private var quickPrompts: [QuickPromptPreset] = QuickPromptStore.loadPresets()
     @State private var showSettings: Bool = false
@@ -312,15 +312,24 @@ struct HandsFreeMainView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showArtifactsSheet) {
-            ArtifactsDrawerView { artifact in
-                haptic.impactOccurred()
-                quotedMessage = ChatMessage(
-                    role: .assistant,
-                    content: "產物「\(artifact.title)」：\(artifact.url)"
-                )
-                isInputFocused = true
-            }
+        .sheet(isPresented: $showBacklogDrawer) {
+            BacklogDrawerView(
+                onDispatchPrompt: { prompt, newCount in
+                    haptic.impactOccurred()
+                    isInputFocused = false
+                    if var snap = coordinator.quotaSnapshot {
+                        snap.pendingBacklogCount = newCount
+                        coordinator.quotaSnapshot = snap
+                    }
+                    coordinator.sendQuickReply(prompt)
+                },
+                onPendingCountChanged: { newCount in
+                    if var snap = coordinator.quotaSnapshot {
+                        snap.pendingBacklogCount = newCount
+                        coordinator.quotaSnapshot = snap
+                    }
+                }
+            )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -1881,6 +1890,7 @@ struct HandsFreeMainView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if showQuickSkillBar && coordinator.pendingImagesData.isEmpty && coordinator.pendingImageData == nil {
                 let activeTasks = coordinator.quotaSnapshot?.activeTaskCount ?? 0
+                let pendingBacklog = coordinator.quotaSnapshot?.pendingBacklogCount ?? 0
                 HStack(spacing: 8) {
                     Button(action: {
                         haptic.impactOccurred()
@@ -1899,14 +1909,32 @@ struct HandsFreeMainView: View {
                     Button(action: {
                         haptic.impactOccurred()
                         isInputFocused = false
-                        showArtifactsSheet = true
+                        showBacklogDrawer = true
                     }) {
-                        Label("產物", systemImage: "shippingbox.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 34)
-                            .liquidGlass(in: Capsule())
+                        HStack(spacing: 5) {
+                            Image(systemName: "tray.full.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(pendingBacklog > 0 ? .orange : .secondary)
+                            Text("Backlog")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.primary)
+                            if pendingBacklog > 0 {
+                                Text("\(pendingBacklog)")
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 6)
+                                    .frame(minWidth: 18, minHeight: 16)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color.orange.opacity(0.18))
+                                            .overlay(Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 0.8))
+                                    )
+                                    .monospacedDigit()
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                        .liquidGlass(in: Capsule())
                     }
                     .buttonStyle(.plain)
 

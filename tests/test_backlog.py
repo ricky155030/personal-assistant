@@ -1,0 +1,154 @@
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+from fastapi.testclient import TestClient
+import pytest
+
+import backlog_store as store
+import main
+
+
+def test_backlog_store_crud_and_dispatch(tmp_path: Path):
+    db_file = tmp_path / "backlog.db"
+
+    item1 = store.add_backlog_item(
+        title="重構行情快取鎖機制",
+        project="market-ticker",
+        context="高併發輪詢時需避免阻塞主執行緒",
+        source_query="行情更新偶發延遲",
+        db_path=db_file,
+    )
+    item2 = store.add_backlog_item(
+        title="補齊排程器異常告警",
+        project="personal-assistant",
+        db_path=db_file,
+    )
+
+    assert item1["status"] == "pending"
+    assert item1["project"] == "market-ticker"
+    assert store.count_pending_backlog(db_path=db_file) == 2
+
+    pending_items = store.list_backlog_items(status="pending", db_path=db_file)
+    assert len(pending_items) == 2
+    assert {it["id"] for it in pending_items} == {item1["id"], item2["id"]}
+
+    dispatched = store.mark_backlog_dispatched(item1["id"], task_id="herdr-01", db_path=db_file)
+    assert dispatched is not None
+    assert dispatched["status"] == "dispatched"
+    assert dispatched["dispatch_task_id"] == "herdr-01"
+    assert store.count_pending_backlog(db_path=db_file) == 1
+
+    prompt = store.build_dispatch_prompt(dispatched)
+    assert "@market-ticker" in prompt
+    assert "重構行情快取鎖機制" in prompt
+    assert "高併發輪詢時需避免阻塞主執行緒" in prompt
+
+    archived = store.archive_backlog_item(item2["id"], db_path=db_file)
+    assert archived is not None
+    assert archived["status"] == "archived"
+    assert store.count_pending_backlog(db_path=db_file) == 0
+
+    assert len(store.list_backlog_items(status="all", db_path=db_file)) == 2
+    assert store.delete_backlog_item(item1["id"], db_path=db_file) is True
+    assert store.get_backlog_item(item1["id"], db_path=db_file) is None
+    assert store.delete_backlog_item("nonexistent", db_path=db_file) is False
+
+    with pytest.raises(ValueError):
+        store.add_backlog_item(title="   ", db_path=db_file)
+
+
+def test_backlog_rest_api_endpoints_and_quota(tmp_path: Path):
+    db_file = tmp_path / "api_backlog.db"
+    client = TestClient(main.app)
+
+    with patch.object(store, "DEFAULT_BACKLOG_DB_PATH", db_file), patch.object(
+        main.settings, "API_KEY", "test-secret-key"
+    ):
+        unauth = client.get("/api/backlog")
+        assert unauth.status_code == 401
+
+        headers = {"X-Agent-Key": "test-secret-key"}
+
+        res_create = client.post(
+            "/api/backlog",
+            json={
+                "title": "支援 WebSocket 斷線自動重連",
+                "project": "personal-assistant",
+                "context": "指數退避重連並保留未送出佇列",
+                "source_query": "行動網路切換後連線中斷",
+            },
+            headers=headers,
+        )
+        assert res_create.status_code == 200
+        body_create = res_create.json()
+        assert body_create["status"] == "ok"
+        assert body_create["pending_count"] == 1
+        item_id = body_create["item"]["id"]
+
+        res_quota = client.get("/api/quota", headers=headers)
+        assert res_quota.status_code == 200
+        assert res_quota.json()["pending_backlog_count"] == 1
+
+        res_list = client.get("/api/backlog?status=pending", headers=headers)
+        assert res_list.status_code == 200
+        assert len(res_list.json()["items"]) == 1
+
+        res_patch = client.patch(
+            f"/api/backlog/{item_id}",
+            json={"title": "支援 WS 指數退避自動重連", "status": "pending"},
+            headers=headers,
+        )
+        assert res_patch.status_code == 200
+        assert res_patch.json()["item"]["title"] == "支援 WS 指數退避自動重連"
+
+        res_dispatch = client.post(f"/api/backlog/{item_id}/dispatch", headers=headers)
+        assert res_dispatch.status_code == 200
+        disp_data = res_dispatch.json()
+        assert disp_data["item"]["status"] == "dispatched"
+        assert disp_data["pending_count"] == 0
+        assert "@personal-assistant" in disp_data["dispatch_prompt"]
+
+        res_del = client.delete(f"/api/backlog/{item_id}", headers=headers)
+        assert res_del.status_code == 200
+        assert res_del.json()["items"] == []
+        assert res_del.json()["pending_count"] == 0
+
+
+def test_backlog_cli_workflow(tmp_path: Path):
+    db_file = tmp_path / "cli_backlog.db"
+    script = Path(__file__).resolve().parent.parent / "scripts" / "backlog_cli.py"
+
+    out_add = subprocess.check_output(
+        [
+            sys.executable,
+            str(script),
+            "--db",
+            str(db_file),
+            "add",
+            "--title",
+            "清理過期暫存影像",
+            "--project",
+            "personal-assistant",
+            "--context",
+            "每日凌晨自動清理 7 天前截圖",
+        ],
+        text=True,
+    )
+    assert "清理過期暫存影像" in out_add
+
+    out_list = subprocess.check_output(
+        [sys.executable, str(script), "--db", str(db_file), "list"],
+        text=True,
+    )
+    assert "@personal-assistant" in out_list
+    item_id = out_list.split("]")[0].lstrip("[")
+
+    subprocess.check_call(
+        [sys.executable, str(script), "--db", str(db_file), "done", item_id]
+    )
+    assert store.count_pending_backlog(db_path=db_file) == 0

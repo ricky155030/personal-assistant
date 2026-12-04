@@ -53,3 +53,5 @@
    - **定期輪詢監控**：產出獨立腳本並透過 `task_manager.py spawn-cmd` 脫鉤啟動（常駐任務設 `--ttl 0 --heartbeat-timeout 30`；單次任務設 `--ttl <分鐘>`），啟動後秒級結束 turn。
    - **深度調研與程式開發**：嚴禁使用原生子代理阻塞主線，一律透過 `herdr-coordinator` 技能（`scripts/herdr_coordinator.py dispatch`）開設獨立 Herdr 視窗在背景執行、品管驗收並於結案後關窗。
    - **開發交付與資安規範**：凡修改程式碼、執行 Git 提交推送、CI 追蹤、iOS 打包發布或服務安全重啟前，**必須先讀取 `docs/DEV_WORKFLOW.md` 與 `ios-app-release` 技能**，嚴守本機全量測試、CI 綠燈閉環與零機敏外洩原則。
+6. **對話待辦提案池 (`scripts/backlog_cli.py`)**：
+   - 當主大腦在對話中提出架構優化、技術債收尾或主人交代「這個等等做 / 先記下來」時，直接執行 `python3 scripts/backlog_cli.py add --title "..." --project "..." --context "..."` 收錄至 Backlog（與 Google Calendar 生活行事曆嚴格隔離），並於回覆末尾簡短標註 `📌 已收錄至 Backlog：<標題>`。

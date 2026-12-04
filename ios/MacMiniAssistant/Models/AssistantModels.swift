@@ -527,6 +527,7 @@ public struct QuotaSnapshot: Equatable {
     // 背景子代理 / 常駐任務
     public var activeTaskCount: Int
     public var activeTaskNames: [String]
+    public var pendingBacklogCount: Int
     public var gateways: [GatewayQuotaItem]
 
     public init(
@@ -553,6 +554,7 @@ public struct QuotaSnapshot: Equatable {
         thirdPartyRefreshesIn: String = "--",
         activeTaskCount: Int = 0,
         activeTaskNames: [String] = [],
+        pendingBacklogCount: Int = 0,
         gateways: [GatewayQuotaItem] = []
     ) {
         self.weeklyRemainingPct = weeklyRemainingPct
@@ -578,6 +580,7 @@ public struct QuotaSnapshot: Equatable {
         self.thirdPartyRefreshesIn = thirdPartyRefreshesIn
         self.activeTaskCount = activeTaskCount
         self.activeTaskNames = activeTaskNames
+        self.pendingBacklogCount = pendingBacklogCount
         self.gateways = gateways
     }
 }
@@ -1185,6 +1188,106 @@ public struct ArtifactItem: Codable, Identifiable, Equatable, Sendable {
 public struct ArtifactsResponse: Codable, Sendable {
     public let artifacts: [ArtifactItem]
     public let total: Int?
+}
+
+public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let project: String
+    public let context: String
+    public let sourceQuery: String
+    public let status: String
+    public let dispatchTaskId: String
+    public let createdAt: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case project
+        case context
+        case sourceQuery = "source_query"
+        case status
+        case dispatchTaskId = "dispatch_task_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        self.project = (try? c.decodeIfPresent(String.self, forKey: .project)) ?? "general"
+        self.context = (try? c.decodeIfPresent(String.self, forKey: .context)) ?? ""
+        self.sourceQuery = (try? c.decodeIfPresent(String.self, forKey: .sourceQuery)) ?? ""
+        self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "pending"
+        self.dispatchTaskId = (try? c.decodeIfPresent(String.self, forKey: .dispatchTaskId)) ?? ""
+        self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
+        self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+    }
+}
+
+public struct BacklogListResponse: Codable, Sendable {
+    public let status: String?
+    public let items: [BacklogItem]
+    public let pendingCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case items
+        case pendingCount = "pending_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try? c.decodeIfPresent(String.self, forKey: .status)
+        self.items = (try? c.decodeIfPresent([BacklogItem].self, forKey: .items)) ?? []
+        self.pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+    }
+}
+
+public struct BacklogMutationResponse: Codable, Sendable {
+    public let status: String?
+    public let item: BacklogItem?
+    public let items: [BacklogItem]?
+    public let pendingCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case item
+        case items
+        case pendingCount = "pending_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try? c.decodeIfPresent(String.self, forKey: .status)
+        self.item = try? c.decodeIfPresent(BacklogItem.self, forKey: .item)
+        self.items = try? c.decodeIfPresent([BacklogItem].self, forKey: .items)
+        self.pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+    }
+}
+
+public struct BacklogDispatchResponse: Codable, Sendable {
+    public let status: String?
+    public let item: BacklogItem?
+    public let dispatchPrompt: String
+    public let pendingCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case item
+        case dispatchPrompt = "dispatch_prompt"
+        case pendingCount = "pending_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try? c.decodeIfPresent(String.self, forKey: .status)
+        self.item = try? c.decodeIfPresent(BacklogItem.self, forKey: .item)
+        self.dispatchPrompt = (try? c.decodeIfPresent(String.self, forKey: .dispatchPrompt)) ?? ""
+        self.pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+    }
 }
 
 public struct VoiceVocabularyResponse: Codable, Sendable {

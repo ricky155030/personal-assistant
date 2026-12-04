@@ -25,6 +25,7 @@ struct AssistantSettingsView: View {
     @State private var availableUpdate: MacMiniAPIClient.AppUpdateInfo? = nil
     @State private var isCheckingUpdate: Bool = false
     @State private var updateStatusMessage: String? = nil
+    @State private var showArtifactsDrawer: Bool = false
     @Environment(\.openURL) private var openURL
 
     var body: some View {
@@ -96,6 +97,19 @@ struct AssistantSettingsView: View {
                             Spacer()
                             Text("\(sharePrompts.count) 組")
                                 .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Button(action: {
+                        showArtifactsDrawer = true
+                    }) {
+                        HStack {
+                            Label("交付產物櫃", systemImage: "shippingbox.fill")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
                                 .foregroundColor(.secondary)
                         }
                     }
@@ -350,6 +364,16 @@ struct AssistantSettingsView: View {
                         dismiss()
                     }
                 }
+            }
+            .sheet(isPresented: $showArtifactsDrawer) {
+                ArtifactsDrawerView { artifact in
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        coordinator.sendQuickReply("請參考產物「\(artifact.title)」：\(artifact.url)")
+                    }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
         }
     }

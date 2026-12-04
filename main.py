@@ -612,6 +612,97 @@ def delete_artifact(artifact_id: str, _authorized: bool = Depends(verify_token))
     items = list_artifacts()
     return {"success": True, "artifacts": items, "total": len(items)}
 
+
+class BacklogCreateRequest(BaseModel):
+    title: str
+    project: str = "general"
+    context: str = ""
+    source_query: str = ""
+
+
+class BacklogUpdateRequest(BaseModel):
+    status: Optional[str] = None
+    title: Optional[str] = None
+    project: Optional[str] = None
+    context: Optional[str] = None
+
+
+@app.get("/api/backlog")
+def get_backlog_items_api(status: Optional[str] = None, limit: int = 100, _authorized: bool = Depends(verify_token)):
+    """取得對話待辦提案池清單"""
+    from backlog_store import count_pending_backlog, list_backlog_items
+    items = list_backlog_items(status=status, limit=limit)
+    return {"status": "ok", "items": items, "pending_count": count_pending_backlog()}
+
+
+@app.post("/api/backlog")
+def create_backlog_item_api(payload: BacklogCreateRequest, _authorized: bool = Depends(verify_token)):
+    """新增對話待辦提案"""
+    from backlog_store import add_backlog_item, count_pending_backlog
+    try:
+        item = add_backlog_item(
+            title=payload.title,
+            project=payload.project,
+            context=payload.context,
+            source_query=payload.source_query,
+        )
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex))
+    return {"status": "ok", "item": item, "pending_count": count_pending_backlog()}
+
+
+@app.patch("/api/backlog/{item_id}")
+def update_backlog_item_api(item_id: str, payload: BacklogUpdateRequest, _authorized: bool = Depends(verify_token)):
+    """更新對話待辦提案內容或狀態"""
+    from backlog_store import count_pending_backlog, list_backlog_items, update_backlog_item
+    try:
+        updated = update_backlog_item(
+            item_id,
+            status=payload.status,
+            title=payload.title,
+            project=payload.project,
+            context=payload.context,
+        )
+    except ValueError as ex:
+        raise HTTPException(status_code=400, detail=str(ex))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Backlog item not found")
+    return {
+        "status": "ok",
+        "item": updated,
+        "items": list_backlog_items(status="all"),
+        "pending_count": count_pending_backlog(),
+    }
+
+
+@app.delete("/api/backlog/{item_id}")
+def delete_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_token)):
+    """永久刪除指定對話待辦提案"""
+    from backlog_store import count_pending_backlog, delete_backlog_item, list_backlog_items
+    ok = delete_backlog_item(item_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Backlog item not found")
+    return {
+        "status": "ok",
+        "items": list_backlog_items(status="all"),
+        "pending_count": count_pending_backlog(),
+    }
+
+
+@app.post("/api/backlog/{item_id}/dispatch")
+def dispatch_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_token)):
+    """將提案標記為已派工並組裝完整派工脈絡提示詞"""
+    from backlog_store import build_dispatch_prompt, count_pending_backlog, mark_backlog_dispatched
+    updated = mark_backlog_dispatched(item_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Backlog item not found")
+    return {
+        "status": "ok",
+        "item": updated,
+        "dispatch_prompt": build_dispatch_prompt(updated),
+        "pending_count": count_pending_backlog(),
+    }
+
 @app.get("/api/performance-review")
 def get_performance_review(hours: int = 24, min_latency: float = 15.0, notify: bool = False):
     """手動觸發慢問答效能審查與改進提案生成"""
@@ -1586,12 +1677,16 @@ class InternalMemorySyncRequest(BaseModel):
 
 
 class InternalBrainEventRequest(BaseModel):
-    event_type: str = "task_summary"  # "herdr_review" | "task_summary"
+    event_type: str = "task_summary"  # "herdr_review" | "herdr_question" | "task_summary"
     source: str = "system"
     title: str = ""
     task_prompt: str = ""
     criteria: str = ""
     worker_output: str = ""
+    question: str = ""
+    workspace: str = ""
+    agent_name: str = ""
+    context_summary: str = ""
     git_evidence: str = ""
     tool_calls: List[str] = []
     retries_used: int = 0
@@ -1602,7 +1697,6 @@ class InternalBrainEventRequest(BaseModel):
     report_to_chat: bool = False
     notify_app: bool = False
     timeout_sec: float = 600.0
-
 
 def _parse_brain_review_json(raw_text: str, fallback_summary: str) -> dict:
     text = (raw_text or "").strip()
@@ -1621,6 +1715,65 @@ def _parse_brain_review_json(raw_text: str, fallback_summary: str) -> dict:
             pass
     return {"verdict": "PASS", "summary": text[:600] or fallback_summary, "feedback": ""}
 
+
+
+def _parse_brain_question_json(raw_text: str, fallback_question: str) -> dict:
+    text = (raw_text or "").strip()
+    fallback = {
+        "auto_answer": "",
+        "summary": "",
+        "formatted_question": (fallback_question or "").strip(),
+        "options": [],
+        "question_items": [],
+    }
+    m = re.search(r"\{[\s\S]*\}", text)
+    if not m:
+        if text:
+            fallback["formatted_question"] = text[:600]
+        return fallback
+    try:
+        parsed = json.loads(m.group(0))
+        if not isinstance(parsed, dict):
+            return fallback
+        auto_answer = str(parsed.get("auto_answer") or "").strip()
+        summary = str(parsed.get("summary") or "").strip()
+        question = str(parsed.get("question") or "").strip()
+        formatted_question = str(parsed.get("formatted_question") or "").strip()
+        if not formatted_question:
+            if summary and question:
+                formatted_question = f"【背景】{summary}\n{question}"
+            else:
+                formatted_question = question or summary or fallback["formatted_question"]
+        raw_opts = parsed.get("options")
+        options = (
+            [str(o).strip()[:100] for o in raw_opts if str(o).strip()][:6]
+            if isinstance(raw_opts, list)
+            else []
+        )
+        raw_items = parsed.get("question_items")
+        question_items: list[dict] = []
+        if isinstance(raw_items, list):
+            for idx, qi in enumerate(raw_items, 1):
+                if not isinstance(qi, dict):
+                    continue
+                qi_title = str(qi.get("title") or qi.get("question") or "").strip()[:120]
+                qi_opts = [
+                    str(o).strip()[:120]
+                    for o in (qi.get("options") or [])
+                    if str(o).strip()
+                ][:6]
+                if qi_title and qi_opts:
+                    qi_id = str(qi.get("id") or f"Q{idx}").strip() or f"Q{idx}"
+                    question_items.append({"id": qi_id, "title": qi_title, "options": qi_opts})
+        return {
+            "auto_answer": auto_answer,
+            "summary": summary,
+            "formatted_question": formatted_question,
+            "options": options,
+            "question_items": question_items,
+        }
+    except Exception:
+        return fallback
 
 def _execute_brain_event_sync(payload: InternalBrainEventRequest) -> dict:
     """透過 _TURN_QUEUE 排隊喚醒當前活躍主大腦（brain_router），帶著完整對話上下文進行有狀態審核或背景結果統整。"""
@@ -1667,6 +1820,38 @@ def _execute_brain_event_sync(payload: InternalBrainEventRequest) -> dict:
                 **review_res,
             }
 
+
+        if event_type == "herdr_question":
+            raw_q = (payload.question or payload.worker_output or "").strip()
+            ws_label = (payload.workspace or title).strip()
+            agent_label = (payload.agent_name or payload.source or "").strip()
+            prompt = (
+                f"[系統內部事件 · Herdr 工人中途提問裁決（來源：{payload.source}）]\n"
+                "你是主對話大腦督工，背景開發工人（Herdr Worker）在執行任務中途停下來等待回覆。請勿呼叫任何工具，結合我們先前的對話記憶與專案脈絡進行裁決：\n\n"
+                f"【專案/工作區】{ws_label}\n"
+                f"【工人識別】{agent_label}\n"
+                f"【任務標題】{title}\n"
+                + (f"【原始交辦需求】\n{(payload.task_prompt or '')[:1500]}\n\n" if payload.task_prompt else "")
+                + (f"【執行上下文】\n{payload.context_summary[:1000]}\n\n" if payload.context_summary else "")
+                + f"【工人提問內容】\n{raw_q[:2200]}\n\n"
+                "【裁決邊界規範（務必嚴格遵守）】\n"
+                "1. 工程問題自動代答：凡屬 API 欄位、檔案路徑、型別、前後端對接契約、檔案修改確認、執行測試/編譯/重啟，或技術實作選型等工程問題，請結合完整上下文直接於 `auto_answer` 填入具體可執行的答覆，立即解鎖工人。\n"
+                "2. 主人拍板升級請示：僅當涉及產品介面偏好、業務邏輯重大取捨，或高風險不可逆決策需由主人拍板時，才將 `auto_answer` 留空字串 `\"\"`，並產出精簡繁體中文條列 `summary`、`question`、`options`、`question_items` 供 Action Queue 請示主人。\n\n"
+                "請嚴格輸出合法 JSON（不要加 markdown 圍欄）：\n"
+                '{"auto_answer": "若可由工程裁決直接回覆則填寫具體指令；需請示主人則留空字串", '
+                '"summary": "- 進度與問題重點1（20字內）\\n- 重點2（20字內）", '
+                '"question": "- 核心請示問題（80字內）", '
+                '"options": ["選項 1：具體動作（25字內）", "選項 2：具體動作（25字內）"], '
+                '"question_items": [{"id": "Q1", "title": "Q1: 題目標題（25字內）", "options": ["選項 1: 簡明選項（30字內）", "選項 2: 簡明選項（30字內）"]}]}'
+            )
+            raw_reply, _, _, _ = brain_router.send_query(prompt, level="med", record_history=False)
+            q_res = _parse_brain_question_json(raw_reply, raw_q)
+            return {
+                "status": "ok",
+                "handled_by_brain": True,
+                "engine": brain_router.active_engine_id,
+                **q_res,
+            }
         # task_summary: 背景長任務完成後的結果判讀與統整
         is_error = (payload.task_status or "ok").strip().lower() == "error" or (payload.exit_code not in (0, None))
         report_to_chat = bool(payload.report_to_chat)
@@ -1991,7 +2176,8 @@ def get_usage(refresh: bool = False):
         "context": stat,
         "brain": brain_catalog,
         "supports_quota": brain_catalog.get("supports_quota", True),
-        "background_tasks": quota_data.get("background_tasks", {})
+        "background_tasks": quota_data.get("background_tasks", {}),
+        "pending_backlog_count": __import__("backlog_store").count_pending_backlog(),
     }
 
 
