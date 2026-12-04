@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import agy_singleton
@@ -28,7 +29,8 @@ def test_extract_quick_replies_uses_llm_semantic_options(monkeypatch):
     assert cmd[cmd.index("--model") + 1] == "gemini-4-hydrogen-low"
     assert "--disable-slash-commands" in cmd
     assert kwargs["timeout"] == 15
-    assert kwargs["cwd"] == "/tmp"
+    expected_cwd = "/tmp" if Path("/tmp").is_dir() else str(agy_singleton.settings.BASE_DIR)
+    assert kwargs["cwd"] == expected_cwd
 
 
 def test_extract_quick_replies_returns_empty_when_llm_declines(monkeypatch):
