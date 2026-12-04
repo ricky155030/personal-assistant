@@ -1045,6 +1045,7 @@ public final class MacMiniAPIClient {
         } catch {
             return nil
         }
+    }
 
     // MARK: - 對話待辦提案池 (Backlog)
 
