@@ -22,6 +22,7 @@ from typing import Dict, Any, List, Optional
 from config import settings
 from memory_manager import memory_manager
 from telegram_service import send_telegram_sync
+import backlog_store
 
 _IGNORED_QUERIES = {
     "同步記憶", "歸檔記憶", "記憶", "記憶庫", "效能審查", "審查慢問答", "慢問答", "檢查長問答",
@@ -128,15 +129,72 @@ def extract_memories_with_llm(
     return empty_result
 
 
+def extract_backlog_candidates_with_llm(
+    conversations: List[Dict[str, str]],
+    existing_titles: List[str],
+) -> List[Dict[str, str]]:
+    """呼叫 LLM 從當日對話中提煉討論過但尚未派工實作的 Backlog 提案"""
+    if not conversations:
+        return []
+
+    existing_summary = "\n".join(f"- {t}" for t in existing_titles if t)[:3000] or "（目前無既有項目）"
+    prompt = (
+        "你是一位嚴謹的技術專案助理，請回顧主人今天與助理的對話紀錄，找出『對話中討論過但尚未派工實作的架構優化點子、功能延伸構想、技術債收尾或延後處理事項』，作為待辦提案池 (Backlog) 的補漏收錄項目。\n\n"
+        "【收錄原則】\n"
+        "1. 只收錄：明確提出但尚未交辦執行、延後處理或待排程的技術改善、架構優化、功能延伸、重構或技術債項目。\n"
+        "2. 嚴禁收錄：已在對話中立即完成實作或已派工執行的任務、純生活瑣事/採買/行事曆行程、已存在於既有 Backlog 標題清單的重複項目、一次性知識問答。\n"
+        "3. 若沒有符合條件的提案，請回傳空陣列 []，寧缺勿濫。\n\n"
+        "請嚴格依以下 JSON 格式回傳，不要附加任何其他說明文字：\n"
+        "{\n"
+        '  "items": [{"title": "精簡具體的提案標題", "project": "所屬專案名稱（預設 personal-assistant）", "context": "完整技術背景、討論方案與涉及檔案摘要"}]\n'
+        "}\n\n"
+        f"【既有 Backlog 標題清單（避免重複）】\n{existing_summary}\n\n"
+        f"【今日對話紀錄（共 {len(conversations)} 筆）】\n"
+        f"{json.dumps(conversations, ensure_ascii=False, indent=2)[:8000]}\n"
+    )
+
+    try:
+        cmd = [settings.AGY_BIN, "-p", prompt]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=settings.BASE_DIR,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw_out = proc.stdout.strip()
+            json_match = re.search(r"\{[\s\S]*\}", raw_out)
+            if json_match:
+                data = json.loads(json_match.group(0))
+                raw_items = data.get("items") if isinstance(data, dict) else []
+                if isinstance(raw_items, list):
+                    results: List[Dict[str, str]] = []
+                    for item in raw_items:
+                        if not isinstance(item, dict):
+                            continue
+                        title = str(item.get("title", "")).strip()
+                        if not title:
+                            continue
+                        project = str(item.get("project", "")).strip() or "personal-assistant"
+                        context = str(item.get("context", "")).strip()
+                        results.append({"title": title, "project": project, "context": context})
+                    return results
+    except Exception as e:
+        print(f"[MemoryScheduler] ⚠️ 每日 Backlog 提案補漏 LLM 調用異常 ({e})")
+
+    return []
+
+
 def distill_daily_conversations(
     hours: int = 24,
     date_filter: Optional[str] = None,
     notify: bool = True,
 ) -> Dict[str, Any]:
-    """夜間自動沉澱當日對話至 memory/ 模組，並主動通知主人異動內容"""
+    """夜間自動沉澱當日對話至 memory/ 模組並補漏收錄 Backlog 提案，主動通知主人異動內容"""
     conversations = collect_recent_conversations(hours=hours, date_filter=date_filter)
     if not conversations:
-        return {"status": "no_conversations", "added": [], "count": 0}
+        return {"status": "no_conversations", "added": [], "count": 0, "backlog_added": [], "backlog_count": 0}
 
     existing_memory = memory_manager.read_memory()
     extracted = extract_memories_with_llm(conversations, existing_memory)
@@ -182,16 +240,53 @@ def distill_daily_conversations(
         notes_text = memory_manager.read_module("notes") or ""
         added.append(f"[備忘] {note_str}")
 
-    if not added:
-        return {"status": "no_new_memories", "added": [], "count": 0}
+    # 4. 補漏提煉並寫入獨立 Backlog 提案池（與 memory/ 嚴格分離）
+    backlog_added: List[str] = []
+    try:
+        existing_backlog = backlog_store.list_backlog_items(status="all", limit=100)
+        existing_titles = [str(it.get("title", "")).strip() for it in existing_backlog if it.get("title")]
+        seen_titles_lower = {t.lower() for t in existing_titles if t}
+        candidates = extract_backlog_candidates_with_llm(conversations, existing_titles)
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            title = str(cand.get("title", "")).strip()
+            if not title or title.lower() in seen_titles_lower:
+                continue
+            project = str(cand.get("project", "")).strip() or "personal-assistant"
+            context = str(cand.get("context", "")).strip()
+            backlog_store.add_backlog_item(
+                title=title,
+                project=project,
+                context=context,
+                source_query="nightly_memory_distill",
+            )
+            seen_titles_lower.add(title.lower())
+            backlog_added.append(title)
+    except Exception as e:
+        print(f"[MemoryScheduler] ⚠️ 夜間 Backlog 提案自動補漏異常: {e}")
 
-    memory_manager.sync_to_memory_md()
+    if not added and not backlog_added:
+        return {"status": "no_new_memories", "added": [], "count": 0, "backlog_added": [], "backlog_count": 0}
+
+    if added:
+        memory_manager.sync_to_memory_md()
 
     if notify:
-        _notify_distill_result(added=added, hours=hours, date_filter=date_filter)
+        _notify_distill_result(
+            added=added,
+            hours=hours,
+            date_filter=date_filter,
+            backlog_added=backlog_added,
+        )
 
-    return {"status": "distilled", "added": added, "count": len(added)}
-
+    return {
+        "status": "distilled",
+        "added": added,
+        "count": len(added),
+        "backlog_added": backlog_added,
+        "backlog_count": len(backlog_added),
+    }
 
 def _send_app_notification(title: str, message: str, record_history: bool = True) -> bool:
     """同步寫入 App 對話歷史並透過統一 iOS 未讀重要通知通道推播給 iOS App"""
@@ -220,25 +315,46 @@ def _notify_distill_result(
     date_filter: Optional[str] = None,
     commit_hash: str = "",
     pushed: bool = False,
+    backlog_added: Optional[List[str]] = None,
 ) -> None:
     """發送每日對話記憶沉澱通知至 Telegram 與 iOS App"""
     scope_label = f"{date_filter} 當天" if date_filter else f"過去 {hours} 小時"
-    bullet_lines = "\n".join(f"• {entry}" for entry in added)
+    backlog_items = [t for t in (backlog_added or []) if t]
     repo_line = ""
     if commit_hash:
         repo_line = f"\n🔒 私有記憶倉庫：{'已提交並推送' if pushed else '已本機提交'} ({commit_hash})"
 
+    sections_tg: List[str] = []
+    sections_app: List[str] = []
+    if added:
+        bullet_lines = "\n".join(f"• {entry}" for entry in added)
+        sections_tg.append(
+            f"已從{scope_label}對話中自動提煉 <b>{len(added)} 項</b> 長期記憶並寫入記憶庫：\n{bullet_lines}"
+        )
+        sections_app.append(
+            f"已從{scope_label}對話中自動沉澱 {len(added)} 項長期記憶：\n{bullet_lines}"
+        )
+    if backlog_items:
+        backlog_lines = "\n".join(f"• {title}" for title in backlog_items)
+        sections_tg.append(
+            f"📌 <b>自動補錄 {len(backlog_items)} 項待辦提案至 Backlog</b>：\n{backlog_lines}"
+        )
+        sections_app.append(
+            f"📌 自動補錄 {len(backlog_items)} 項待辦提案至 Backlog：\n{backlog_lines}"
+        )
+
+    body_tg = "\n\n".join(sections_tg) + repo_line
+    body_app = "\n\n".join(sections_app) + repo_line
+
     tg_text = (
         f"🧠 <b>【每日對話記憶沉澱通知】</b>\n\n"
-        f"已從{scope_label}對話中自動提煉 <b>{len(added)} 項</b> 長期記憶並寫入記憶庫：\n"
-        f"{bullet_lines}{repo_line}\n\n"
+        f"{body_tg}\n\n"
         f"💡 若有不需要保留的項目，直接回覆「撤回剛才的自動記憶」或指定項目即可移除。"
     )
     send_telegram_sync(tg_text, parse_mode="HTML")
 
     app_msg = (
-        f"已從{scope_label}對話中自動沉澱 {len(added)} 項長期記憶：\n"
-        f"{bullet_lines}{repo_line}\n\n"
+        f"{body_app}\n\n"
         f"若有不需要保留的項目，直接告訴我撤回即可。"
     )
     _send_app_notification(title="🧠 每日記憶沉澱完成", message=app_msg, record_history=True)
@@ -251,16 +367,18 @@ def distill_and_sync_memory(
 ) -> Dict[str, Any]:
     """完整夜間沉澱流程：先提煉寫入 memory/，再提交推送私有倉庫，最後統一推播 Telegram 與 iOS App"""
     distill_res = distill_daily_conversations(hours=hours, date_filter=date_filter, notify=False)
-    sync_res = sync_and_commit_memory(silent_if_no_changes=True, notify=(distill_res.get("count", 0) == 0 and notify))
+    sync_res = sync_and_commit_memory(silent_if_no_changes=True, notify=(distill_res.get("count", 0) == 0 and distill_res.get("backlog_count", 0) == 0 and notify))
 
     added = distill_res.get("added") or []
-    if added and notify:
+    backlog_added = distill_res.get("backlog_added") or []
+    if (added or backlog_added) and notify:
         _notify_distill_result(
             added=added,
             hours=hours,
             date_filter=date_filter,
             commit_hash=str(sync_res.get("commit_hash", "")),
             pushed=bool(sync_res.get("pushed", False)),
+            backlog_added=backlog_added,
         )
 
     return {

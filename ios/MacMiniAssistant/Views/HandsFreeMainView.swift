@@ -1984,88 +1984,100 @@ struct HandsFreeMainView: View {
             } else if showQuickSkillBar && coordinator.pendingImagesData.isEmpty && coordinator.pendingImageData == nil {
                 let activeTasks = coordinator.quotaSnapshot?.activeTaskCount ?? 0
                 let pendingBacklog = coordinator.quotaSnapshot?.pendingBacklogCount ?? 0
-                HStack(spacing: 8) {
-                    Button(action: {
-                        haptic.impactOccurred()
-                        isInputFocused = false
-                        showQuickPromptDrawer = true
-                    }) {
-                        Label("常用指令", systemImage: "square.grid.2x2")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.primary)
-                            .padding(.horizontal, 12)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button(action: {
+                            haptic.impactOccurred()
+                            isInputFocused = false
+                            showQuickPromptDrawer = true
+                        }) {
+                            Label("常用指令", systemImage: "square.grid.2x2")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.9)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: 34)
+                                .liquidGlass(in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: {
+                            haptic.impactOccurred()
+                            isInputFocused = false
+                            showBacklogDrawer = true
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "tray.full.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(pendingBacklog > 0 ? .orange : .secondary)
+                                Text("Backlog")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.9)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if pendingBacklog > 0 {
+                                    Text("\(pendingBacklog)")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .foregroundColor(.orange)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .background(
+                                            Capsule()
+                                                .fill(Color.orange.opacity(0.18))
+                                                .overlay(Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 0.8))
+                                        )
+                                        .monospacedDigit()
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                            .padding(.horizontal, 9)
                             .frame(minHeight: 34)
                             .liquidGlass(in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button(action: {
-                        haptic.impactOccurred()
-                        isInputFocused = false
-                        showBacklogDrawer = true
-                    }) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "tray.full.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(pendingBacklog > 0 ? .orange : .secondary)
-                            Text("Backlog")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.primary)
-                            if pendingBacklog > 0 {
-                                Text("\(pendingBacklog)")
-                                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .foregroundColor(.orange)
-                                    .padding(.horizontal, 6)
-                                    .frame(minWidth: 18, minHeight: 16)
-                                    .background(
-                                        Capsule()
-                                            .fill(Color.orange.opacity(0.18))
-                                            .overlay(Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 0.8))
-                                    )
-                                    .monospacedDigit()
-                            }
                         }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 34)
-                        .liquidGlass(in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
 
-                    Button(action: {
-                        haptic.impactOccurred()
-                        isInputFocused = false
-                        showBackgroundTasksSheet = true
-                    }) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "gearshape.2.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(activeTasks > 0 ? .green : .secondary)
-                            Text("背景任務")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.primary)
-                            if activeTasks > 0 {
-                                Text("\(activeTasks)")
-                                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                                    .foregroundColor(.green)
-                                    .padding(.horizontal, 6)
-                                    .frame(minWidth: 18, minHeight: 16)
-                                    .background(
-                                        Capsule()
-                                            .fill(Color.green.opacity(0.18))
-                                            .overlay(Capsule().stroke(Color.green.opacity(0.45), lineWidth: 0.8))
-                                    )
-                                    .monospacedDigit()
+                        Button(action: {
+                            haptic.impactOccurred()
+                            isInputFocused = false
+                            showBackgroundTasksSheet = true
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "gearshape.2.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(activeTasks > 0 ? .green : .secondary)
+                                Text("背景任務")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.9)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if activeTasks > 0 {
+                                    Text("\(activeTasks)")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .foregroundColor(.green)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .background(
+                                            Capsule()
+                                                .fill(Color.green.opacity(0.18))
+                                                .overlay(Capsule().stroke(Color.green.opacity(0.45), lineWidth: 0.8))
+                                        )
+                                        .monospacedDigit()
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
                             }
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 34)
+                            .liquidGlass(in: Capsule())
                         }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 34)
-                        .liquidGlass(in: Capsule())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 0)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 2)
                 }
-                .padding(.horizontal, 2)
             }
 
             // 若有附加圖片（支援單張與多張），於輸入列上方顯示橫向縮圖預覽列
