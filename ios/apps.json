@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.0",
+          "buildVersion": "238",
+          "date": "2026-12-04T22:35:33Z",
+          "localizedDescription": "Backlog 三態生命週期、嚴格派工防護與半屏規格閱讀器",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.0/MacMiniAssistant.ipa",
+          "size": 5655435,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.12.1",
-          "buildVersion": "235",
-          "date": "2026-12-04T21:19:16Z",
+          "buildVersion": "237",
+          "date": "2026-12-04T22:34:49Z",
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.12.1/MacMiniAssistant.ipa",
-          "size": 5570315,
+          "size": 5655435,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "派工中心卡片結案關窗改為底部全寬按鈕並放寬標題顯示行數",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.3/MacMiniAssistant.ipa",
           "size": 5237763,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.9.2",
-          "buildVersion": "217",
-          "date": "2026-12-01T01:15:14Z",
-          "localizedDescription": "左上角模型名稱改為模型+XH/H/M/L簡寫並移除向下箭頭",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.2/MacMiniAssistant.ipa",
-          "size": 5231518,
           "minOSVersion": "17.0"
         }
       ]
