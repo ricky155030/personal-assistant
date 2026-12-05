@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.3",
+          "buildVersion": "244",
+          "date": "2026-12-05T03:19:47Z",
+          "localizedDescription": "Backlog 頂部五階段膠囊篩選分頁",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.3/MacMiniAssistant.ipa",
+          "size": 5652107,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.2",
-          "buildVersion": "242",
-          "date": "2026-12-05T02:42:56Z",
-          "localizedDescription": "移除獨立壓縮按鈕，改為長按 Context 用量膠囊選單觸發",
+          "buildVersion": "243",
+          "date": "2026-12-05T03:18:26Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.2/MacMiniAssistant.ipa",
-          "size": 5648552,
+          "size": 5652106,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.10.0/MacMiniAssistant.ipa",
           "size": 5470348,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.9.5",
-          "buildVersion": "222",
-          "date": "2026-12-01T04:19:54Z",
-          "localizedDescription": "派工卡片展開時完整顯示無省略號標題並放寬後端標題字數上限",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.5/MacMiniAssistant.ipa",
-          "size": 5241123,
           "minOSVersion": "17.0"
         }
       ]
