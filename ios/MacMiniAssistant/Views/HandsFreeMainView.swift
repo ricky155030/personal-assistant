@@ -887,31 +887,6 @@ struct HandsFreeMainView: View {
             // 右側：合併式「用量」膠囊（Context 佔比 + 當前模型配額），點擊開啟完整系統狀態面板
             usageCapsuleButton
 
-            // 一鍵壓縮 Context 快捷按鈕（免點開用量面板下滑）
-            Button(action: {
-                haptic.impactOccurred()
-                isInputFocused = false
-                coordinator.compactBrainContext()
-            }) {
-                Group {
-                    if coordinator.isCompactingContext {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                            .tint(.purple)
-                    } else {
-                        Image(systemName: "wand.and.stars")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.purple)
-                    }
-                }
-                .frame(width: 40, height: 40)
-                .liquidGlass(in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(coordinator.isCompactingContext || coordinator.isRestartingBrain || coordinator.isProcessingOrSpeaking)
-            .opacity((coordinator.isCompactingContext || coordinator.isRestartingBrain || coordinator.isProcessingOrSpeaking) ? 0.45 : 1.0)
-            .accessibilityLabel("一鍵壓縮 Context 記憶")
-
             // Herdr 派工督工抽屜 (Action Queue) 按鈕：
             // 🟠 待決策 -> 橘色數字徽章；🔵 完工待檢閱 -> 藍色數字徽章；🟢 執行中 -> 小綠點
             Button(action: {
@@ -1026,6 +1001,16 @@ struct HandsFreeMainView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("用量：Context \(ctx.pctText)")
+        .contextMenu {
+            Button {
+                haptic.impactOccurred()
+                isInputFocused = false
+                coordinator.compactBrainContext()
+            } label: {
+                Label("壓縮 Context 記憶", systemImage: "wand.and.stars")
+            }
+            .disabled(coordinator.isCompactingContext || coordinator.isRestartingBrain || coordinator.isProcessingOrSpeaking)
+        }
     }
 
     // MARK: - Context 佔比圓形填充指示器 (與 ACP 統一大腦 Context 用量同步，點擊檢視明細 / 切換音訊)
