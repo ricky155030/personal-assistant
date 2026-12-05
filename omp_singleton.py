@@ -402,6 +402,9 @@ class OmpResidentWorker:
         )
         self._active_turn_id = None
         self._cancel_requested = False
+        # 每次重啟建立獨立 stdout_queue，避免舊 _reader 結束時放入 None 毒害新進程的握手佇列
+        proc_queue: queue.Queue = queue.Queue()
+        self.stdout_queue = proc_queue
 
         def _reader(proc, out_q) -> None:
             try:
@@ -441,7 +444,7 @@ class OmpResidentWorker:
                 out_q.put(None)
 
         self.reader_thread = threading.Thread(
-            target=_reader, args=(self.proc, self.stdout_queue), daemon=True
+            target=_reader, args=(self.proc, proc_queue), daemon=True
         )
         self.reader_thread.start()
         try:
