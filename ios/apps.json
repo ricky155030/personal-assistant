@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.7",
+          "buildVersion": "252",
+          "date": "2026-12-05T11:51:04Z",
+          "localizedDescription": "新增大腦 Context 分層明細檢視抽屜",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.7/MacMiniAssistant.ipa",
+          "size": 5931345,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.6",
-          "buildVersion": "250",
-          "date": "2026-12-05T10:36:38Z",
-          "localizedDescription": "新增對話氣泡長按「帶入編輯」按鈕",
+          "buildVersion": "251",
+          "date": "2026-12-05T11:49:53Z",
+          "localizedDescription": "新增大腦 Context 分層明細檢視抽屜",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.6/MacMiniAssistant.ipa",
-          "size": 5765258,
+          "size": 5931343,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "Backlog 新增快速輸入、帶入討論與卡片刪除按鈕",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.12.0/MacMiniAssistant.ipa",
           "size": 5498749,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.11.2",
-          "buildVersion": "231",
-          "date": "2026-12-04T14:36:16Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.2/MacMiniAssistant.ipa",
-          "size": 5498750,
           "minOSVersion": "17.0"
         }
       ]
