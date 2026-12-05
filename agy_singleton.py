@@ -214,7 +214,7 @@ def _parse_quick_replies_json(raw_text: str) -> List[str]:
 
 def extract_quick_replies(reply_text: str, user_query: str = "") -> List[str]:
     """
-    透過輕量 LLM 語意判斷助理回覆是否真的在向主人徵詢選擇或確認，
+    透過輕量無狀態 LLM (`common.stateless_llm`) 語意判斷助理回覆是否真的在向主人徵詢選擇或確認，
     並精準生成最多 4 個可直接點選的候選快速回覆膠囊 (Quick-Reply Chips)。
     """
     if not reply_text:
@@ -223,9 +223,6 @@ def extract_quick_replies(reply_text: str, user_query: str = "") -> List[str]:
     if len(text) < 6 or ("？" not in text and "?" not in text):
         return []
 
-    agy_bin = getattr(settings, "AGY_BIN", "") or "agy"
-    model_name = getattr(settings, "AGY_MODEL_LOW", "gemini-4-hydrogen-low") or "gemini-4-hydrogen-low"
-    safe_cwd = "/tmp" if Path("/tmp").is_dir() else str(settings.BASE_DIR)
     query_ctx = (user_query or "").strip()[:300]
     reply_ctx = text[:1200]
     prompt = (
@@ -247,20 +244,18 @@ def extract_quick_replies(reply_text: str, user_query: str = "") -> List[str]:
         return []
 
     try:
-        res = subprocess.run(
-            [agy_bin, "-p", prompt, "--model", model_name, "--disable-slash-commands"],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=15,
-            cwd=safe_cwd,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return _parse_quick_replies_json(res.stdout.strip())
-    except subprocess.TimeoutExpired as e:
+        from common.stateless_llm import run_stateless
+
+        raw = run_stateless(prompt, tier="fast", json_mode=True, timeout=15)
+        if raw and raw.strip():
+            return _parse_quick_replies_json(raw.strip())
+    except (subprocess.TimeoutExpired, TimeoutError) as e:
         print(f"[QuickReplies] ⚠️ LLM 語意判斷超時: {e}")
         return _fallback_action_confirm()
     except Exception as e:
+        if "timed out" in str(e).lower():
+            print(f"[QuickReplies] ⚠️ LLM 語意判斷超時: {e}")
+            return _fallback_action_confirm()
         print(f"[QuickReplies] ⚠️ LLM 語意判斷略過: {e}")
     return []
 
