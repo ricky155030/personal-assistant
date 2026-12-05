@@ -238,3 +238,37 @@ def test_backlog_newline_normalization(tmp_path: Path):
     assert updated["title"] == "更新標題\n副標"
     assert updated["context"] == "### 驗收標準\n1. 第一點\n2. 第二點"
     assert "\\n" not in updated["context"]
+
+
+def test_backlog_inbox_and_closed_filters(tmp_path: Path):
+    db_file = tmp_path / "filter_backlog.db"
+
+    it_pending = store.add_backlog_item(title="待整理項目", project="general", db_path=db_file)
+    it_refining = store.add_backlog_item(title="討論中項目", project="general", db_path=db_file)
+    it_ready = store.add_backlog_item(title="可派工項目", project="general", db_path=db_file)
+    it_dispatched = store.add_backlog_item(title="已派工項目", project="general", db_path=db_file)
+    it_completed = store.add_backlog_item(title="已完成項目", project="general", db_path=db_file)
+    it_archived = store.add_backlog_item(title="已封存項目", project="general", db_path=db_file)
+
+    store.update_backlog_item(it_refining["id"], status="refining", db_path=db_file)
+    store.update_backlog_item(it_ready["id"], status="ready", db_path=db_file)
+    store.mark_backlog_dispatched(it_dispatched["id"], task_id="herdr-closed-1", db_path=db_file)
+    store.update_backlog_item(it_completed["id"], status="completed", db_path=db_file)
+    store.archive_backlog_item(it_archived["id"], db_path=db_file)
+
+    inbox_items = store.list_backlog_items(status="inbox", db_path=db_file)
+    assert [it["id"] for it in inbox_items] == [it_pending["id"]]
+
+    closed_items = store.list_backlog_items(status="closed", db_path=db_file)
+    assert {it["id"] for it in closed_items} == {
+        it_dispatched["id"],
+        it_completed["id"],
+        it_archived["id"],
+    }
+
+    active_items = store.list_backlog_items(status="pending", db_path=db_file)
+    assert {it["id"] for it in active_items} == {
+        it_pending["id"],
+        it_refining["id"],
+        it_ready["id"],
+    }

@@ -7,7 +7,7 @@ struct BacklogDrawerView: View {
     var onPendingCountChanged: ((Int) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
-    @State private var filterMode: BacklogFilter = .pending
+    @State private var filterMode: BacklogFilter = .active
     @State private var items: [BacklogItem] = []
     @State private var isLoading: Bool = true
     @State private var expandedItemId: String? = nil
@@ -20,14 +20,30 @@ struct BacklogDrawerView: View {
     @State private var errorMessage: String? = nil
 
     enum BacklogFilter: String, CaseIterable, Identifiable {
-        case pending = "pending"
-        case all = "all"
+        case active = "pending"
+        case inbox = "inbox"
+        case refining = "refining"
+        case ready = "ready"
+        case closed = "closed"
 
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .pending: return "待處理"
-            case .all: return "全部 / 已歸檔"
+            case .active: return "未派工"
+            case .inbox: return "待整理"
+            case .refining: return "討論中"
+            case .ready: return "可派工"
+            case .closed: return "已結案 / 歸檔"
+            }
+        }
+
+        var emptyTitle: String {
+            switch self {
+            case .active: return "目前無未派工提案"
+            case .inbox: return "目前無待整理提案"
+            case .refining: return "目前無討論中提案"
+            case .ready: return "目前無可派工提案"
+            case .closed: return "尚無已結案或封存紀錄"
             }
         }
     }
@@ -35,19 +51,33 @@ struct BacklogDrawerView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("篩選狀態", selection: $filterMode) {
-                    ForEach(BacklogFilter.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(BacklogFilter.allCases) { mode in
+                            let isSelected = filterMode == mode
+                            Button {
+                                guard filterMode != mode else { return }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                filterMode = mode
+                                expandedItemId = nil
+                                Task { await reload() }
+                            } label: {
+                                Text(mode.title)
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                    .foregroundColor(isSelected ? .white : .primary)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule()
+                                            .fill(isSelected ? Color.cyan : Color.secondary.opacity(0.14))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .onChange(of: filterMode) { _, _ in
-                    expandedItemId = nil
-                    Task { await reload() }
-                }
-
                 // 頂部內嵌快速新增列（僅需輸入一句話即可建立 general 待處理提案）
                 HStack(spacing: 8) {
                     TextField("快速記下想法或待辦，按送出即收錄...", text: $quickTitle)
@@ -100,7 +130,7 @@ struct BacklogDrawerView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if items.isEmpty {
                         ContentUnavailableView(
-                            filterMode == .pending ? "目前無待處理提案" : "Backlog 尚無紀錄",
+                            filterMode.emptyTitle,
                             systemImage: "tray",
                             description: Text("對話中討論到的架構優化或「先記下來」的技術待辦會自動收錄於此，也可點擊左上角 ＋ 手動新增。")
                         )

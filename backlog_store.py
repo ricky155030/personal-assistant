@@ -17,6 +17,7 @@ from config import settings
 DEFAULT_BACKLOG_DB_PATH = settings.DATA_DIR / "backlog.db"
 VALID_STATUSES = {"pending", "refining", "ready", "dispatched", "completed", "archived"}
 ACTIVE_PENDING_STATUSES = ("pending", "refining", "ready")
+CLOSED_STATUSES = ("dispatched", "completed", "archived")
 _LOCK = threading.Lock()
 
 
@@ -120,6 +121,17 @@ def list_backlog_items(
                 rows = conn.execute(
                     f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY updated_at DESC LIMIT ?",
                     (*ACTIVE_PENDING_STATUSES, safe_limit),
+                ).fetchall()
+            elif filter_status == "inbox":
+                rows = conn.execute(
+                    "SELECT * FROM backlog_items WHERE status = 'pending' ORDER BY updated_at DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+            elif filter_status == "closed":
+                placeholders = ", ".join("?" for _ in CLOSED_STATUSES)
+                rows = conn.execute(
+                    f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY updated_at DESC LIMIT ?",
+                    (*CLOSED_STATUSES, safe_limit),
                 ).fetchall()
             elif filter_status and filter_status != "all":
                 rows = conn.execute(
