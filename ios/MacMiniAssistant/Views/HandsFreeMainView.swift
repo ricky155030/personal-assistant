@@ -3967,6 +3967,7 @@ struct GeminiMessageRow: View {
 struct QuotaDetailSheetView: View {
     @ObservedObject var coordinator: VoiceSessionCoordinator
     @Environment(\.dismiss) private var dismiss
+    @State private var showBrainContextSheet: Bool = false
 
     private var snap: QuotaSnapshot {
         coordinator.quotaSnapshot ?? QuotaSnapshot()
@@ -4026,6 +4027,9 @@ struct QuotaDetailSheetView: View {
                     }
                     .bold()
                 }
+            }
+            .sheet(isPresented: $showBrainContextSheet) {
+                BrainContextDetailSheetView()
             }
         }
         .preferredColorScheme(.dark)
@@ -4458,6 +4462,28 @@ struct QuotaDetailSheetView: View {
                         )
                     }
                     .disabled(coordinator.isRestartingBrain || coordinator.isCompactingContext || coordinator.isProcessingOrSpeaking)
+
+                    Button(action: {
+                        showBrainContextSheet = true
+                    }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "list.bullet.rectangle.portrait")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("檢視明細")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule()
+                                .fill(Color.cyan.opacity(0.24))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.cyan.opacity(0.55), lineWidth: 1)
+                                )
+                        )
+                    }
 
                     Spacer()
                 }
@@ -6211,6 +6237,323 @@ private struct SubagentLogViewerSheet: View {
                 self.detail = fetched
             }
             self.isLoading = false
+        }
+    }
+}
+
+// MARK: - 大腦 Context 分層明細抽屜 (分層佔比 + 單則按需展開原文)
+struct BrainContextDetailSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var snapshot: BrainContextSnapshot? = nil
+    @State private var isLoading: Bool = true
+    @State private var errorMessage: String? = nil
+    @State private var selectedLayerFilter: String = "all"
+    @State private var expandedItemId: String? = nil
+    @State private var loadingItemId: String? = nil
+    @State private var itemDetailsCache: [String: BrainContextSelectedItem] = [:]
+
+    private var filteredItems: [BrainContextItem] {
+        let all = snapshot?.items ?? []
+        if selectedLayerFilter == "all" {
+            return all
+        }
+        return all.filter { $0.layer == selectedLayerFilter }
+    }
+
+    private func layerColor(_ key: String) -> Color {
+        switch key {
+        case "system": return .purple
+        case "tools": return .blue
+        case "messages": return .cyan
+        case "tool_outputs": return .orange
+        default: return .gray
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(red: 0.05, green: 0.06, blue: 0.09).ignoresSafeArea()
+
+                if isLoading && snapshot == nil {
+                    VStack(spacing: 12) {
+                        ProgressView("正在分析大腦 Context 結構...")
+                            .tint(.cyan)
+                    }
+                } else if let err = errorMessage, snapshot == nil {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.title2)
+                            .foregroundColor(.orange)
+                        Text(err)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                        Button("重試") {
+                            Task { await loadOverview() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                    }
+                    .padding()
+                } else if let snap = snapshot {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            // 1. 總覽與分層佔比卡片
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Label("Context Window 分層佔比", systemImage: "chart.bar.xaxis")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Spacer()
+                                    Text(String(format: "%.1f%%", snap.usagePercent))
+                                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                                        .foregroundColor(.cyan)
+                                }
+
+                                Text("\(snap.totalTokens.formatted()) / \(snap.contextLimit.formatted()) tokens  ·  Session \(String(snap.sessionId.prefix(8)))")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+
+                                // 堆疊比例條
+                                GeometryReader { geo in
+                                    HStack(spacing: 2) {
+                                        ForEach(snap.layers) { layer in
+                                            if layer.tokens > 0 && snap.totalTokens > 0 {
+                                                let ratio = CGFloat(layer.tokens) / CGFloat(max(1, snap.totalTokens))
+                                                RoundedRectangle(cornerRadius: 3)
+                                                    .fill(layerColor(layer.key))
+                                                    .frame(width: max(4, (geo.size.width - 6) * ratio), height: 9)
+                                            }
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Capsule().fill(Color.white.opacity(0.08)).frame(height: 9))
+                                }
+                                .frame(height: 9)
+
+                                Divider().background(Color.white.opacity(0.08))
+
+                                ForEach(snap.layers) { layer in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Circle()
+                                                .fill(layerColor(layer.key))
+                                                .frame(width: 8, height: 8)
+                                            Text(layer.label)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            Text("(\(layer.itemCount))")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                            Spacer()
+                                            Text("\(layer.tokens.formatted()) tok · \(String(format: "%.1f%%", layer.percent))")
+                                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                                .foregroundColor(layerColor(layer.key))
+                                        }
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Capsule().fill(Color.white.opacity(0.08)).frame(height: 5)
+                                                Capsule()
+                                                    .fill(layerColor(layer.key))
+                                                    .frame(width: max(4, geo.size.width * CGFloat(min(1.0, max(0.0, layer.percent / 100.0)))), height: 5)
+                                            }
+                                        }
+                                        .frame(height: 5)
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.white.opacity(0.05)))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+
+                            // 2. 分層篩選膠囊
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    filterChip(key: "all", title: "全部 (\(snap.items.count))")
+                                    ForEach(snap.layers) { layer in
+                                        filterChip(key: layer.key, title: "\(layer.label) (\(layer.itemCount))")
+                                    }
+                                }
+                            }
+
+                            // 3. 條目精簡清單（點擊按需向後端請求原文片段）
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("上下文條目清單（點擊單則按需展開原文）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.secondary)
+
+                                if filteredItems.isEmpty {
+                                    Text("此分類目前無紀錄條目")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .padding(.vertical, 12)
+                                } else {
+                                    ForEach(filteredItems) { item in
+                                        contextItemRow(item)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .navigationTitle("大腦 Context 分層明細")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await loadOverview() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(isLoading)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .bold()
+                }
+            }
+            .task {
+                await loadOverview()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func filterChip(key: String, title: String) -> some View {
+        let active = selectedLayerFilter == key
+        return Button {
+            selectedLayerFilter = key
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(active ? .black : .white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(active ? Color.cyan : Color.white.opacity(0.08)))
+        }
+    }
+
+    @ViewBuilder
+    private func contextItemRow(_ item: BrainContextItem) -> some View {
+        let isExpanded = expandedItemId == item.id
+        let detail = itemDetailsCache[item.id]
+        let isFetching = loadingItemId == item.id
+
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                toggleItem(item)
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Circle()
+                        .fill(layerColor(item.layer))
+                        .frame(width: 7, height: 7)
+                        .padding(.top, 5)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(item.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("~\(item.tokens.formatted()) tok")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(layerColor(item.layer))
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
+                        if !isExpanded {
+                            Text(item.preview)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider().background(Color.white.opacity(0.08))
+                if isFetching {
+                    HStack(spacing: 6) {
+                        ProgressView().scaleEffect(0.7)
+                        Text("載入原文片段中...")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else if let detail {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ScrollView {
+                            Text(detail.content)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(Color(white: 0.88))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 220)
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.45)))
+
+                        if detail.truncated {
+                            Text("已截斷顯示前 6,000 字元（總長 \(detail.charCount.formatted()) 字元）")
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                        }
+                    }
+                } else {
+                    Text(item.preview)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.07), lineWidth: 1))
+    }
+
+    private func loadOverview() async {
+        await MainActor.run {
+            isLoading = true
+            errorMessage = nil
+        }
+        let fetched = await MacMiniAPIClient.shared.fetchBrainContext()
+        await MainActor.run {
+            if let fetched {
+                self.snapshot = fetched
+            } else {
+                self.errorMessage = "無法取得大腦 Context 明細，請確認 Mac mini 連線狀態"
+            }
+            self.isLoading = false
+        }
+    }
+
+    private func toggleItem(_ item: BrainContextItem) {
+        if expandedItemId == item.id {
+            expandedItemId = nil
+            return
+        }
+        expandedItemId = item.id
+        if itemDetailsCache[item.id] != nil {
+            return
+        }
+        loadingItemId = item.id
+        Task {
+            let resp = await MacMiniAPIClient.shared.fetchBrainContext(itemId: item.id)
+            await MainActor.run {
+                if let sel = resp?.selectedItem {
+                    itemDetailsCache[item.id] = sel
+                }
+                if loadingItemId == item.id {
+                    loadingItemId = nil
+                }
+            }
         }
     }
 }

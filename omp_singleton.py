@@ -1330,6 +1330,300 @@ class OmpBrainEngine(BaseBrainEngine):
             "supports_quota": self.supports_quota,
         }
 
+    @staticmethod
+    def _estimate_tokens(text: str) -> int:
+        if not text:
+            return 0
+        cjk_chars = sum(1 for ch in text if '一' <= ch <= '鿿')
+        other_chars = len(text) - cjk_chars
+        return max(1, int(round(cjk_chars * 1.5 + other_chars / 3.8)))
+
+    def _find_session_jsonl(self, session_id: Optional[str]) -> Optional[Path]:
+        if not session_id:
+            return None
+        candidates: List[Path] = []
+        env_agent_dir = os.getenv("PI_CODING_AGENT_DIR", "").strip()
+        if env_agent_dir:
+            candidates.append(Path(env_agent_dir).expanduser() / "sessions")
+        candidates.append(Path.home() / ".omp" / "agent" / "sessions")
+        candidates.append(self._session_dir)
+        seen = set()
+        for root in candidates:
+            try:
+                resolved = root.resolve()
+            except Exception:
+                resolved = root
+            if resolved in seen or not root.exists():
+                continue
+            seen.add(resolved)
+            matches = sorted(
+                root.rglob(f"*{session_id}*.jsonl"),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0,
+                reverse=True,
+            )
+            for m in matches:
+                if m.name != "changes.jsonl":
+                    return m
+        return None
+
+    @staticmethod
+    def _extract_entry_text(content) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict):
+                    btype = str(block.get("type") or "")
+                    if btype in ("text", "thinking"):
+                        txt = str(block.get("text") or block.get("thinking") or "")
+                        if txt:
+                            parts.append(txt)
+                    elif btype == "toolCall":
+                        tname = str(block.get("name") or block.get("toolName") or "tool")
+                        args = block.get("arguments")
+                        args_s = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                        parts.append(f"[toolCall:{tname}] {args_s}")
+            return "\n".join(parts)
+        if isinstance(content, dict):
+            return json.dumps(content, ensure_ascii=False)
+        return ""
+
+    def get_context_breakdown(self, item_id: Optional[str] = None, max_items: int = 80) -> dict:
+        status = self.get_status()
+        session_id = status.get("session_id") or ""
+        limit = int(status.get("limit") or settings.CONTEXT_WINDOW_LIMIT or 1_000_000)
+        reported_total = int(status.get("current_tokens") or 0)
+
+        layers_meta = [
+            ("system", "系統提示與規範", "AGENTS.md / CLAUDE.md 與系統注入規則"),
+            ("tools", "工具定義與環境", "ACP 註冊工具 Schema 與工作區狀態"),
+            ("messages", "歷史對話輪次", "User 提問與 Assistant 回覆內容"),
+            ("tool_outputs", "工具呼叫與輸出", "Tool Call 參數與 Tool Result 回傳資料"),
+        ]
+        layer_tokens = {k: 0 for k, _, _ in layers_meta}
+        layer_counts = {k: 0 for k, _, _ in layers_meta}
+        items: List[dict] = []
+        full_texts: dict = {}
+
+        agents_text = _load_agents_md_text()
+        if agents_text:
+            ag_tok = self._estimate_tokens(agents_text)
+            layer_tokens["system"] += ag_tok
+            layer_counts["system"] += 1
+            iid = "sys-agents-md"
+            full_texts[iid] = agents_text
+            items.append({
+                "id": iid,
+                "layer": "system",
+                "role": "system",
+                "title": "AGENTS.md 行為準則",
+                "preview": agents_text[:140].replace("\n", " "),
+                "tokens": ag_tok,
+                "char_count": len(agents_text),
+            })
+
+        # 基準系統與工具 Schema 估算（ACP 內建系統提示與工具宣告）
+        base_sys_text = "OMP ACP System Prompt & Harness Instructions"
+        base_sys_tok = 2200
+        layer_tokens["system"] += base_sys_tok
+        layer_counts["system"] += 1
+        full_texts["sys-acp-core"] = "OMP ACP 內建系統提示詞、工具使用協議與專案規範載入區塊。"
+        items.append({
+            "id": "sys-acp-core",
+            "layer": "system",
+            "role": "system",
+            "title": "ACP 核心系統提示",
+            "preview": "OMP ACP 內建系統提示詞、工具協議與執行環境設定",
+            "tokens": base_sys_tok,
+            "char_count": len(base_sys_text),
+        })
+
+        base_tools_tok = 4800
+        layer_tokens["tools"] += base_tools_tok
+        layer_counts["tools"] += 1
+        full_texts["tools-acp-schema"] = "OMP ACP 已註冊工具定義：read, bash, edit, write, grep, glob, eval, task, web_search, ctx_* 與技能清單。"
+        items.append({
+            "id": "tools-acp-schema",
+            "layer": "tools",
+            "role": "tools",
+            "title": "ACP 工具 Schema 與技能索引",
+            "preview": "read / bash / edit / grep / glob / eval / web_search 等工具宣告",
+            "tokens": base_tools_tok,
+            "char_count": 18000,
+        })
+
+        jsonl_path = self._find_session_jsonl(session_id)
+        turn_idx = 0
+        if jsonl_path and jsonl_path.exists():
+            try:
+                with open(jsonl_path, "r", encoding="utf-8") as fh:
+                    for line_no, raw_line in enumerate(fh, start=1):
+                        s = raw_line.strip()
+                        if not s:
+                            continue
+                        try:
+                            entry = json.loads(s)
+                        except Exception:
+                            continue
+                        etype = str(entry.get("type") or "")
+                        eid = str(entry.get("id") or f"line-{line_no}")
+                        if etype == "custom":
+                            ctype = str(entry.get("customType") or "custom")
+                            if ctype in ("date-cwd-reminder", "system-prompt-digest"):
+                                raw_data = entry.get("data")
+                                txt = json.dumps(raw_data, ensure_ascii=False) if not isinstance(raw_data, str) else raw_data
+                                tok = self._estimate_tokens(txt)
+                                layer_tokens["system"] += tok
+                                layer_counts["system"] += 1
+                                full_texts[eid] = txt
+                                items.append({
+                                    "id": eid,
+                                    "layer": "system",
+                                    "role": "system",
+                                    "title": f"系統注入 ({ctype})",
+                                    "preview": txt[:140].replace("\n", " "),
+                                    "tokens": tok,
+                                    "char_count": len(txt),
+                                })
+                        elif etype == "message":
+                            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+                            role = str(msg.get("role") or "unknown")
+                            content = msg.get("content")
+                            if role == "toolResult":
+                                txt = self._extract_entry_text(content)
+                                tok = self._estimate_tokens(txt)
+                                tname = str(msg.get("toolName") or "toolResult")
+                                layer_tokens["tool_outputs"] += tok
+                                layer_counts["tool_outputs"] += 1
+                                full_texts[eid] = txt
+                                items.append({
+                                    "id": eid,
+                                    "layer": "tool_outputs",
+                                    "role": "toolResult",
+                                    "title": f"工具輸出：{tname}",
+                                    "preview": txt[:140].replace("\n", " "),
+                                    "tokens": tok,
+                                    "char_count": len(txt),
+                                })
+                            elif role in ("user", "assistant", "developer"):
+                                turn_idx += 1
+                                text_parts: List[str] = []
+                                tool_call_parts: List[str] = []
+                                if isinstance(content, list):
+                                    for blk in content:
+                                        if isinstance(blk, dict) and blk.get("type") == "toolCall":
+                                            tname = str(blk.get("name") or blk.get("toolName") or "tool")
+                                            args_s = json.dumps(blk.get("arguments") or {}, ensure_ascii=False)
+                                            tool_call_parts.append(f"[{tname}] {args_s}")
+                                        else:
+                                            t_piece = self._extract_entry_text([blk] if isinstance(blk, dict) else blk)
+                                            if t_piece:
+                                                text_parts.append(t_piece)
+                                else:
+                                    text_parts.append(self._extract_entry_text(content))
+
+                                msg_txt = "\n".join(p for p in text_parts if p).strip()
+                                if msg_txt:
+                                    target_layer = "system" if role == "developer" else "messages"
+                                    tok = self._estimate_tokens(msg_txt)
+                                    layer_tokens[target_layer] += tok
+                                    layer_counts[target_layer] += 1
+                                    full_texts[eid] = msg_txt
+                                    role_label = {"user": "主人提問", "assistant": "助理回覆", "developer": "系統指令"}.get(role, role)
+                                    items.append({
+                                        "id": eid,
+                                        "layer": target_layer,
+                                        "role": role,
+                                        "title": f"#{turn_idx} {role_label}",
+                                        "preview": msg_txt[:140].replace("\n", " "),
+                                        "tokens": tok,
+                                        "char_count": len(msg_txt),
+                                    })
+                                if tool_call_parts:
+                                    tc_txt = "\n".join(tool_call_parts)
+                                    tc_tok = self._estimate_tokens(tc_txt)
+                                    tc_id = f"{eid}-tc"
+                                    layer_tokens["tool_outputs"] += tc_tok
+                                    layer_counts["tool_outputs"] += 1
+                                    full_texts[tc_id] = tc_txt
+                                    items.append({
+                                        "id": tc_id,
+                                        "layer": "tool_outputs",
+                                        "role": "toolCall",
+                                        "title": f"#{turn_idx} 工具呼叫 ({len(tool_call_parts)} 項)",
+                                        "preview": tc_txt[:140].replace("\n", " "),
+                                        "tokens": tc_tok,
+                                        "char_count": len(tc_txt),
+                                    })
+            except Exception as ex:
+                print(f"[OmpBrainEngine] ⚠️ 解析 Session JSONL 失敗: {ex}")
+
+        estimated_sum = sum(layer_tokens.values())
+        # 若 Gateway 回報真實 last_tokens，按比例校正各層估算值使總和對齊實際 Context 用量
+        if reported_total > 0 and estimated_sum > 0:
+            scale = reported_total / float(estimated_sum)
+            scaled_layers = {k: int(round(v * scale)) for k, v in layer_tokens.items()}
+            diff = reported_total - sum(scaled_layers.values())
+            if diff != 0:
+                max_k = max(scaled_layers, key=lambda k: scaled_layers[k])
+                scaled_layers[max_k] = max(0, scaled_layers[max_k] + diff)
+            layer_tokens = scaled_layers
+            for it in items:
+                it["tokens"] = max(1, int(round(it["tokens"] * scale)))
+            total_tokens = reported_total
+        else:
+            total_tokens = estimated_sum
+
+        layers_list = []
+        for key, label, desc in layers_meta:
+            tok = layer_tokens[key]
+            pct = round((tok / total_tokens * 100.0), 1) if total_tokens > 0 else 0.0
+            window_pct = round((tok / limit * 100.0), 2) if limit > 0 else 0.0
+            layers_list.append({
+                "key": key,
+                "label": label,
+                "description": desc,
+                "tokens": tok,
+                "percent": pct,
+                "window_percent": window_pct,
+                "item_count": layer_counts[key],
+            })
+
+        # 保留系統固定項 + 最新對話與工具條目（避免行動端過長）
+        if len(items) > max_items:
+            pinned = [it for it in items if it["id"] in ("sys-agents-md", "sys-acp-core", "tools-acp-schema")]
+            tail = [it for it in items if it["id"] not in ("sys-agents-md", "sys-acp-core", "tools-acp-schema")][-(max_items - len(pinned)):]
+            items = pinned + tail
+
+        selected_item = None
+        if item_id:
+            raw_detail = full_texts.get(item_id)
+            if raw_detail is not None:
+                max_preview_chars = 6000
+                truncated = len(raw_detail) > max_preview_chars
+                selected_item = {
+                    "id": item_id,
+                    "content": raw_detail[:max_preview_chars],
+                    "char_count": len(raw_detail),
+                    "truncated": truncated,
+                }
+
+        return {
+            "status": "ok",
+            "engine": self.engine_id,
+            "session_id": session_id,
+            "model": status.get("model") or self._last_model,
+            "total_tokens": total_tokens,
+            "context_limit": limit,
+            "usage_percent": round((total_tokens / limit * 100.0), 1) if limit > 0 else 0.0,
+            "session_file_found": bool(jsonl_path and jsonl_path.exists()),
+            "layers": layers_list,
+            "items": items,
+            "selected_item": selected_item,
+        }
     def get_available_models(self) -> List[dict]:
         return _load_curated_omp_models()
 

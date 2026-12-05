@@ -1489,3 +1489,86 @@ public struct SubagentLogsResponse: Codable, Sendable {
         case totalEvents = "total_events"
     }
 }
+
+public struct BrainContextLayer: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { key }
+    public let key: String
+    public let label: String
+    public let description: String
+    public let tokens: Int
+    public let percent: Double
+    public let windowPercent: Double
+    public let itemCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case label
+        case description
+        case tokens
+        case percent
+        case windowPercent = "window_percent"
+        case itemCount = "item_count"
+    }
+}
+
+public struct BrainContextItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let layer: String
+    public let role: String
+    public let title: String
+    public let preview: String
+    public let tokens: Int
+    public let charCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case layer
+        case role
+        case title
+        case preview
+        case tokens
+        case charCount = "char_count"
+    }
+}
+
+public struct BrainContextSelectedItem: Codable, Equatable, Sendable {
+    public let id: String
+    public let content: String
+    public let charCount: Int
+    public let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case content
+        case charCount = "char_count"
+        case truncated
+    }
+}
+
+public struct BrainContextSnapshot: Codable, Equatable, Sendable {
+    public let status: String
+    public let engine: String
+    public let sessionId: String
+    public let model: String
+    public let totalTokens: Int
+    public let contextLimit: Int
+    public let usagePercent: Double
+    public let sessionFileFound: Bool
+    public let layers: [BrainContextLayer]
+    public let items: [BrainContextItem]
+    public let selectedItem: BrainContextSelectedItem?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case engine
+        case sessionId = "session_id"
+        case model
+        case totalTokens = "total_tokens"
+        case contextLimit = "context_limit"
+        case usagePercent = "usage_percent"
+        case sessionFileFound = "session_file_found"
+        case layers
+        case items
+        case selectedItem = "selected_item"
+    }
+}

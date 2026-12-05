@@ -318,6 +318,34 @@ public final class MacMiniAPIClient {
         }
     }
 
+    /// 取得目前大腦 ACP Session Context 分層明細與單則原文片段 (GET /api/brain/context)
+    public func fetchBrainContext(itemId: String? = nil, maxItems: Int = 80) async -> BrainContextSnapshot? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var components = URLComponents(string: "\(cleanBase)/api/brain/context")
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "max_items", value: String(maxItems))
+        ]
+        if let itemId, !itemId.isEmpty {
+            queryItems.append(URLQueryItem(name: "item_id", value: itemId))
+        }
+        components?.queryItems = queryItems
+        guard let url = components?.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BrainContextSnapshot.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
     /// 取得單句 Edge-TTS 語音分片音訊（自動重試 2 次）
     public func fetchTTSAudioChunk(text: String, voice: String? = nil, rate: String? = nil) async throws -> Data {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

@@ -2349,6 +2349,16 @@ def restart_brain_session(_authorized: bool = Depends(verify_token)):
         "context": stat,
     }
 
+@app.get("/api/brain/context")
+def get_brain_context_breakdown(
+    item_id: Optional[str] = None,
+    max_items: int = 80,
+    _authorized: bool = Depends(verify_token),
+):
+    """取得目前大腦 ACP Session 的 Context 分層明細與按需展開原文片段"""
+    eng = brain_router.get_engine()
+    safe_limit = max(10, min(200, int(max_items or 80)))
+    return eng.get_context_breakdown(item_id=item_id, max_items=safe_limit)
 
 from pathlib import Path
 

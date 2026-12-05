@@ -78,6 +78,28 @@ class BaseBrainEngine(ABC):
     @abstractmethod
     def get_status(self) -> dict:
         ...
+    def get_context_breakdown(self, item_id: Optional[str] = None, max_items: int = 80) -> dict:
+        status = self.get_status()
+        limit = int(status.get("limit") or settings.CONTEXT_WINDOW_LIMIT or 1_000_000)
+        total = int(status.get("current_tokens") or 0)
+        return {
+            "status": "ok",
+            "engine": self.engine_id,
+            "session_id": status.get("session_id") or "",
+            "model": status.get("model") or "",
+            "total_tokens": total,
+            "context_limit": limit,
+            "usage_percent": round((total / limit * 100.0), 1) if limit > 0 else 0.0,
+            "session_file_found": False,
+            "layers": [
+                {"key": "system", "label": "系統提示與規範", "description": "系統指令與規範", "tokens": 0, "percent": 0.0, "window_percent": 0.0, "item_count": 0},
+                {"key": "tools", "label": "工具定義與環境", "description": "工具宣告", "tokens": 0, "percent": 0.0, "window_percent": 0.0, "item_count": 0},
+                {"key": "messages", "label": "歷史對話輪次", "description": "對話內容", "tokens": total, "percent": 100.0 if total > 0 else 0.0, "window_percent": round((total / limit * 100.0), 2) if limit > 0 else 0.0, "item_count": 0},
+                {"key": "tool_outputs", "label": "工具呼叫與輸出", "description": "工具輸出", "tokens": 0, "percent": 0.0, "window_percent": 0.0, "item_count": 0},
+            ],
+            "items": [],
+            "selected_item": None,
+        }
 
     def trigger_restart_with_notification(self, reason: str = "手動觸發") -> None:
         self.restart(force_new_session=True)
