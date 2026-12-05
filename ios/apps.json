@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.5",
+          "buildVersion": "248",
+          "date": "2026-12-05T09:23:57Z",
+          "localizedDescription": "新增 Backlog 自動派工排程控制面板與置頂優先插隊功能",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.5/MacMiniAssistant.ipa",
+          "size": 5763064,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.4",
-          "buildVersion": "246",
-          "date": "2026-12-05T07:41:54Z",
-          "localizedDescription": "Backlog 頂部精簡為四階段標籤並顯示各分類總數",
+          "buildVersion": "247",
+          "date": "2026-12-05T09:22:39Z",
+          "localizedDescription": "驗證自動派工控制面板與置頂優先編譯",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.4/MacMiniAssistant.ipa",
-          "size": 5655006,
+          "size": 5763063,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "fix(ios): refine unread message styling and first-unread scroll anchoring",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.1/MacMiniAssistant.ipa",
           "size": 5498750,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.11.0",
-          "buildVersion": "226",
-          "date": "2026-12-04T07:24:31Z",
-          "localizedDescription": "fix(ios): prevent Backlog capsule wrapping in bottom bar",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.0/MacMiniAssistant.ipa",
-          "size": 5476731,
           "minOSVersion": "17.0"
         }
       ]
