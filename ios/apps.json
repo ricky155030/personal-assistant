@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.1",
+          "buildVersion": "240",
+          "date": "2026-12-05T01:10:16Z",
+          "localizedDescription": "Backlog 卡片點擊展開、Markdown 渲染與換行正規化",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.1/MacMiniAssistant.ipa",
+          "size": 5657949,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.0",
-          "buildVersion": "238",
-          "date": "2026-12-04T22:35:33Z",
-          "localizedDescription": "Backlog 三態生命週期、嚴格派工防護與半屏規格閱讀器",
+          "buildVersion": "239",
+          "date": "2026-12-05T01:08:35Z",
+          "localizedDescription": "Backlog 卡片點擊展開、Markdown 渲染與換行正規化預檢",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.0/MacMiniAssistant.ipa",
-          "size": 5655435,
+          "size": 5657950,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "放寬派工卡片標題長度上限並於展開時完整顯示",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.4/MacMiniAssistant.ipa",
           "size": 5241125,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.9.3",
-          "buildVersion": "219",
-          "date": "2026-12-01T02:18:55Z",
-          "localizedDescription": "派工中心卡片結案關窗改為底部全寬按鈕並放寬標題顯示行數",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.9.3/MacMiniAssistant.ipa",
-          "size": 5237763,
           "minOSVersion": "17.0"
         }
       ]
