@@ -1226,7 +1226,7 @@ def refine_task_requirement_for_action_queue(
 ) -> Dict[str, str]:
     """
     透過本機 Gemini Load Balancer (8786 `gemini-4-hydrogen`) 解析交辦需求，
-    萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
+    優先萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
     失敗或超時時自動降級為本地精簡標題（優先採用 custom_name / 過濾規範前綴）與條列摘要。
     """
     raw_clean = (task_prompt or "").strip()
@@ -1262,14 +1262,14 @@ def refine_task_requirement_for_action_queue(
         t_summary = _compact_bullet_fallback(raw_t_summary, max_chars=260) if raw_t_summary else ""
         if t_title or t_summary:
             first_bullet = ""
-            if not t_title and not custom_short and t_summary:
+            if not t_title and t_summary:
                 for b_ln in t_summary.splitlines():
                     b_clean = re.sub(r"^[#>*\-•\d.、\s]+", "", b_ln).strip()
                     if b_clean:
                         first_bullet = b_clean[:48]
                         break
             return {
-                "task_title": custom_short or t_title or first_bullet or fallback_title,
+                "task_title": t_title or custom_short or first_bullet or fallback_title,
                 "task_summary": t_summary or fallback_summary,
             }
     return fallback

@@ -634,6 +634,30 @@ def test_notify_question_supervisor_auto_answer():
     assert mock_push.call_args.kwargs["status"] == "working"
 
 
+
+def test_refine_task_requirement_prefers_llm_title_over_custom_name():
+    from scripts.herdr_coordinator import refine_task_requirement_for_action_queue
+
+    mock_llm = {
+        "task_title": "實作背景自動派工與置頂排程",
+        "task_summary": "- 依額度與閒置自動觸發派工\n- 支援置頂優先與熔斷退場",
+    }
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=mock_llm):
+        res = refine_task_requirement_for_action_queue(
+            "personal-assistant-prod · omp · w16:p1",
+            "請實作額度充裕閒置自動派工排程",
+            custom_name="MacMiniAssistant · 額度充裕閒置自動派工排程",
+        )
+    assert res["task_title"] == "實作背景自動派工與置頂排程"
+
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", side_effect=RuntimeError("gateway down")):
+        fallback_res = refine_task_requirement_for_action_queue(
+            "personal-assistant-prod · omp · w16:p1",
+            "請實作額度充裕閒置自動派工排程",
+            custom_name="MacMiniAssistant · 額度充裕閒置自動派工排程",
+        )
+    assert fallback_res["task_title"] == "額度充裕閒置自動派工排程"
+
 def test_detect_question_ignores_working_and_stale_scrollback():
     stale_top = "\n".join([f"Q1: 舊問題 {i}？" for i in range(5)] + [f"普通輸出行 {i}" for i in range(35)])
     assert detect_question_or_confirmation(stale_top, status="idle") is None
@@ -1264,7 +1288,7 @@ def test_review_worker_output_uses_main_brain_and_falls_back():
 
     # 當主大腦未就緒或超時時，應優雅降級且不拋出例外
     with patch("scripts.herdr_coordinator._review_via_main_brain", return_value=None), \
-         patch("scripts.herdr_coordinator.get_agy_bin", return_value=None):
+         patch("common.stateless_llm.run_stateless_json", side_effect=RuntimeError("offline")):
         fb_res = review_worker_output(
             task_prompt="實作資料遷移",
             criteria="需包含完整單元測試",
@@ -1272,7 +1296,6 @@ def test_review_worker_output_uses_main_brain_and_falls_back():
         )
     assert fb_res["verdict"] == "PASS"
     assert fb_res["summary"]
-
 
 def test_refine_question_auto_answer_policy_allows_edits_and_arch_choices():
     import inspect
