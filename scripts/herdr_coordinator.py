@@ -1379,7 +1379,7 @@ def refine_question_for_action_queue(
 ) -> Dict[str, Any]:
     """
     優先透過有狀態主大腦（/api/internal/brain-event, event_type='herdr_question'）裁決工人中途提問；
-    主大腦離線、異常或逾時時，平滑降級至無狀態 `agy -p` 與本地正則條列摘要（<=300字）。
+    主大腦離線、異常或逾時時，平滑降級至統一無狀態 LLM (`common.stateless_llm`) 與本地正則條列摘要（<=300字）。
     """
     raw_clean = (raw_question_context or "").strip()
     fallback_options = _parse_question_options(raw_clean)
@@ -1434,9 +1434,6 @@ def refine_question_for_action_queue(
             out_brain["auto_answer"] = b_auto
         return out_brain
 
-    agy_bin = get_agy_bin()
-    if not agy_bin:
-        return fallback
     refine_prompt = (
         f"你是工程師的隨身技術秘書與現場監工。以下來自終端專案「{workspace_label}」的原始輸出中，"
         "Agent 停下來等待決策。請嚴格輸出精簡繁體中文條列摘要（不輸出冗長段落），回傳合法 JSON（不要加 markdown 圍欄）：\n"
@@ -1450,18 +1447,15 @@ def refine_question_for_action_queue(
     )
 
     try:
-        proc = subprocess.run(
-            [agy_bin, "-p", refine_prompt],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        from common.stateless_llm import run_stateless_json
+
+        parsed = run_stateless_json(
+            refine_prompt,
+            tier="fast",
+            expect="object",
             timeout=timeout_sec,
         )
-        raw_out = (proc.stdout or "").strip()
-        m = re.search(r"\{[\s\S]*\}", raw_out)
-        if m:
-            parsed = json.loads(m.group(0))
+        if isinstance(parsed, dict):
             summary = str(parsed.get("summary") or "").strip()
             question = str(parsed.get("question") or "").strip()
             auto_answer = str(parsed.get("auto_answer") or "").strip()

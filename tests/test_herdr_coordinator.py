@@ -566,16 +566,12 @@ def test_resolve_workspace_label_and_refine_question_success():
     info = {"agent": "agy", "pane_id": "w13:p1", "cwd": "/Users/demo/Workspace/market-ticker"}
     assert resolve_workspace_label("w13:p1", agent_info=info) == "market-ticker · agy · w13:p1"
 
-    mock_proc = MagicMock(
-        returncode=0,
-        stdout=json.dumps({
-            "summary": "平行抓取重構已完成測試，需確認是否重啟服務",
-            "question": "是否立即重啟線上報價服務？",
-            "options": ["選項 1：立即重啟服務套用", "選項 2：稍後手動重啟"],
-        }),
-    )
-    with patch("scripts.herdr_coordinator.shutil.which", return_value="/usr/local/bin/agy"), \
-         patch("scripts.herdr_coordinator.subprocess.run", return_value=mock_proc):
+    fake_parsed = {
+        "summary": "平行抓取重構已完成測試，需確認是否重啟服務",
+        "question": "是否立即重啟線上報價服務？",
+        "options": ["選項 1：立即重啟服務套用", "選項 2：稍後手動重啟"],
+    }
+    with patch("common.stateless_llm.run_stateless_json", return_value=fake_parsed):
         refined = refine_question_for_action_queue("market-ticker · agy · w13:p1", "Q1: 請選擇\n選項 1: A\n選項 2: B")
 
     assert "【背景】平行抓取重構已完成測試" in refined["formatted_question"]
@@ -603,8 +599,7 @@ def test_refine_question_for_action_queue_fallback_on_timeout():
     from scripts.herdr_coordinator import refine_question_for_action_queue
 
     raw = "目前已完成單元測試\nQ1: 請選擇部署方式\n選項 1: 直接推上 main\n選項 2: 僅留本機測試"
-    with patch("scripts.herdr_coordinator.shutil.which", return_value="/usr/local/bin/agy"), \
-         patch("scripts.herdr_coordinator.subprocess.run", side_effect=subprocess.TimeoutExpired("agy", 12)):
+    with patch("common.stateless_llm.run_stateless_json", side_effect=subprocess.TimeoutExpired("agy", 12)):
         res = refine_question_for_action_queue("market-ticker · agy · w13:p1", raw)
 
     assert "目前已完成單元測試" in res["formatted_question"]
@@ -1052,7 +1047,7 @@ def test_parse_question_items_and_refine_multi_question(tmp_path):
     assert parsed_items[1]["id"] == "Q2"
     assert len(parsed_items[1]["options"]) == 2
 
-    with patch("scripts.herdr_coordinator.get_agy_bin", return_value=None):
+    with patch("common.stateless_llm.run_stateless_json", return_value=None):
         refined = refine_question_for_action_queue("gemini-ai-gateway · omp", raw_multi)
     assert len(refined["question_items"]) == 2
     assert refined["question_items"][0]["id"] == "Q1"
@@ -1309,20 +1304,17 @@ def test_refine_question_auto_answer_policy_allows_edits_and_arch_choices():
 
     captured_prompts = []
 
-    class _FakeCompleted:
-        def __init__(self, stdout: str):
-            self.stdout = stdout
+    def _fake_stateless_json(prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return {
+            "summary": "- 準備寫入日經期貨程式",
+            "question": "- 是否修改 fetcher.py 並跑測試？",
+            "options": ["確認修改並測試"],
+            "question_items": [],
+            "auto_answer": "請直接修改並執行測試驗證",
+        }
 
-    def _fake_run(cmd, **kwargs):
-        captured_prompts.append(cmd[-1])
-        return _FakeCompleted(
-            '{"summary": "- 準備寫入日經期貨程式", "question": "- 是否修改 fetcher.py 並跑測試？", '
-            '"options": ["確認修改並測試"], "question_items": [], '
-            '"auto_answer": "請直接修改並執行測試驗證"}'
-        )
-
-    with patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
-         patch("scripts.herdr_coordinator.subprocess.run", side_effect=_fake_run):
+    with patch("common.stateless_llm.run_stateless_json", side_effect=_fake_stateless_json):
         res = refine_question_for_action_queue("market-ticker", "是否套用 fetcher.py 修改並執行 pytest？")
 
     assert len(captured_prompts) == 1
@@ -1515,18 +1507,18 @@ def test_triage_question_via_main_brain_and_auto_answer_skips_stateless_agy():
     assert triaged["handled_by_brain"] is True
     assert triaged["auto_answer"] == "請使用 task_title 欄位並執行 pytest"
 
-    # 主大腦成功裁決時，refine_question_for_action_queue 與 notify_question 不得呼叫無狀態 agy -p
+    # 主大腦成功裁決時，refine_question_for_action_queue 與 notify_question 不得呼叫無狀態 LLM
     info = {"agent": "omp", "pane_id": "w1:p1", "cwd": "/Users/demo/Workspace/personal-assistant-prod"}
     with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=info), \
          patch("scripts.herdr_coordinator._triage_question_via_main_brain", return_value=triaged) as mock_brain, \
-         patch("scripts.herdr_coordinator.subprocess.run") as mock_agy_run, \
+         patch("common.stateless_llm.run_stateless_json") as mock_stateless_run, \
          patch("scripts.herdr_coordinator.relay_answer", return_value={"success": True}) as mock_relay, \
          patch("scripts.herdr_coordinator._push_pending_action") as mock_push, \
          patch("scripts.herdr_coordinator._send_unified_app_alert") as mock_alert:
         refined = refine_question_for_action_queue("personal-assistant-prod · omp · w1:p1", "請問欄位名稱？")
         assert refined.get("handled_by_brain") is True
         assert refined.get("auto_answer") == "請使用 task_title 欄位並執行 pytest"
-        mock_agy_run.assert_not_called()
+        mock_stateless_run.assert_not_called()
 
         ok = notify_question(
             "w1:p1",
@@ -1537,7 +1529,7 @@ def test_triage_question_via_main_brain_and_auto_answer_skips_stateless_agy():
 
     assert ok is True
     assert mock_brain.call_count == 2
-    mock_agy_run.assert_not_called()
+    mock_stateless_run.assert_not_called()
     mock_relay.assert_called_once_with("w1:p1", "請使用 task_title 欄位並執行 pytest")
     mock_alert.assert_not_called()
     assert mock_push.call_args.kwargs["status"] == "working"
@@ -1559,23 +1551,19 @@ def test_triage_question_falls_back_to_stateless_agy_on_brain_timeout():
         )
     assert triaged is None
 
-    mock_proc = MagicMock(
-        returncode=0,
-        stdout=json.dumps({
-            "summary": "- 確認介面預設主題",
-            "question": "- 請選擇 UI 預設風格",
-            "options": ["選項 1: 深色模式", "選項 2: 淺色模式"],
-            "auto_answer": "",
-        }),
-    )
+    fake_parsed = {
+        "summary": "- 確認介面預設主題",
+        "question": "- 請選擇 UI 預設風格",
+        "options": ["選項 1: 深色模式", "選項 2: 淺色模式"],
+        "auto_answer": "",
+    }
     with patch("scripts.herdr_coordinator._triage_question_via_main_brain", return_value=None), \
-         patch("scripts.herdr_coordinator.get_agy_bin", return_value="/usr/local/bin/agy"), \
-         patch("scripts.herdr_coordinator.subprocess.run", return_value=mock_proc) as mock_agy_run:
+         patch("common.stateless_llm.run_stateless_json", return_value=fake_parsed) as mock_stateless_run:
         res = refine_question_for_action_queue(
             "market-ticker · omp · w2:p1",
             "Q1: 請選擇 UI 風格\n選項 1: 深色模式\n選項 2: 淺色模式",
         )
 
-    mock_agy_run.assert_called_once()
+    mock_stateless_run.assert_called_once()
     assert res.get("handled_by_brain") is not True
     assert res["options"] == ["選項 1: 深色模式", "選項 2: 淺色模式"]
