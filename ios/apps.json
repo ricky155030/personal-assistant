@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.9",
+          "buildVersion": "255",
+          "date": "2026-12-05T16:54:58Z",
+          "localizedDescription": "修復 Herdr 督工中心卡片標題錯亂與輪詢覆蓋問題，明確區分任務標題與工作區標籤",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.9/MacMiniAssistant.ipa",
+          "size": 6035000,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.8",
           "buildVersion": "253",
           "date": "2026-12-05T13:08:05Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "Backlog 卡片點擊展開、Markdown 渲染與換行正規化預檢",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.0/MacMiniAssistant.ipa",
           "size": 5657950,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.12.1",
-          "buildVersion": "237",
-          "date": "2026-12-04T22:34:49Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.12.1/MacMiniAssistant.ipa",
-          "size": 5655435,
           "minOSVersion": "17.0"
         }
       ]
