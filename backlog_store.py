@@ -262,6 +262,29 @@ def count_pending_backlog(db_path: Optional[Path | str] = None) -> int:
             conn.close()
 
 
+def count_backlog_by_stage(db_path: Optional[Path | str] = None) -> Dict[str, int]:
+    with _LOCK:
+        conn = _connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM backlog_items GROUP BY status"
+            ).fetchall()
+            raw = {str(r["status"]).lower(): int(r["cnt"]) for r in rows}
+            inbox_cnt = raw.get("pending", 0)
+            refining_cnt = raw.get("refining", 0)
+            ready_cnt = raw.get("ready", 0)
+            closed_cnt = sum(raw.get(s, 0) for s in CLOSED_STATUSES)
+            return {
+                "inbox": inbox_cnt,
+                "pending": inbox_cnt,
+                "refining": refining_cnt,
+                "ready": ready_cnt,
+                "closed": closed_cnt,
+            }
+        finally:
+            conn.close()
+
+
 def build_dispatch_prompt(item: Dict[str, Any]) -> str:
     project = (item.get("project") or "general").strip()
     title = (item.get("title") or "").strip()

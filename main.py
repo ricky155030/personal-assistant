@@ -635,15 +635,20 @@ class BacklogUpdateRequest(BaseModel):
 @app.get("/api/backlog")
 def get_backlog_items_api(status: Optional[str] = None, limit: int = 100, _authorized: bool = Depends(verify_token)):
     """取得對話待辦提案池清單"""
-    from backlog_store import count_pending_backlog, list_backlog_items
+    from backlog_store import count_backlog_by_stage, count_pending_backlog, list_backlog_items
     items = list_backlog_items(status=status, limit=limit)
-    return {"status": "ok", "items": items, "pending_count": count_pending_backlog()}
+    return {
+        "status": "ok",
+        "items": items,
+        "pending_count": count_pending_backlog(),
+        "counts": count_backlog_by_stage(),
+    }
 
 
 @app.post("/api/backlog")
 def create_backlog_item_api(payload: BacklogCreateRequest, _authorized: bool = Depends(verify_token)):
     """新增對話待辦提案"""
-    from backlog_store import add_backlog_item, count_pending_backlog
+    from backlog_store import add_backlog_item, count_backlog_by_stage, count_pending_backlog
     try:
         item = add_backlog_item(
             title=payload.title,
@@ -653,13 +658,18 @@ def create_backlog_item_api(payload: BacklogCreateRequest, _authorized: bool = D
         )
     except ValueError as ex:
         raise HTTPException(status_code=400, detail=str(ex))
-    return {"status": "ok", "item": item, "pending_count": count_pending_backlog()}
+    return {
+        "status": "ok",
+        "item": item,
+        "pending_count": count_pending_backlog(),
+        "counts": count_backlog_by_stage(),
+    }
 
 
 @app.patch("/api/backlog/{item_id}")
 def update_backlog_item_api(item_id: str, payload: BacklogUpdateRequest, _authorized: bool = Depends(verify_token)):
     """更新對話待辦提案內容或狀態"""
-    from backlog_store import count_pending_backlog, list_backlog_items, update_backlog_item
+    from backlog_store import count_backlog_by_stage, count_pending_backlog, list_backlog_items, update_backlog_item
     try:
         updated = update_backlog_item(
             item_id,
@@ -677,13 +687,14 @@ def update_backlog_item_api(item_id: str, payload: BacklogUpdateRequest, _author
         "item": updated,
         "items": list_backlog_items(status="all"),
         "pending_count": count_pending_backlog(),
+        "counts": count_backlog_by_stage(),
     }
 
 
 @app.delete("/api/backlog/{item_id}")
 def delete_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_token)):
     """永久刪除指定對話待辦提案"""
-    from backlog_store import count_pending_backlog, delete_backlog_item, list_backlog_items
+    from backlog_store import count_backlog_by_stage, count_pending_backlog, delete_backlog_item, list_backlog_items
     ok = delete_backlog_item(item_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Backlog item not found")
@@ -691,13 +702,14 @@ def delete_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_tok
         "status": "ok",
         "items": list_backlog_items(status="all"),
         "pending_count": count_pending_backlog(),
+        "counts": count_backlog_by_stage(),
     }
 
 
 @app.post("/api/backlog/{item_id}/dispatch")
 def dispatch_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_token)):
     """將提案標記為已派工並組裝完整派工脈絡提示詞"""
-    from backlog_store import build_dispatch_prompt, count_pending_backlog, mark_backlog_dispatched
+    from backlog_store import build_dispatch_prompt, count_backlog_by_stage, count_pending_backlog, mark_backlog_dispatched
     updated = mark_backlog_dispatched(item_id)
     if not updated:
         raise HTTPException(status_code=404, detail="Backlog item not found")
@@ -706,6 +718,7 @@ def dispatch_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_t
         "item": updated,
         "dispatch_prompt": build_dispatch_prompt(updated),
         "pending_count": count_pending_backlog(),
+        "counts": count_backlog_by_stage(),
     }
 
 @app.get("/api/performance-review")

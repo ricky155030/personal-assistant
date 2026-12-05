@@ -1260,11 +1260,13 @@ public struct BacklogListResponse: Codable, Sendable {
     public let status: String?
     public let items: [BacklogItem]
     public let pendingCount: Int
+    public let counts: [String: Int]?
 
     enum CodingKeys: String, CodingKey {
         case status
         case items
         case pendingCount = "pending_count"
+        case counts
     }
 
     public init(from decoder: Decoder) throws {
@@ -1272,6 +1274,7 @@ public struct BacklogListResponse: Codable, Sendable {
         self.status = try? c.decodeIfPresent(String.self, forKey: .status)
         self.items = (try? c.decodeIfPresent([BacklogItem].self, forKey: .items)) ?? []
         self.pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+        self.counts = try? c.decodeIfPresent([String: Int].self, forKey: .counts)
     }
 }
 
@@ -1280,12 +1283,14 @@ public struct BacklogMutationResponse: Codable, Sendable {
     public let item: BacklogItem?
     public let items: [BacklogItem]?
     public let pendingCount: Int
+    public let counts: [String: Int]?
 
     enum CodingKeys: String, CodingKey {
         case status
         case item
         case items
         case pendingCount = "pending_count"
+        case counts
     }
 
     public init(from decoder: Decoder) throws {
@@ -1294,6 +1299,7 @@ public struct BacklogMutationResponse: Codable, Sendable {
         self.item = try? c.decodeIfPresent(BacklogItem.self, forKey: .item)
         self.items = try? c.decodeIfPresent([BacklogItem].self, forKey: .items)
         self.pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+        self.counts = try? c.decodeIfPresent([String: Int].self, forKey: .counts)
     }
 }
 
@@ -1302,12 +1308,14 @@ public struct BacklogDispatchResponse: Codable, Sendable {
     public let item: BacklogItem?
     public let dispatchPrompt: String
     public let pendingCount: Int
+    public let counts: [String: Int]?
 
     enum CodingKeys: String, CodingKey {
         case status
         case item
         case dispatchPrompt = "dispatch_prompt"
         case pendingCount = "pending_count"
+        case counts
     }
 
     public init(from decoder: Decoder) throws {
@@ -1316,6 +1324,7 @@ public struct BacklogDispatchResponse: Codable, Sendable {
         self.item = try? c.decodeIfPresent(BacklogItem.self, forKey: .item)
         self.dispatchPrompt = (try? c.decodeIfPresent(String.self, forKey: .dispatchPrompt)) ?? ""
         self.pendingCount = (try? c.decodeIfPresent(Int.self, forKey: .pendingCount)) ?? 0
+        self.counts = try? c.decodeIfPresent([String: Int].self, forKey: .counts)
     }
 }
 

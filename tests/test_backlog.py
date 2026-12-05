@@ -272,3 +272,82 @@ def test_backlog_inbox_and_closed_filters(tmp_path: Path):
         it_refining["id"],
         it_ready["id"],
     }
+
+
+def test_backlog_stage_counts_and_api_limit_independence(tmp_path: Path):
+    db_file = tmp_path / "stage_counts.db"
+
+    assert store.count_backlog_by_stage(db_path=db_file) == {
+        "inbox": 0,
+        "pending": 0,
+        "refining": 0,
+        "ready": 0,
+        "closed": 0,
+    }
+
+    p1 = store.add_backlog_item(title="待整理 1", db_path=db_file)
+    p2 = store.add_backlog_item(title="待整理 2", db_path=db_file)
+    r1 = store.add_backlog_item(title="討論中 1", db_path=db_file)
+    y1 = store.add_backlog_item(title="可派工 1", db_path=db_file)
+    c1 = store.add_backlog_item(title="已封存 1", db_path=db_file)
+
+    store.update_backlog_item(r1["id"], status="refining", db_path=db_file)
+    store.update_backlog_item(y1["id"], status="ready", db_path=db_file)
+    store.archive_backlog_item(c1["id"], db_path=db_file)
+
+    assert store.count_backlog_by_stage(db_path=db_file) == {
+        "inbox": 2,
+        "pending": 2,
+        "refining": 1,
+        "ready": 1,
+        "closed": 1,
+    }
+    assert store.count_pending_backlog(db_path=db_file) == 4
+
+    client = TestClient(main.app)
+    with patch.object(store, "DEFAULT_BACKLOG_DB_PATH", db_file), patch.object(
+        main.settings, "API_KEY", "test-secret-key"
+    ):
+        headers = {"X-Agent-Key": "test-secret-key"}
+
+        # 低 limit=1 時仍回傳資料庫各階段完整總筆數
+        res_get = client.get("/api/backlog?status=inbox&limit=1", headers=headers)
+        assert res_get.status_code == 200
+        body_get = res_get.json()
+        assert len(body_get["items"]) == 1
+        assert body_get["pending_count"] == 4
+        assert body_get["counts"] == {
+            "inbox": 2,
+            "pending": 2,
+            "refining": 1,
+            "ready": 1,
+            "closed": 1,
+        }
+
+        # POST / PATCH / dispatch / DELETE 皆同步回傳最新 counts
+        res_post = client.post(
+            "/api/backlog",
+            json={"title": "待整理 3", "project": "personal-assistant"},
+            headers=headers,
+        )
+        assert res_post.status_code == 200
+        p3_id = res_post.json()["item"]["id"]
+        assert res_post.json()["counts"]["inbox"] == 3
+
+        res_patch = client.patch(
+            f"/api/backlog/{p2['id']}",
+            json={"status": "refining"},
+            headers=headers,
+        )
+        assert res_patch.status_code == 200
+        assert res_patch.json()["counts"]["inbox"] == 2
+        assert res_patch.json()["counts"]["refining"] == 2
+
+        res_disp = client.post(f"/api/backlog/{y1['id']}/dispatch", headers=headers)
+        assert res_disp.status_code == 200
+        assert res_disp.json()["counts"]["ready"] == 0
+        assert res_disp.json()["counts"]["closed"] == 2
+
+        res_del = client.delete(f"/api/backlog/{p3_id}", headers=headers)
+        assert res_del.status_code == 200
+        assert res_del.json()["counts"]["inbox"] == 1

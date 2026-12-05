@@ -7,8 +7,9 @@ struct BacklogDrawerView: View {
     var onPendingCountChanged: ((Int) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
-    @State private var filterMode: BacklogFilter = .active
+    @State private var filterMode: BacklogFilter = .inbox
     @State private var items: [BacklogItem] = []
+    @State private var stageCounts: [String: Int] = [:]
     @State private var isLoading: Bool = true
     @State private var expandedItemId: String? = nil
     @State private var readingSpecItem: BacklogItem? = nil
@@ -20,7 +21,6 @@ struct BacklogDrawerView: View {
     @State private var errorMessage: String? = nil
 
     enum BacklogFilter: String, CaseIterable, Identifiable {
-        case active = "pending"
         case inbox = "inbox"
         case refining = "refining"
         case ready = "ready"
@@ -29,7 +29,6 @@ struct BacklogDrawerView: View {
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .active: return "未派工"
             case .inbox: return "待整理"
             case .refining: return "討論中"
             case .ready: return "可派工"
@@ -39,7 +38,6 @@ struct BacklogDrawerView: View {
 
         var emptyTitle: String {
             switch self {
-            case .active: return "目前無未派工提案"
             case .inbox: return "目前無待整理提案"
             case .refining: return "目前無討論中提案"
             case .ready: return "目前無可派工提案"
@@ -62,7 +60,7 @@ struct BacklogDrawerView: View {
                                 expandedItemId = nil
                                 Task { await reload() }
                             } label: {
-                                Text(mode.title)
+                                Text(tabLabel(for: mode))
                                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                                     .foregroundColor(isSelected ? .white : .primary)
                                     .padding(.horizontal, 13)
@@ -172,6 +170,9 @@ struct BacklogDrawerView: View {
                         project: project,
                         context: context
                     ) {
+                        if let counts = res.counts {
+                            stageCounts = counts
+                        }
                         onPendingCountChanged?(res.pendingCount)
                         await reload()
                     }
@@ -414,11 +415,19 @@ struct BacklogDrawerView: View {
             .clipShape(Capsule())
     }
 
+    private func tabLabel(for mode: BacklogFilter) -> String {
+        let count = stageCounts[mode.rawValue] ?? 0
+        return "\(mode.title) (\(count))"
+    }
+
     private func reload() async {
         isLoading = true
         errorMessage = nil
         if let res = await MacMiniAPIClient.shared.fetchBacklog(status: filterMode.rawValue) {
             items = res.items
+            if let counts = res.counts {
+                stageCounts = counts
+            }
             onPendingCountChanged?(res.pendingCount)
         } else {
             errorMessage = "無法載入 Backlog，請確認 Mac mini 連線。"
@@ -428,6 +437,9 @@ struct BacklogDrawerView: View {
 
     private func handleStatusChange(_ item: BacklogItem, newStatus: String) async {
         if let res = await MacMiniAPIClient.shared.updateBacklogStatus(id: item.id, status: newStatus) {
+            if let counts = res.counts {
+                stageCounts = counts
+            }
             onPendingCountChanged?(res.pendingCount)
             await reload()
         }
@@ -438,6 +450,9 @@ struct BacklogDrawerView: View {
         dispatchingId = item.id
         if let res = await MacMiniAPIClient.shared.dispatchBacklogItem(id: item.id) {
             dispatchingId = nil
+            if let counts = res.counts {
+                stageCounts = counts
+            }
             onPendingCountChanged?(res.pendingCount)
             dismiss()
             onDispatchPrompt(res.dispatchPrompt, res.pendingCount)
@@ -458,6 +473,9 @@ struct BacklogDrawerView: View {
             context: ""
         ) {
             quickTitle = ""
+            if let counts = res.counts {
+                stageCounts = counts
+            }
             onPendingCountChanged?(res.pendingCount)
             await reload()
         } else {
@@ -471,6 +489,9 @@ struct BacklogDrawerView: View {
         deletingId = item.id
         errorMessage = nil
         if let res = await MacMiniAPIClient.shared.deleteBacklogItem(id: item.id) {
+            if let counts = res.counts {
+                stageCounts = counts
+            }
             onPendingCountChanged?(res.pendingCount)
             await reload()
         } else {
