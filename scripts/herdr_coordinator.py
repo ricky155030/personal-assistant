@@ -291,6 +291,32 @@ def _sanitize_agent_label(raw: str) -> str:
     return (cleaned or "task")[:40]
 
 
+def build_herdr_gateway_tag(project_slug: str, agent_name: str) -> str:
+    """組裝 Herdr 子代理的 Gateway 追蹤標籤：herdr:<project>/<agent>（上限 64 字元）。"""
+    proj = _sanitize_agent_label(project_slug)
+    agent = _sanitize_agent_label(agent_name)
+    prefix = f"herdr:{proj}/"
+    max_agent_len = max(1, 64 - len(prefix))
+    return f"{prefix}{agent[:max_agent_len]}"[:64]
+
+
+def _prepare_herdr_gateway_tag_agent_dir(
+    tag: str,
+    overlay_root: Optional[Path] = None,
+    source_agent_dir: Optional[Path] = None,
+) -> Optional[str]:
+    """建立帶 X-Gateway-Tag 標頭的 PI_CODING_AGENT_DIR overlay 目錄供 Herdr 子代理使用。"""
+    try:
+        from omp_singleton import _ensure_omp_gateway_tag_agent_dir
+        return _ensure_omp_gateway_tag_agent_dir(
+            tag,
+            overlay_root=overlay_root,
+            source_agent_dir=source_agent_dir,
+        )
+    except Exception:
+        return None
+
+
 def spawn_herdr_agent(
     cwd: str,
     label: Optional[str] = None,
@@ -307,6 +333,8 @@ def spawn_herdr_agent(
     project_slug = _sanitize_agent_label(cwd_path.name)
     suffix = time.strftime("%H%M%S")
     agent_name = _sanitize_agent_label(label) if label else f"{project_slug}-{kind}-{suffix}"
+    gateway_tag = build_herdr_gateway_tag(project_slug, agent_name)
+    overlay_agent_dir = _prepare_herdr_gateway_tag_agent_dir(gateway_tag)
 
     tab_cmd = [
         "tab", "create",
@@ -315,12 +343,14 @@ def spawn_herdr_agent(
         "--label", agent_name,
         "--env", "DISABLE_AUTO_UPDATE=true",
         "--env", "DISABLE_UPDATE_PROMPT=true",
+        "--env", f"OMP_GATEWAY_TAG={gateway_tag}",
     ]
+    if overlay_agent_dir:
+        tab_cmd.extend(["--env", f"PI_CODING_AGENT_DIR={overlay_agent_dir}"])
     tab_res = run_herdr_cmd(tab_cmd, timeout=20.0)
     if tab_res.returncode != 0:
         err = (tab_res.stderr or tab_res.stdout or f"Exit code {tab_res.returncode}").strip()
         return {"success": False, "error": f"tab_create_failed: {err}"}
-
     try:
         tab_data = json.loads(tab_res.stdout or "{}")
         root_pane = (tab_data.get("result") or {}).get("root_pane") or {}
@@ -355,7 +385,6 @@ def spawn_herdr_agent(
     if extra_args:
         start_cmd.append("--")
         start_cmd.extend(extra_args)
-
     last_err = ""
     for attempt in range(2):
         start_res = run_herdr_cmd(start_cmd, timeout=startup_timeout + 15.0)
@@ -367,6 +396,7 @@ def spawn_herdr_agent(
                 "tab_id": tab_id,
                 "cwd": str(cwd_path),
                 "kind": kind,
+                "gateway_tag": gateway_tag,
                 "ephemeral": True,
             }
         last_err = (start_res.stderr or start_res.stdout or f"Exit code {start_res.returncode}").strip()

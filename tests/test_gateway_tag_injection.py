@@ -1,0 +1,170 @@
+"""Tests for X-Gateway-Tag injection in omp_singleton and herdr_coordinator."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import brain_engine  # noqa: F401
+import omp_singleton
+from scripts import herdr_coordinator
+SAMPLE_MODELS_YML = """providers:
+  Gemini-GW-LB:
+    baseUrl: http://127.0.0.1:8786/v1
+    auth: none
+    api: openai-completions
+    models:
+      - id: gemini-4-hydrogen
+        name: Gemini 4 Hydrogen (LB)
+  other-provider:
+    baseUrl: https://api.example.com/v1
+    apiKey: dummy-key
+"""
+
+
+def test_ensure_omp_gateway_tag_agent_dir_injects_header(tmp_path):
+    src_dir = tmp_path / "src_agent"
+    src_dir.mkdir()
+    (src_dir / "models.yml").write_text(SAMPLE_MODELS_YML, encoding="utf-8")
+    (src_dir / "config.yml").write_text("theme:\n  dark: titanium\n", encoding="utf-8")
+    (src_dir / "sessions").mkdir()
+
+    overlay_root = tmp_path / "overlays"
+    out_dir = omp_singleton._ensure_omp_gateway_tag_agent_dir(
+        "brain",
+        overlay_root=overlay_root,
+        source_agent_dir=src_dir,
+    )
+    assert out_dir is not None
+    out_path = Path(out_dir)
+    assert (out_path / "config.yml").is_symlink()
+    assert (out_path / "sessions").is_symlink()
+
+    rendered_yml = (out_path / "models.yml").read_text(encoding="utf-8")
+    assert '      X-Gateway-Tag: "brain"' in rendered_yml
+    assert rendered_yml.count("X-Gateway-Tag:") == 1
+
+
+def test_build_omp_subprocess_env_defaults_to_brain_and_allows_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("OMP_GATEWAY_TAG", raising=False)
+    monkeypatch.setattr(
+        omp_singleton,
+        "_ensure_omp_gateway_tag_agent_dir",
+        lambda tag: str(tmp_path / f"overlay_{tag}"),
+    )
+
+    env_default = omp_singleton._build_omp_subprocess_env(base_env={"PATH": "/usr/bin"})
+    assert env_default["OMP_GATEWAY_TAG"] == "brain"
+    assert env_default["PI_CODING_AGENT_DIR"] == str(tmp_path / "overlay_brain")
+
+    monkeypatch.setenv("OMP_GATEWAY_TAG", "brain:custom")
+    env_override = omp_singleton._build_omp_subprocess_env(base_env={"PATH": "/usr/bin"})
+    assert env_override["OMP_GATEWAY_TAG"] == "brain:custom"
+    assert env_override["PI_CODING_AGENT_DIR"] == str(tmp_path / "overlay_brain:custom")
+
+
+def test_omp_resident_and_subprocess_pass_injected_env(monkeypatch, tmp_path):
+    captured_envs: list[dict] = []
+
+    class _FakeSubproc:
+        def __init__(self, cmd, **kwargs):
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            self.stdin = MagicMock()
+            self.stdout = iter([])
+            self.stderr = MagicMock()
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.delenv("OMP_GATEWAY_TAG", raising=False)
+    monkeypatch.setattr(
+        omp_singleton,
+        "_ensure_omp_gateway_tag_agent_dir",
+        lambda tag: str(tmp_path / f"agent_{tag}"),
+    )
+    monkeypatch.setattr(omp_singleton.subprocess, "Popen", _FakeSubproc)
+
+    eng = omp_singleton.OmpBrainEngine()
+    monkeypatch.setattr(eng, "_resolve_omp_bin", lambda: "/usr/local/bin/omp")
+    monkeypatch.setattr(eng._worker, "_resolve_omp_bin", lambda: "/usr/local/bin/omp")
+    monkeypatch.setattr(eng._worker, "_wait_for_rpc_response", lambda *a, **kw: {"result": {"sessionId": "sess-12345678"}})
+    monkeypatch.setattr(eng._worker, "_set_model_unlocked", lambda *a, **kw: True)
+    monkeypatch.setattr(eng._worker, "_save_session_state", lambda: None)
+    eng._worker.session_state_path = tmp_path / "omp_acp_session.json"
+
+    eng._worker._start_unlocked(force_new_session=True)
+    assert len(captured_envs) == 1
+    assert captured_envs[0]["OMP_GATEWAY_TAG"] == "brain"
+    assert captured_envs[0]["PI_CODING_AGENT_DIR"] == str(tmp_path / "agent_brain")
+
+    list(eng._send_query_stream_subprocess("ping"))
+    assert len(captured_envs) == 2
+    assert captured_envs[1]["OMP_GATEWAY_TAG"] == "brain"
+    assert captured_envs[1]["PI_CODING_AGENT_DIR"] == str(tmp_path / "agent_brain")
+
+
+def test_build_herdr_gateway_tag_format_and_length_cap():
+    tag = herdr_coordinator.build_herdr_gateway_tag("gemini-ai-gateway", "gw-tag-impl")
+    assert tag == "herdr:gemini-ai-gateway/gw-tag-impl"
+    assert len(tag) <= 64
+
+    long_tag = herdr_coordinator.build_herdr_gateway_tag(
+        "very-long-project-name-exceeding-limit",
+        "very-long-agent-task-label-name-here",
+    )
+    assert long_tag.startswith("herdr:")
+    assert "/" in long_tag
+    assert len(long_tag) <= 64
+
+
+def test_spawn_herdr_agent_injects_gateway_tag_env(monkeypatch, tmp_path):
+    proj_dir = tmp_path / "demo-project"
+    proj_dir.mkdir()
+    overlay_dir = str(tmp_path / "overlay_herdr")
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run_herdr(cmd_args, timeout=30.0):
+        recorded_cmds.append(list(cmd_args))
+        res = MagicMock()
+        res.returncode = 0
+        res.stderr = ""
+        if cmd_args[:2] == ["tab", "create"]:
+            res.stdout = '{"result": {"root_pane": {"pane_id": "p99", "tab_id": "t88"}}}'
+        else:
+            res.stdout = "{}"
+        return res
+
+    monkeypatch.setattr(herdr_coordinator, "run_herdr_cmd", _fake_run_herdr)
+    monkeypatch.setattr(herdr_coordinator.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(
+        herdr_coordinator,
+        "_prepare_herdr_gateway_tag_agent_dir",
+        lambda tag: overlay_dir,
+    )
+
+    out = herdr_coordinator.spawn_herdr_agent(
+        cwd=str(proj_dir),
+        label="fix-bug",
+        kind="omp",
+    )
+    assert out["success"] is True
+    assert out["gateway_tag"] == "herdr:demo-project/fix-bug"
+
+    tab_cmd = recorded_cmds[0]
+    assert "OMP_GATEWAY_TAG=herdr:demo-project/fix-bug" in tab_cmd
+    assert f"PI_CODING_AGENT_DIR={overlay_dir}" in tab_cmd
