@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.6",
+          "buildVersion": "250",
+          "date": "2026-12-05T10:36:38Z",
+          "localizedDescription": "新增對話氣泡長按「帶入編輯」按鈕",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.6/MacMiniAssistant.ipa",
+          "size": 5765258,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.5",
-          "buildVersion": "248",
-          "date": "2026-12-05T09:23:57Z",
-          "localizedDescription": "新增 Backlog 自動派工排程控制面板與置頂優先插隊功能",
+          "buildVersion": "249",
+          "date": "2026-12-05T10:36:02Z",
+          "localizedDescription": "新增對話氣泡長按「帶入編輯」按鈕",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.5/MacMiniAssistant.ipa",
-          "size": 5763064,
+          "size": 5765260,
           "minOSVersion": "17.0"
         },
         {
@@ -90,15 +99,6 @@
           "date": "2026-12-04T14:36:16Z",
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.2/MacMiniAssistant.ipa",
-          "size": 5498750,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.11.1",
-          "buildVersion": "229",
-          "date": "2026-12-04T13:42:19Z",
-          "localizedDescription": "fix(ios): refine unread message styling and first-unread scroll anchoring",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.11.1/MacMiniAssistant.ipa",
           "size": 5498750,
           "minOSVersion": "17.0"
         }
