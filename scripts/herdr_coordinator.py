@@ -307,13 +307,14 @@ def _prepare_herdr_gateway_tag_agent_dir(
 ) -> Optional[str]:
     """建立帶 X-Gateway-Tag 標頭的 PI_CODING_AGENT_DIR overlay 目錄供 Herdr 子代理使用。"""
     try:
-        from omp_singleton import _ensure_omp_gateway_tag_agent_dir
-        return _ensure_omp_gateway_tag_agent_dir(
+        from gateway_tag_utils import ensure_omp_gateway_tag_agent_dir
+        return ensure_omp_gateway_tag_agent_dir(
             tag,
             overlay_root=overlay_root,
             source_agent_dir=source_agent_dir,
         )
-    except Exception:
+    except Exception as exc:
+        print(f"[HerdrCoordinator] ⚠️ 建立 Gateway Tag overlay 失敗 ({tag}): {exc}", file=sys.stderr)
         return None
 
 

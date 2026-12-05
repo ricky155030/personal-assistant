@@ -168,3 +168,33 @@ def test_spawn_herdr_agent_injects_gateway_tag_env(monkeypatch, tmp_path):
     tab_cmd = recorded_cmds[0]
     assert "OMP_GATEWAY_TAG=herdr:demo-project/fix-bug" in tab_cmd
     assert f"PI_CODING_AGENT_DIR={overlay_dir}" in tab_cmd
+
+
+def test_herdr_coordinator_standalone_subprocess_prepares_overlay_without_circular_import(tmp_path):
+    """Verify scripts/herdr_coordinator.py can build PI_CODING_AGENT_DIR in a fresh Python process without pre-importing brain_engine."""
+    import subprocess
+
+    src_dir = tmp_path / "src_agent"
+    src_dir.mkdir()
+    (src_dir / "models.yml").write_text(SAMPLE_MODELS_YML, encoding="utf-8")
+    overlay_root = tmp_path / "overlays"
+
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(ROOT)!r}); "
+        "from pathlib import Path; "
+        "from scripts import herdr_coordinator; "
+        "out = herdr_coordinator._prepare_herdr_gateway_tag_agent_dir("
+        "'herdr:demo/standalone-test', "
+        f"overlay_root=Path({str(overlay_root)!r}), "
+        f"source_agent_dir=Path({str(src_dir)!r})"
+        "); "
+        "assert out is not None, 'overlay should not be None'; "
+        "print(out)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    out_dir = Path(proc.stdout.strip())
+    assert out_dir.is_dir()
+    rendered = (out_dir / "models.yml").read_text(encoding="utf-8")
+    assert '      X-Gateway-Tag: "herdr:demo/standalone-test"' in rendered
