@@ -211,3 +211,30 @@ def test_backlog_tri_state_lifecycle_and_counts(tmp_path: Path):
     assert refreshed is not None
     assert refreshed["status"] == "ready"
     assert "## 目標" in refreshed["context"]
+
+
+def test_backlog_newline_normalization(tmp_path: Path):
+    db_file = tmp_path / "norm_backlog.db"
+
+    created = store.add_backlog_item(
+        title="第一行標題\\n第二行標題",
+        project="personal-assistant",
+        context="## 目標\\r\\n- 條列一\\n- 條列二",
+        source_query="原始需求\\n補充說明",
+        db_path=db_file,
+    )
+    assert created["title"] == "第一行標題\n第二行標題"
+    assert created["context"] == "## 目標\n- 條列一\n- 條列二"
+    assert created["source_query"] == "原始需求\n補充說明"
+    assert "\\n" not in created["context"]
+
+    updated = store.update_backlog_item(
+        created["id"],
+        title="更新標題\\r\\n副標",
+        context="### 驗收標準\\n1. 第一點\\r\\n2. 第二點",
+        db_path=db_file,
+    )
+    assert updated is not None
+    assert updated["title"] == "更新標題\n副標"
+    assert updated["context"] == "### 驗收標準\n1. 第一點\n2. 第二點"
+    assert "\\n" not in updated["context"]

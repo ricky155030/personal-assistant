@@ -1236,15 +1236,23 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawTitle = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        let rawContext = (try? c.decodeIfPresent(String.self, forKey: .context)) ?? ""
         self.id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
-        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        self.title = Self.normalizeNewlines(rawTitle)
         self.project = (try? c.decodeIfPresent(String.self, forKey: .project)) ?? "general"
-        self.context = (try? c.decodeIfPresent(String.self, forKey: .context)) ?? ""
+        self.context = Self.normalizeNewlines(rawContext)
         self.sourceQuery = (try? c.decodeIfPresent(String.self, forKey: .sourceQuery)) ?? ""
         self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "pending"
         self.dispatchTaskId = (try? c.decodeIfPresent(String.self, forKey: .dispatchTaskId)) ?? ""
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+    }
+
+    private static func normalizeNewlines(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\\r\\n", with: "\n")
+            .replacingOccurrences(of: "\\n", with: "\n")
     }
 }
 

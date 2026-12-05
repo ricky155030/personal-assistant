@@ -166,61 +166,57 @@ struct BacklogDrawerView: View {
         let isReady = item.status == "ready"
         let isPreDispatch = item.status == "pending" || item.status == "refining"
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("@\(item.project)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.cyan)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.cyan.opacity(0.14))
-                    .clipShape(Capsule())
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("@\(item.project)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.cyan.opacity(0.14))
+                        .clipShape(Capsule())
 
-                statusBadge(for: item.status)
+                    statusBadge(for: item.status)
 
-                Spacer()
+                    Spacer()
 
-                Text(formattedTime(item.updatedAt.isEmpty ? item.createdAt : item.updatedAt))
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-
-            Text(item.title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !item.context.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.context)
-                        .font(.system(size: 13))
+                    Text(formattedTime(item.updatedAt.isEmpty ? item.createdAt : item.updatedAt))
+                        .font(.system(size: 11))
                         .foregroundColor(.secondary)
-                        .lineLimit(isExpanded ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
 
-                    HStack(spacing: 12) {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                expandedItemId = isExpanded ? nil : item.id
-                            }
-                        } label: {
-                            Text(isExpanded ? "收合脈絡" : "展開脈絡")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.cyan)
-                        }
-                        .buttonStyle(.plain)
+                    if !item.context.isEmpty {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary.opacity(0.8))
+                    }
+                }
 
-                        Button {
-                            readingSpecItem = item
-                        } label: {
-                            Label("檢視規格", systemImage: "doc.text.magnifyingglass")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.cyan.opacity(0.9))
-                        }
-                        .buttonStyle(.plain)
+                Text(item.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !item.context.isEmpty {
+                    if isExpanded {
+                        MarkdownMessageView(content: item.context)
+                            .padding(.top, 2)
+                    } else {
+                        Text(collapsedPreviewText(item.context))
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
-
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard !item.context.isEmpty else { return }
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    expandedItemId = isExpanded ? nil : item.id
+                }
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     // 帶入討論（pending 顯示「帶入討論」，refining 顯示「繼續討論」）
@@ -456,6 +452,23 @@ struct BacklogDrawerView: View {
     private func formattedTime(_ iso: String) -> String {
         guard iso.count >= 16 else { return iso }
         return String(iso.prefix(16)).replacingOccurrences(of: "T", with: " ")
+    }
+
+    private func collapsedPreviewText(_ markdown: String) -> String {
+        markdown
+            .components(separatedBy: .newlines)
+            .map { line in
+                var s = line.trimmingCharacters(in: .whitespaces)
+                while s.hasPrefix("#") { s.removeFirst() }
+                s = s.trimmingCharacters(in: .whitespaces)
+                if s.hasPrefix("- ") || s.hasPrefix("* ") {
+                    s = String(s.dropFirst(2))
+                }
+                return s.replacingOccurrences(of: "**", with: "")
+                    .replacingOccurrences(of: "`", with: "")
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 }
 

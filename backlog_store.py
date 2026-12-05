@@ -23,6 +23,9 @@ _LOCK = threading.Lock()
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
+def _normalize_newlines(text: Optional[str]) -> str:
+    return (text or "").replace("\\r\\n", "\n").replace("\\n", "\n").strip()
+
 
 def _resolve_db_path(db_path: Optional[Path | str] = None) -> Path:
     if db_path is None:
@@ -74,12 +77,12 @@ def add_backlog_item(
     source_query: str = "",
     db_path: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
-    clean_title = (title or "").strip()
+    clean_title = _normalize_newlines(title)
     if not clean_title:
         raise ValueError("title cannot be empty")
     clean_project = (project or "").strip() or "general"
-    clean_context = (context or "").strip()
-    clean_source = (source_query or "").strip()
+    clean_context = _normalize_newlines(context)
+    clean_source = _normalize_newlines(source_query)
     now = _now_iso()
     item_id = uuid.uuid4().hex[:12]
 
@@ -160,7 +163,7 @@ def update_backlog_item(
     params: List[Any] = []
 
     if title is not None:
-        clean_title = title.strip()
+        clean_title = _normalize_newlines(title)
         if not clean_title:
             raise ValueError("title cannot be empty")
         updates.append("title = ?")
@@ -170,7 +173,7 @@ def update_backlog_item(
         params.append(project.strip() or "general")
     if context is not None:
         updates.append("context = ?")
-        params.append(context.strip())
+        params.append(_normalize_newlines(context))
     if status is not None:
         clean_status = status.strip().lower()
         if clean_status not in VALID_STATUSES:
