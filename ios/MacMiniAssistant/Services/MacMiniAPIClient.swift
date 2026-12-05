@@ -1208,4 +1208,80 @@ public final class MacMiniAPIClient {
             return nil
         }
     }
+
+    public func fetchAutoDispatchConfig() async -> AutoDispatchConfig? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog/auto-dispatch") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(AutoDispatchConfigResponse.self, from: data)
+            return decoded.config
+        } catch {
+            return nil
+        }
+    }
+
+    public func updateAutoDispatchConfig(
+        enabled: Bool? = nil,
+        min5hPct: Double? = nil,
+        min7dPct: Double? = nil,
+        idleMinutes: Int? = nil,
+        cooldownMinutes: Int? = nil,
+        maxFailures: Int? = nil
+    ) async -> AutoDispatchConfig? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog/auto-dispatch") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        var payload: [String: Any] = [:]
+        if let enabled { payload["enabled"] = enabled }
+        if let min5hPct { payload["min_5h_pct"] = min5hPct }
+        if let min7dPct { payload["min_7d_pct"] = min7dPct }
+        if let idleMinutes { payload["idle_minutes"] = idleMinutes }
+        if let cooldownMinutes { payload["cooldown_minutes"] = cooldownMinutes }
+        if let maxFailures { payload["max_failures"] = maxFailures }
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(AutoDispatchConfigResponse.self, from: data)
+            return decoded.config
+        } catch {
+            return nil
+        }
+    }
+
+    public func toggleBacklogItemPin(id: String, pinned: Bool? = nil) async -> BacklogMutationResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/backlog/\(id)/pin") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        var payload: [String: Any] = [:]
+        if let pinned { payload["pinned"] = pinned }
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(BacklogMutationResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
 }

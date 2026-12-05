@@ -1219,6 +1219,8 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
     public let sourceQuery: String
     public let status: String
     public let dispatchTaskId: String
+    public let pinned: Bool
+    public let autoRetryCount: Int
     public let createdAt: String
     public let updatedAt: String
 
@@ -1230,6 +1232,8 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
         case sourceQuery = "source_query"
         case status
         case dispatchTaskId = "dispatch_task_id"
+        case pinned
+        case autoRetryCount = "auto_retry_count"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -1245,6 +1249,8 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
         self.sourceQuery = (try? c.decodeIfPresent(String.self, forKey: .sourceQuery)) ?? ""
         self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "pending"
         self.dispatchTaskId = (try? c.decodeIfPresent(String.self, forKey: .dispatchTaskId)) ?? ""
+        self.pinned = (try? c.decodeIfPresent(Bool.self, forKey: .pinned)) ?? false
+        self.autoRetryCount = (try? c.decodeIfPresent(Int.self, forKey: .autoRetryCount)) ?? 0
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
     }
@@ -1254,6 +1260,80 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
             .replacingOccurrences(of: "\\r\\n", with: "\n")
             .replacingOccurrences(of: "\\n", with: "\n")
     }
+}
+
+public struct AutoDispatchConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var min5hPct: Double
+    public var min7dPct: Double
+    public var idleMinutes: Int
+    public var cooldownMinutes: Int
+    public var maxFailures: Int
+    public var lastAutoFinishAt: String
+    public var lastUserChatAt: String
+    public var activeItemId: String
+    public var activeAgent: String
+    public var lastDispatchedAt: String
+
+    public init(
+        enabled: Bool = false,
+        min5hPct: Double = 50.0,
+        min7dPct: Double = 50.0,
+        idleMinutes: Int = 30,
+        cooldownMinutes: Int = 60,
+        maxFailures: Int = 2,
+        lastAutoFinishAt: String = "",
+        lastUserChatAt: String = "",
+        activeItemId: String = "",
+        activeAgent: String = "",
+        lastDispatchedAt: String = ""
+    ) {
+        self.enabled = enabled
+        self.min5hPct = min5hPct
+        self.min7dPct = min7dPct
+        self.idleMinutes = idleMinutes
+        self.cooldownMinutes = cooldownMinutes
+        self.maxFailures = maxFailures
+        self.lastAutoFinishAt = lastAutoFinishAt
+        self.lastUserChatAt = lastUserChatAt
+        self.activeItemId = activeItemId
+        self.activeAgent = activeAgent
+        self.lastDispatchedAt = lastDispatchedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case min5hPct = "min_5h_pct"
+        case min7dPct = "min_7d_pct"
+        case idleMinutes = "idle_minutes"
+        case cooldownMinutes = "cooldown_minutes"
+        case maxFailures = "max_failures"
+        case lastAutoFinishAt = "last_auto_finish_at"
+        case lastUserChatAt = "last_user_chat_at"
+        case activeItemId = "active_item_id"
+        case activeAgent = "active_agent"
+        case lastDispatchedAt = "last_dispatched_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        self.min5hPct = (try? c.decodeIfPresent(Double.self, forKey: .min5hPct)) ?? 50.0
+        self.min7dPct = (try? c.decodeIfPresent(Double.self, forKey: .min7dPct)) ?? 50.0
+        self.idleMinutes = (try? c.decodeIfPresent(Int.self, forKey: .idleMinutes)) ?? 30
+        self.cooldownMinutes = (try? c.decodeIfPresent(Int.self, forKey: .cooldownMinutes)) ?? 60
+        self.maxFailures = (try? c.decodeIfPresent(Int.self, forKey: .maxFailures)) ?? 2
+        self.lastAutoFinishAt = (try? c.decodeIfPresent(String.self, forKey: .lastAutoFinishAt)) ?? ""
+        self.lastUserChatAt = (try? c.decodeIfPresent(String.self, forKey: .lastUserChatAt)) ?? ""
+        self.activeItemId = (try? c.decodeIfPresent(String.self, forKey: .activeItemId)) ?? ""
+        self.activeAgent = (try? c.decodeIfPresent(String.self, forKey: .activeAgent)) ?? ""
+        self.lastDispatchedAt = (try? c.decodeIfPresent(String.self, forKey: .lastDispatchedAt)) ?? ""
+    }
+}
+
+public struct AutoDispatchConfigResponse: Codable, Sendable {
+    public let status: String?
+    public let config: AutoDispatchConfig
 }
 
 public struct BacklogListResponse: Codable, Sendable {

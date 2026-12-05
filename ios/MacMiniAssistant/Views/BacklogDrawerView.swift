@@ -19,6 +19,10 @@ struct BacklogDrawerView: View {
     @State private var isQuickCreating: Bool = false
     @State private var showAddSheet: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var autoConfig: AutoDispatchConfig = AutoDispatchConfig()
+    @State private var isAutoExpanded: Bool = false
+    @State private var isUpdatingAutoConfig: Bool = false
+    @State private var pinningId: String? = nil
 
     enum BacklogFilter: String, CaseIterable, Identifiable {
         case inbox = "inbox"
@@ -76,6 +80,10 @@ struct BacklogDrawerView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                 }
+                // 可收合「自動派工排程」精簡狀態條（篩選列下方）
+                autoDispatchControlStrip
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
                 // 頂部內嵌快速新增列（僅需輸入一句話即可建立 general 待處理提案）
                 HStack(spacing: 8) {
                     TextField("快速記下想法或待辦，按送出即收錄...", text: $quickTitle)
@@ -194,6 +202,7 @@ struct BacklogDrawerView: View {
         let isExpanded = expandedItemId == item.id
         let isDispatching = dispatchingId == item.id
         let isDeleting = deletingId == item.id
+        let isPinning = pinningId == item.id
         let isReady = item.status == "ready"
         let isPreDispatch = item.status == "pending" || item.status == "refining"
         VStack(alignment: .leading, spacing: 8) {
@@ -209,7 +218,47 @@ struct BacklogDrawerView: View {
 
                     statusBadge(for: item.status)
 
+                    if item.pinned {
+                        HStack(spacing: 3) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("置頂優先")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.16))
+                        .clipShape(Capsule())
+                    }
+
+                    if item.autoRetryCount > 0 && item.status != "completed" {
+                        Text("重試 \(item.autoRetryCount)/\(max(1, autoConfig.maxFailures))")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.red)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+
                     Spacer()
+
+                    if isReady || item.pinned {
+                        Button {
+                            Task { await handleTogglePin(item) }
+                        } label: {
+                            Image(systemName: item.pinned ? "pin.fill" : "pin")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(item.pinned ? .orange : .secondary)
+                                .padding(5)
+                                .background((item.pinned ? Color.orange : Color.secondary).opacity(0.12))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isPinning || isDispatching || isDeleting)
+                        .accessibilityLabel(item.pinned ? "取消置頂優先" : "設為置頂優先")
+                    }
 
                     Text(formattedTime(item.updatedAt.isEmpty ? item.createdAt : item.updatedAt))
                         .font(.system(size: 11))
@@ -221,7 +270,6 @@ struct BacklogDrawerView: View {
                             .foregroundColor(.secondary.opacity(0.8))
                     }
                 }
-
                 Text(item.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.primary)
@@ -378,9 +426,24 @@ struct BacklogDrawerView: View {
                 }
             } else if isReady {
                 Button {
+                    Task { await handleTogglePin(item) }
+                } label: {
+                    Label(
+                        item.pinned ? "取消置頂優先" : "置頂優先插隊",
+                        systemImage: item.pinned ? "pin.slash" : "pin.fill"
+                    )
+                }
+
+                Button {
                     Task { await handleDispatch(item) }
                 } label: {
                     Label("一鍵派工", systemImage: "paperplane.fill")
+                }
+            } else if item.pinned {
+                Button {
+                    Task { await handleTogglePin(item) }
+                } label: {
+                    Label("取消置頂優先", systemImage: "pin.slash")
                 }
             }
         }
@@ -420,10 +483,165 @@ struct BacklogDrawerView: View {
         return "\(mode.title) (\(count))"
     }
 
+    @ViewBuilder
+    private var autoDispatchControlStrip: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: autoConfig.enabled ? "bolt.badge.clock.fill" : "bolt.slash")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(autoConfig.enabled ? .orange : .secondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("自動派工排程")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.primary)
+                        if !autoConfig.activeAgent.isEmpty {
+                            Text("執行中")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.orange.opacity(0.16))
+                                .clipShape(Capsule())
+                        }
+                    }
+                    Text(autoDispatchSummaryText)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Toggle("自動派工排程", isOn: Binding(
+                    get: { autoConfig.enabled },
+                    set: { newValue in
+                        autoConfig.enabled = newValue
+                        Task { await saveAutoDispatchPatch(enabled: newValue) }
+                    }
+                ))
+                .labelsHidden()
+                .tint(.orange)
+                .disabled(isUpdatingAutoConfig)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isAutoExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: isAutoExpanded ? "chevron.up.circle.fill" : "gearshape.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(isAutoExpanded ? .orange : .secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("展開自動派工參數設定")
+            }
+
+            if isAutoExpanded {
+                Divider()
+                VStack(spacing: 8) {
+                    Stepper(value: $autoConfig.min5hPct, in: 10...95, step: 5) {
+                        HStack {
+                            Text("5h 剩餘額度門檻")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Text("> \(Int(autoConfig.min5hPct))%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.orange)
+                        }
+                    }
+                    .onChange(of: autoConfig.min5hPct) { _, val in
+                        Task { await saveAutoDispatchPatch(min5hPct: val) }
+                    }
+
+                    Stepper(value: $autoConfig.min7dPct, in: 10...95, step: 5) {
+                        HStack {
+                            Text("7d 週額度門檻")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Text("> \(Int(autoConfig.min7dPct))%")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.orange)
+                        }
+                    }
+                    .onChange(of: autoConfig.min7dPct) { _, val in
+                        Task { await saveAutoDispatchPatch(min7dPct: val) }
+                    }
+
+                    Stepper(value: $autoConfig.idleMinutes, in: 5...240, step: 5) {
+                        HStack {
+                            Text("對話閒置觸發")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Text("\(autoConfig.idleMinutes) 分鐘")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        }
+                    }
+                    .onChange(of: autoConfig.idleMinutes) { _, val in
+                        Task { await saveAutoDispatchPatch(idleMinutes: val) }
+                    }
+
+                    Stepper(value: $autoConfig.cooldownMinutes, in: 10...360, step: 10) {
+                        HStack {
+                            Text("完工冷卻間隔")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Text("\(autoConfig.cooldownMinutes) 分鐘")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        }
+                    }
+                    .onChange(of: autoConfig.cooldownMinutes) { _, val in
+                        Task { await saveAutoDispatchPatch(cooldownMinutes: val) }
+                    }
+
+                    Stepper(value: $autoConfig.maxFailures, in: 1...5, step: 1) {
+                        HStack {
+                            Text("連續失敗熔斷上限")
+                                .font(.system(size: 12))
+                            Spacer()
+                            Text("\(autoConfig.maxFailures) 次退回討論")
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.red)
+                        }
+                    }
+                    .onChange(of: autoConfig.maxFailures) { _, val in
+                        Task { await saveAutoDispatchPatch(maxFailures: val) }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.secondary.opacity(0.09))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(autoConfig.enabled ? Color.orange.opacity(0.35) : Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var autoDispatchSummaryText: String {
+        if !autoConfig.enabled {
+            return "已關閉 · 僅手動點擊派工"
+        }
+        return "5h>\(Int(autoConfig.min5hPct))% · 7d>\(Int(autoConfig.min7dPct))% · 閒置\(autoConfig.idleMinutes)m/冷卻\(autoConfig.cooldownMinutes)m"
+    }
+
     private func reload() async {
         isLoading = true
         errorMessage = nil
-        if let res = await MacMiniAPIClient.shared.fetchBacklog(status: filterMode.rawValue) {
+        async let listTask = MacMiniAPIClient.shared.fetchBacklog(status: filterMode.rawValue)
+        async let configTask = MacMiniAPIClient.shared.fetchAutoDispatchConfig()
+        let (res, cfg) = await (listTask, configTask)
+        if let cfg {
+            autoConfig = cfg
+        }
+        if let res {
             items = res.items
             if let counts = res.counts {
                 stageCounts = counts
@@ -435,6 +653,43 @@ struct BacklogDrawerView: View {
         isLoading = false
     }
 
+    private func saveAutoDispatchPatch(
+        enabled: Bool? = nil,
+        min5hPct: Double? = nil,
+        min7dPct: Double? = nil,
+        idleMinutes: Int? = nil,
+        cooldownMinutes: Int? = nil,
+        maxFailures: Int? = nil
+    ) async {
+        isUpdatingAutoConfig = true
+        if let updated = await MacMiniAPIClient.shared.updateAutoDispatchConfig(
+            enabled: enabled,
+            min5hPct: min5hPct,
+            min7dPct: min7dPct,
+            idleMinutes: idleMinutes,
+            cooldownMinutes: cooldownMinutes,
+            maxFailures: maxFailures
+        ) {
+            autoConfig = updated
+        }
+        isUpdatingAutoConfig = false
+    }
+
+    private func handleTogglePin(_ item: BacklogItem) async {
+        guard pinningId == nil else { return }
+        pinningId = item.id
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if let res = await MacMiniAPIClient.shared.toggleBacklogItemPin(id: item.id, pinned: !item.pinned) {
+            if let counts = res.counts {
+                stageCounts = counts
+            }
+            onPendingCountChanged?(res.pendingCount)
+            await reload()
+        } else {
+            errorMessage = "更新置頂狀態失敗，請稍後再試。"
+        }
+        pinningId = nil
+    }
     private func handleStatusChange(_ item: BacklogItem, newStatus: String) async {
         if let res = await MacMiniAPIClient.shared.updateBacklogStatus(id: item.id, status: newStatus) {
             if let counts = res.counts {

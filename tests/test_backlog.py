@@ -351,3 +351,202 @@ def test_backlog_stage_counts_and_api_limit_independence(tmp_path: Path):
         res_del = client.delete(f"/api/backlog/{p3_id}", headers=headers)
         assert res_del.status_code == 200
         assert res_del.json()["counts"]["inbox"] == 1
+
+
+def test_backlog_auto_dispatch_config_pin_and_circuit_breaker(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    import sqlite3
+
+    db_file = tmp_path / "auto_dispatch.db"
+
+    # 模擬舊版 schema 並驗證自動遷移
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        """
+        CREATE TABLE backlog_items (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT 'general',
+            context TEXT NOT NULL DEFAULT '',
+            source_query TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            dispatch_task_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO backlog_items VALUES ('legacy1', '舊版提案一', 'personal-assistant', '', '', 'ready', '', '2026-12-01T10:00:00+08:00', '2026-12-01T10:00:00+08:00')"
+    )
+    conn.execute(
+        "INSERT INTO backlog_items VALUES ('legacy2', '舊版提案二', 'personal-assistant', '', '', 'ready', '', '2026-12-01T11:00:00+08:00', '2026-12-01T11:00:00+08:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    # 預設先進先出（legacy1 較早）
+    first = store.select_next_auto_dispatch_item(db_path=db_file)
+    assert first is not None
+    assert first["id"] == "legacy1"
+    assert first["pinned"] is False
+
+    # 置頂 legacy2 後應優先插隊
+    pinned_item = store.update_backlog_item("legacy2", pinned=True, db_path=db_file)
+    assert pinned_item is not None
+    assert pinned_item["pinned"] is True
+    next_pick = store.select_next_auto_dispatch_item(db_path=db_file)
+    assert next_pick is not None
+    assert next_pick["id"] == "legacy2"
+
+    # 失敗熔斷：預設上限 2 次，第 1 次維持 ready，第 2 次退回 refining
+    f1 = store.record_auto_dispatch_failure("legacy2", db_path=db_file)
+    assert f1 is not None
+    assert f1["auto_retry_count"] == 1
+    assert f1["status"] == "ready"
+    assert f1["circuit_broken"] is False
+
+    f2 = store.record_auto_dispatch_failure("legacy2", db_path=db_file)
+    assert f2 is not None
+    assert f2["auto_retry_count"] == 2
+    assert f2["status"] == "refining"
+    assert f2["circuit_broken"] is True
+
+    # legacy2 退回 refining 後，下一筆應輪到 legacy1
+    after_cb = store.select_next_auto_dispatch_item(db_path=db_file)
+    assert after_cb is not None
+    assert after_cb["id"] == "legacy1"
+
+    # 先到者時間規則測試
+    tz = timezone(timedelta(hours=8))
+    base_t = datetime(2026, 12, 5, 12, 0, 0, tzinfo=tz)
+    cfg = store.update_auto_dispatch_config(
+        {
+            "enabled": True,
+            "cooldown_minutes": 60,
+            "idle_minutes": 30,
+            "last_auto_finish_at": base_t.isoformat(),
+            "last_user_chat_at": "",
+        },
+        db_path=db_file,
+    )
+    # 無新對話插入：45m 未滿 60m 冷卻 -> 不觸發；61m 滿 60m -> 觸發
+    assert store.evaluate_auto_dispatch_timing(cfg, now=base_t + timedelta(minutes=45))["ready"] is False
+    assert store.evaluate_auto_dispatch_timing(cfg, now=base_t + timedelta(minutes=61))["ready"] is True
+
+    # 有新對話於完工後 5 分鐘插入：完工後 36 分鐘（對話已閒置 31m >= 30m，雖冷卻僅 36m < 60m）-> 先到者觸發！
+    cfg_chat_early = dict(cfg, last_user_chat_at=(base_t + timedelta(minutes=5)).isoformat())
+    assert store.evaluate_auto_dispatch_timing(cfg_chat_early, now=base_t + timedelta(minutes=34))["ready"] is False
+    res_idle_first = store.evaluate_auto_dispatch_timing(cfg_chat_early, now=base_t + timedelta(minutes=36))
+    assert res_idle_first["ready"] is True
+    assert "idle_first" in res_idle_first["reason"]
+
+    # 若對話於完工後 50 分鐘才插入：完工後 61 分鐘（對話僅閒置 11m < 30m，但冷卻已滿 61m >= 60m）-> 先到者觸發！
+    cfg_chat_late = dict(cfg, last_user_chat_at=(base_t + timedelta(minutes=50)).isoformat())
+    res_cd_first = store.evaluate_auto_dispatch_timing(cfg_chat_late, now=base_t + timedelta(minutes=61))
+    assert res_cd_first["ready"] is True
+    assert "cooldown_first" in res_cd_first["reason"]
+
+
+def test_auto_backlog_dispatcher_cycle_and_api(tmp_path: Path):
+    from scripts import auto_backlog_dispatcher as disp
+
+    db_file = tmp_path / "cycle.db"
+    a1 = store.add_backlog_item(title="一般任務", project="personal-assistant", db_path=db_file)
+    a2 = store.add_backlog_item(title="置頂任務", project="personal-assistant", db_path=db_file)
+    store.update_backlog_item(a1["id"], status="ready", db_path=db_file)
+    store.update_backlog_item(a2["id"], status="ready", pinned=True, db_path=db_file)
+
+    class FakeQuota:
+        def __init__(self, p5: float, p7: float):
+            self.p5 = p5
+            self.p7 = p7
+
+        def get_quota_summary(self, force_refresh: bool = False):
+            return {
+                "gemini": {
+                    "rolling_5h": {"remaining_pct": self.p5},
+                    "weekly_7d": {"remaining_pct": self.p7},
+                }
+            }
+
+    with patch.object(disp.settings, "DATA_DIR", tmp_path):
+        # 預設關閉不觸發
+        r_off = disp.run_auto_dispatch_cycle(db_path=db_file, quota_service=FakeQuota(90.0, 90.0), live_agents=[])
+        assert r_off["triggered"] is False
+        assert r_off["reason"] == "disabled"
+
+        store.update_auto_dispatch_config({"enabled": True, "min_5h_pct": 50.0, "min_7d_pct": 50.0}, db_path=db_file)
+
+        # 額度不足（<= 50%）不觸發
+        r_low = disp.run_auto_dispatch_cycle(db_path=db_file, quota_service=FakeQuota(50.0, 80.0), live_agents=[])
+        assert r_low["triggered"] is False
+        assert "quota_below_threshold" in r_low["reason"]
+
+        # Herdr 忙碌不觸發
+        r_busy = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            quota_service=FakeQuota(85.0, 85.0),
+            live_agents=[{"agent": "w1", "agent_status": "working"}],
+        )
+        assert r_busy["triggered"] is False
+        assert "herdr_agent_working" in r_busy["reason"]
+
+        # 條件全滿足 -> 優先挑選置頂的 a2 派工
+        dispatched_calls = []
+
+        def fake_dispatch(item, cwd):
+            dispatched_calls.append((item["id"], str(cwd)))
+            return {"success": True, "agent": "auto-worker-01"}
+
+        r_ok = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            quota_service=FakeQuota(85.0, 85.0),
+            dispatcher_fn=fake_dispatch,
+            live_agents=[],
+        )
+        assert r_ok["triggered"] is True
+        assert r_ok["item"]["id"] == a2["id"]
+        assert r_ok["agent"] == "auto-worker-01"
+        assert len(dispatched_calls) == 1
+
+        # 模擬完工寫入 herdr_history.json，下輪巡檢應標記 completed 並進入冷卻
+        (tmp_path / "herdr_history.json").write_text(
+            '[{"agent": "auto-worker-01", "status": "archived", "question": "✅ 驗收通過"}]',
+            encoding="utf-8",
+        )
+        r_after = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            quota_service=FakeQuota(85.0, 85.0),
+            dispatcher_fn=fake_dispatch,
+            live_agents=[],
+        )
+        assert r_after["reconciled"]["state"] == "completed"
+        assert r_after["triggered"] is False
+        assert "waiting_cooldown" in r_after["reason"]
+        assert store.get_backlog_item(a2["id"], db_path=db_file)["status"] == "completed"
+    # REST API 端點驗證
+    client = TestClient(main.app)
+    with patch.object(store, "DEFAULT_BACKLOG_DB_PATH", db_file), patch.object(
+        main.settings, "API_KEY", "test-secret-key"
+    ):
+        headers = {"X-Agent-Key": "test-secret-key"}
+        res_cfg = client.get("/api/backlog/auto-dispatch", headers=headers)
+        assert res_cfg.status_code == 200
+        assert res_cfg.json()["config"]["enabled"] is True
+
+        res_patch_cfg = client.patch(
+            "/api/backlog/auto-dispatch",
+            json={"min_5h_pct": 65, "idle_minutes": 20, "cooldown_minutes": 45, "max_failures": 3},
+            headers=headers,
+        )
+        assert res_patch_cfg.status_code == 200
+        cfg_body = res_patch_cfg.json()["config"]
+        assert cfg_body["min_5h_pct"] == 65.0
+        assert cfg_body["idle_minutes"] == 20
+        assert cfg_body["cooldown_minutes"] == 45
+        assert cfg_body["max_failures"] == 3
+
+        res_pin = client.patch(f"/api/backlog/{a1['id']}/pin", json={"pinned": True}, headers=headers)
+        assert res_pin.status_code == 200
+        assert res_pin.json()["item"]["pinned"] is True

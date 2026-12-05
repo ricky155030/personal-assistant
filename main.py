@@ -630,7 +630,20 @@ class BacklogUpdateRequest(BaseModel):
     title: Optional[str] = None
     project: Optional[str] = None
     context: Optional[str] = None
+    pinned: Optional[bool] = None
 
+
+class AutoDispatchConfigPatchRequest(BaseModel):
+    enabled: Optional[bool] = None
+    min_5h_pct: Optional[float] = None
+    min_7d_pct: Optional[float] = None
+    idle_minutes: Optional[int] = None
+    cooldown_minutes: Optional[int] = None
+    max_failures: Optional[int] = None
+
+
+class BacklogPinRequest(BaseModel):
+    pinned: Optional[bool] = None
 
 @app.get("/api/backlog")
 def get_backlog_items_api(status: Optional[str] = None, limit: int = 100, _authorized: bool = Depends(verify_token)):
@@ -666,9 +679,59 @@ def create_backlog_item_api(payload: BacklogCreateRequest, _authorized: bool = D
     }
 
 
+@app.get("/api/backlog/auto-dispatch")
+def get_backlog_auto_dispatch_api(_authorized: bool = Depends(verify_token)):
+    """取得 Backlog 自動派工排程設定與執行狀態"""
+    from backlog_store import get_auto_dispatch_config
+    return {
+        "status": "ok",
+        "config": get_auto_dispatch_config(),
+    }
+
+
+@app.patch("/api/backlog/auto-dispatch")
+def update_backlog_auto_dispatch_api(payload: AutoDispatchConfigPatchRequest, _authorized: bool = Depends(verify_token)):
+    """更新 Backlog 自動派工排程總開關與門檻參數"""
+    from backlog_store import update_auto_dispatch_config
+    patch = payload.model_dump(exclude_none=True)
+    cfg = update_auto_dispatch_config(patch)
+    return {
+        "status": "ok",
+        "config": cfg,
+    }
+
+
+@app.patch("/api/backlog/{item_id}/pin")
+def toggle_backlog_item_pin_api(
+    item_id: str,
+    payload: Optional[BacklogPinRequest] = None,
+    _authorized: bool = Depends(verify_token),
+):
+    """切換或設定 Backlog 提案的置頂優先 (pinned) 狀態"""
+    from backlog_store import (
+        count_backlog_by_stage,
+        count_pending_backlog,
+        get_backlog_item,
+        list_backlog_items,
+        update_backlog_item,
+    )
+    existing = get_backlog_item(item_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Backlog item not found")
+    target_pinned = (not bool(existing.get("pinned"))) if (payload is None or payload.pinned is None) else bool(payload.pinned)
+    updated = update_backlog_item(item_id, pinned=target_pinned)
+    return {
+        "status": "ok",
+        "item": updated,
+        "items": list_backlog_items(status="all"),
+        "pending_count": count_pending_backlog(),
+        "counts": count_backlog_by_stage(),
+    }
+
+
 @app.patch("/api/backlog/{item_id}")
 def update_backlog_item_api(item_id: str, payload: BacklogUpdateRequest, _authorized: bool = Depends(verify_token)):
-    """更新對話待辦提案內容或狀態"""
+    """更新對話待辦提案內容、狀態或置頂優先"""
     from backlog_store import count_backlog_by_stage, count_pending_backlog, list_backlog_items, update_backlog_item
     try:
         updated = update_backlog_item(
@@ -677,6 +740,7 @@ def update_backlog_item_api(item_id: str, payload: BacklogUpdateRequest, _author
             title=payload.title,
             project=payload.project,
             context=payload.context,
+            pinned=payload.pinned,
         )
     except ValueError as ex:
         raise HTTPException(status_code=400, detail=str(ex))
@@ -689,7 +753,6 @@ def update_backlog_item_api(item_id: str, payload: BacklogUpdateRequest, _author
         "pending_count": count_pending_backlog(),
         "counts": count_backlog_by_stage(),
     }
-
 
 @app.delete("/api/backlog/{item_id}")
 def delete_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_token)):
@@ -777,6 +840,12 @@ def chat(
             )
         
     client_source = payload.client or "apple-watch"
+    if not str(client_source).lower().startswith(("system", "internal", "scheduler", "cron", "auto-")):
+        try:
+            from backlog_store import record_user_chat_activity
+            record_user_chat_activity()
+        except Exception:
+            pass
 
     # 1. 第一關：Fast-Path 極速通道（家電開關、環境溫濕度、AI 配額查詢）
     # 若有圖片附件，直接直通常駐多模態大腦；無圖片時才嘗試 Fast-Path
@@ -1048,6 +1117,12 @@ async def voice_chat_stream(
     start_ts = time.perf_counter()
     user_query = payload.query.strip()
     client_source = payload.client or "ios-voice"
+    if user_query and not str(client_source).lower().startswith(("system", "internal", "scheduler", "cron", "auto-")):
+        try:
+            from backlog_store import record_user_chat_activity
+            record_user_chat_activity()
+        except Exception:
+            pass
     level = payload.level
     cancel_event = threading.Event()
     client_disconnected = threading.Event()
