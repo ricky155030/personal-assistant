@@ -1547,8 +1547,11 @@ def _push_pending_action(
         payload["status"] = status
     if task_prompt:
         payload["task_prompt"] = task_prompt
-    raw_task_title = (task_title or "").strip()
-    eff_task_title = (summarize_task_title(raw_task_title) if raw_task_title else "") or (summarize_task_title(task_prompt) if task_prompt else "")
+    raw_task_title = re.sub(r"\s+", " ", (task_title or "")).strip()
+    if raw_task_title:
+        eff_task_title = raw_task_title[:60].rstrip() if len(raw_task_title) <= 60 else (raw_task_title[:59].rstrip() + "…")
+    else:
+        eff_task_title = summarize_task_title(task_prompt) if task_prompt else ""
     if eff_task_title:
         payload["task_title"] = eff_task_title
     if task_summary:

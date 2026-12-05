@@ -412,16 +412,14 @@ def _upsert_pending_action(
 
         effective_task_prompt = clean_task_prompt or prev_task_prompt
         prompt_changed = bool(clean_task_prompt and clean_task_prompt != prev_task_prompt)
-        existing_title = ((existing or {}).get("task_title") or "").strip()
-        sanitized_existing_title = _summarize_task_title(existing_title, max_len=60) if existing_title else ""
-        clean_task_title = (task_title or "").strip()
+        existing_title = re.sub(r"\s+", " ", ((existing or {}).get("task_title") or "")).strip()
+        clean_task_title = re.sub(r"\s+", " ", (task_title or "")).strip()
         if clean_task_title:
-            sanitized_title = _summarize_task_title(clean_task_title, max_len=60)
-            effective_task_title = sanitized_title or sanitized_existing_title or _summarize_task_title(effective_task_prompt, max_len=60)
+            effective_task_title = clean_task_title[:60].rstrip() if len(clean_task_title) <= 60 else (clean_task_title[:59].rstrip() + "…")
         elif prompt_changed:
             effective_task_title = _summarize_task_title(clean_task_prompt, max_len=60)
         else:
-            effective_task_title = sanitized_existing_title or _summarize_task_title(effective_task_prompt, max_len=60)
+            effective_task_title = existing_title or _summarize_task_title(effective_task_prompt, max_len=60)
         clean_task_summary = (task_summary or "").strip()
         if clean_task_summary:
             effective_task_summary = clean_task_summary

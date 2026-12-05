@@ -653,6 +653,65 @@ def test_refine_task_requirement_prefers_llm_title_over_custom_name():
         )
     assert fallback_res["task_title"] == "額度充裕閒置自動派工排程"
 
+
+def test_push_and_upsert_pending_action_preserve_llm_task_title(tmp_path, monkeypatch):
+    import json
+    import urllib.request
+    import main as app_main
+    from scripts.herdr_coordinator import summarize_task_title
+
+    assert summarize_task_title("新增 LB 節點停用隔離與持久化") == "新增 LB 節點停用隔離與持久化"
+    assert summarize_task_title("為 market-ticker 專案實作：日期切換鎖定") == "日期切換鎖定"
+
+    captured_payloads = []
+
+    class _DummyResp:
+        def read(self):
+            return b'{"ok":true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=5):
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _DummyResp()
+
+    monkeypatch.setattr("scripts.herdr_coordinator._get_assistant_endpoint_config", lambda: (8899, "test-key"))
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    _REAL_PUSH_PENDING_ACTION(
+        agent="gw-node-toggle",
+        title="gemini-ai-gateway · omp · w1:p1",
+        question_text="🔨 任務已派發，工人啟動執行中...",
+        status="working",
+        task_prompt="請先閱讀專案內的 README.md 與 design-doc.md，完成 Backlog 提案任務",
+        task_title="新增 LB 節點停用隔離與持久化",
+    )
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["task_title"] == "新增 LB 節點停用隔離與持久化"
+
+    pending_file = tmp_path / "pending_actions.json"
+    monkeypatch.setattr(app_main, "_pending_actions_file", lambda: pending_file)
+    created = app_main._upsert_pending_action(
+        agent="gw-node-toggle",
+        title="gemini-ai-gateway · omp · w1:p1",
+        question="🔨 任務已派發，工人啟動執行中...",
+        status="working",
+        task_prompt="請先閱讀專案內的 README.md 與 design-doc.md，完成 Backlog 提案任務",
+        task_title="新增 LB 節點停用隔離與持久化",
+    )
+    assert created["task_title"] == "新增 LB 節點停用隔離與持久化"
+
+    updated = app_main._upsert_pending_action(
+        agent="gw-node-toggle",
+        title="gemini-ai-gateway · omp · w1:p1",
+        question="✅ 任務已完成",
+        status="completed",
+    )
+    assert updated["task_title"] == "新增 LB 節點停用隔離與持久化"
+
 def test_detect_question_ignores_working_and_stale_scrollback():
     stale_top = "\n".join([f"Q1: 舊問題 {i}？" for i in range(5)] + [f"普通輸出行 {i}" for i in range(35)])
     assert detect_question_or_confirmation(stale_top, status="idle") is None
