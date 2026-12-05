@@ -954,6 +954,52 @@ public struct HerdrSpawnDispatchResponse: Codable, Sendable {
     public let actions: [PendingActionItem]?
     public let history: [PendingActionItem]?
 }
+
+public struct HerdrAgentTerminalResponse: Codable, Equatable, Sendable {
+    public let agent: String
+    public let paneId: String
+    public let title: String
+    public let cwd: String
+    public let modelName: String
+    public let status: String
+    public let elapsedSeconds: Int
+    public let toolCount: Int
+    public let toolCalls: [String]
+    public let terminal: String
+    public let lines: Int
+    public let isLive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case agent
+        case paneId = "pane_id"
+        case title
+        case cwd
+        case modelName = "model_name"
+        case status
+        case elapsedSeconds = "elapsed_seconds"
+        case toolCount = "tool_count"
+        case toolCalls = "tool_calls"
+        case terminal
+        case lines
+        case isLive = "is_live"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.agent = (try? c.decodeIfPresent(String.self, forKey: .agent)) ?? ""
+        self.paneId = (try? c.decodeIfPresent(String.self, forKey: .paneId)) ?? ""
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        self.cwd = (try? c.decodeIfPresent(String.self, forKey: .cwd)) ?? ""
+        self.modelName = (try? c.decodeIfPresent(String.self, forKey: .modelName)) ?? ""
+        self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "unknown"
+        self.elapsedSeconds = (try? c.decodeIfPresent(Int.self, forKey: .elapsedSeconds)) ?? 0
+        self.toolCount = (try? c.decodeIfPresent(Int.self, forKey: .toolCount)) ?? 0
+        self.toolCalls = (try? c.decodeIfPresent([String].self, forKey: .toolCalls)) ?? []
+        self.terminal = (try? c.decodeIfPresent(String.self, forKey: .terminal)) ?? ""
+        self.lines = (try? c.decodeIfPresent(Int.self, forKey: .lines)) ?? 0
+        self.isLive = (try? c.decodeIfPresent(Bool.self, forKey: .isLive)) ?? false
+    }
+}
 public struct HerdrRoundRecord: Codable, Equatable, Sendable {
     public let roundNo: Int
     public let taskPrompt: String

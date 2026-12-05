@@ -532,3 +532,69 @@ def test_herdr_projects_and_spawn_dispatch_api(tmp_path):
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
+
+
+def test_herdr_agent_terminal_endpoint(tmp_path):
+    """驗證 GET /api/herdr/agents/{agent}/terminal 回傳即時終端輸出、耗時與結構化工具軌跡，及查無代理回傳 404。"""
+    from config import settings
+
+    orig_data_dir = settings.DATA_DIR
+    settings.DATA_DIR = tmp_path
+    client = TestClient(main.app)
+    main.app.dependency_overrides[main.verify_token] = lambda: True
+    try:
+        client.post("/api/actions/pending", json={
+            "agent": "demo-omp-101010",
+            "pane_id": "w12:p1",
+            "title": "demo · omp · w12:p1",
+            "question": "🔨 工人正在執行任務...",
+            "status": "working",
+            "elapsed_seconds": 42,
+            "tool_count": 3,
+            "tool_calls": ["read", "edit"],
+            "terminal_tail": "fallback tail",
+        })
+
+        fake_agent = {
+            "agent": "demo-omp-101010",
+            "pane_id": "w12:p1",
+            "agent_status": "working",
+            "cwd": "/tmp/demo",
+        }
+        fake_turns = {
+            "tool_calls": ["read", "edit", "bash"],
+            "latest_reply": "正在跑測試",
+        }
+        with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=fake_agent), \
+             patch("scripts.herdr_coordinator.read_herdr_agent_visible", return_value="\x1b[32mRunning pytest...\x1b[0m\n3 passed in 0.12s"), \
+             patch("scripts.herdr_coordinator.read_session_turns", return_value=fake_turns), \
+             patch("main._detect_herdr_agent_model", return_value="Gemini-GW-LB/gemini-4-hydrogen"):
+            resp = client.get("/api/herdr/agents/demo-omp-101010/terminal?lines=80")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["agent"] == "demo-omp-101010"
+        assert body["pane_id"] == "w12:p1"
+        assert body["status"] == "working"
+        assert body["elapsed_seconds"] == 42
+        assert body["tool_count"] == 3
+        assert body["tool_calls"] == ["read", "edit", "bash"]
+        assert "Running pytest..." in body["terminal"]
+        assert "3 passed in 0.12s" in body["terminal"]
+        assert body["is_live"] is True
+
+        # 終端已離線時仍可從 pending_actions 回退讀取紀錄並回報 is_live=False
+        with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=None):
+            resp_offline = client.get("/api/herdr/agents/demo-omp-101010/terminal")
+        assert resp_offline.status_code == 200
+        offline_body = resp_offline.json()
+        assert offline_body["is_live"] is False
+        assert offline_body["terminal"] == "fallback tail"
+        assert offline_body["tool_calls"] == ["read", "edit"]
+
+        # 完全不存在的 Agent 回傳 404
+        with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=None):
+            resp_404 = client.get("/api/herdr/agents/nonexistent-agent/terminal")
+        assert resp_404.status_code == 404
+    finally:
+        main.app.dependency_overrides.pop(main.verify_token, None)
+        settings.DATA_DIR = orig_data_dir

@@ -874,6 +874,26 @@ public final class MacMiniAPIClient {
         }
     }
 
+    /// 零 Token 即時讀取指定 Herdr Agent/窗格最新終端可視輸出、累計耗時與結構化工具軌跡
+    public func fetchHerdrAgentTerminal(agent: String, lines: Int = 140) async -> HerdrAgentTerminalResponse? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let encodedAgent = agent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? agent
+        guard let url = URL(string: "\(cleanBase)/api/herdr/agents/\(encodedAgent)/terminal?lines=\(lines)") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(HerdrAgentTerminalResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
     /// 取得本機 Workspace 常用專案目錄（供輸入框 @ 選單直接開啟全新 OMP 子代理派工）
     public func fetchHerdrProjects() async -> [HerdrProjectInfo] {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

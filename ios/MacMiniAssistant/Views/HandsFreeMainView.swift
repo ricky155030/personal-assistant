@@ -5247,7 +5247,7 @@ private struct PendingActionsSheetView: View {
     @State private var customReplies: [String: String] = [:]
     @State private var busyIds: Set<String> = []
     @State private var selectedQuestionAnswers: [String: [String: String]] = [:]
-    @State private var expandedTerminals: Set<String> = []
+    @State private var selectedActionForTerminal: PendingActionItem? = nil
     @State private var expandedRounds: Set<String> = []
     @State private var expandedCardIds: Set<String> = []
     @State private var collapsedCardIds: Set<String> = []
@@ -5359,6 +5359,11 @@ private struct PendingActionsSheetView: View {
             .sheet(item: $selectedSubagentForLog) { sub in
                 SubagentLogViewerSheet(subagent: sub)
                     .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $selectedActionForTerminal) { actionItem in
+                HerdrTerminalMonitorSheet(actionItem: actionItem)
+                    .presentationDetents([.fraction(0.8), .large])
                     .presentationDragIndicator(.visible)
             }
             .sheet(item: $selectableTextItem) { item in
@@ -5500,9 +5505,9 @@ private struct PendingActionsSheetView: View {
          let isBusy = busyIds.contains(item.id)
          let st = statusInfo(for: item, isHistoryTab: isHistoryTab)
         let isExpanded = isCardExpanded(item, isHistoryTab: isHistoryTab)
-         let showTerminal = expandedTerminals.contains(item.id)
-         let showRounds = expandedRounds.contains(item.id)
-         let draftBinding = Binding<String>(
+        let canOpenTerminal = !item.agent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !(item.source.lowercased().hasPrefix("brain"))
+        let showRounds = expandedRounds.contains(item.id)
+        let draftBinding = Binding<String>(
              get: { customReplies[item.id] ?? "" },
              set: { customReplies[item.id] = $0 }
          )
@@ -5765,28 +5770,27 @@ private struct PendingActionsSheetView: View {
                 )
                 let resultBody = isPlaceholderQuestion ? "" : rawResultBody
 
-                if !resultBody.isEmpty || !item.terminalTail.isEmpty {
+                if !resultBody.isEmpty || canOpenTerminal {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("✅ 結果")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(Color(red: 0.99, green: 0.83, blue: 0.30))
                             Spacer()
-                            if !item.terminalTail.isEmpty {
+                            if canOpenTerminal {
                                 Button(action: {
-                                    if showTerminal {
-                                        expandedTerminals.remove(item.id)
-                                    } else {
-                                        expandedTerminals.insert(item.id)
-                                    }
+                                    selectedActionForTerminal = item
                                 }) {
                                     HStack(spacing: 4) {
                                         Image(systemName: "terminal.fill")
                                             .font(.system(size: 10.5))
-                                        Text(showTerminal ? "收合終端機" : "終端機實況")
+                                        Text("終端機實況")
                                             .font(.system(size: 11, weight: .semibold))
                                     }
-                                    .foregroundColor(.cyan.opacity(0.85))
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.14)))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -5794,25 +5798,10 @@ private struct PendingActionsSheetView: View {
 
                         if !resultBody.isEmpty {
                             MarkdownMessageView(content: resultBody)
-                        }
-
-                        if showTerminal && !item.terminalTail.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: true) {
-                                Text(item.terminalTail)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(Color(red: 0.65, green: 0.95, blue: 0.72))
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(10)
-                                    .textSelection(.enabled)
-                            }
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.black.opacity(0.68))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                                    )
-                            )
+                        } else if canOpenTerminal {
+                            Text("點擊右上角「終端機實況」可大視窗唯讀監看終端輸出與工具軌跡")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.55))
                         }
                     }
                     .padding(.horizontal, 10)
@@ -6057,6 +6046,331 @@ private struct PendingActionsSheetView: View {
                     selectedTab = .active
                 }
             }
+        }
+    }
+}
+
+/// Herdr 派工終端機大視窗即時唯讀監看抽屜（每 2 秒自動輪詢最新終端輸出、頂部結構化工具軌跡列與自動捲動追隨）。
+private struct HerdrTerminalMonitorSheet: View {
+    let actionItem: PendingActionItem
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var detail: HerdrAgentTerminalResponse? = nil
+    @State private var isLoading: Bool = true
+    @State private var wrapLines: Bool = false
+    @State private var followTail: Bool = true
+    @State private var copiedAll: Bool = false
+    @State private var loadFailed: Bool = false
+
+    private var displayTitle: String {
+        let t = actionItem.displayTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? actionItem.title : t
+    }
+
+    private var workspaceLabel: String {
+        let w = (detail?.title ?? actionItem.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        return w
+    }
+
+    private var currentStatus: String {
+        let raw = (detail?.status ?? actionItem.status).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.isEmpty ? "unknown" : raw
+    }
+
+    private var isWorking: Bool {
+        currentStatus == "working" || currentStatus == "retrying"
+    }
+
+    private var statusBadge: (label: String, color: Color) {
+        switch currentStatus {
+        case "working":
+            return ("執行中", .green)
+        case "retrying":
+            return ("重修中", .yellow)
+        case "waiting_decision", "blocked":
+            return ("待決策", .orange)
+        case "completed", "idle", "done":
+            return ("已完成", .cyan)
+        default:
+            return (currentStatus.uppercased(), .gray)
+        }
+    }
+
+    private var elapsedSeconds: Int {
+        max(detail?.elapsedSeconds ?? 0, actionItem.elapsedSeconds)
+    }
+
+    private var formattedElapsed: String {
+        guard elapsedSeconds > 0 else { return "0s" }
+        if elapsedSeconds < 60 {
+            return "\(elapsedSeconds)s"
+        }
+        let m = elapsedSeconds / 60
+        let s = elapsedSeconds % 60
+        return "\(m)m \(s)s"
+    }
+
+    private var toolCalls: [String] {
+        if let live = detail?.toolCalls, !live.isEmpty {
+            return live
+        }
+        return actionItem.toolCalls
+    }
+
+    private var toolCount: Int {
+        max(detail?.toolCount ?? 0, actionItem.toolCount, toolCalls.count)
+    }
+
+    private var terminalText: String {
+        if let t = detail?.terminal, !t.isEmpty {
+            return t
+        }
+        return actionItem.terminalTail
+    }
+
+    private var terminalLines: [String] {
+        let raw = terminalText
+        guard !raw.isEmpty else { return [] }
+        return raw.components(separatedBy: .newlines)
+    }
+
+    private func lineColor(_ line: String) -> Color {
+        let low = line.lowercased()
+        if line.contains("⚠️") || line.contains("❌") || low.contains("error") || low.contains("failed") || low.contains("traceback") {
+            return Color(red: 1.0, green: 0.52, blue: 0.48)
+        }
+        if line.contains("✅") || low.contains("passed") || low.contains("succeeded") {
+            return Color(red: 0.45, green: 0.94, blue: 0.62)
+        }
+        if line.contains("🔧") || line.hasPrefix("$ ") || line.hasPrefix("❯ ") {
+            return .cyan
+        }
+        return Color(red: 0.72, green: 0.95, blue: 0.78)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(red: 0.04, green: 0.05, blue: 0.08).ignoresSafeArea()
+
+                VStack(spacing: 10) {
+                    // 1. 頂部結構化工具軌跡列（狀態 + 累計耗時 + 最近工具呼叫軌跡）
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(displayTitle)
+                                .font(.system(size: 14.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(2)
+                            Spacer(minLength: 6)
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(statusBadge.color)
+                                    .frame(width: 7, height: 7)
+                                Text(statusBadge.label)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundColor(statusBadge.color)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(statusBadge.color.opacity(0.16)))
+                        }
+
+                        HStack(spacing: 10) {
+                            Label(formattedElapsed, systemImage: "timer")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan)
+
+                            if toolCount > 0 {
+                                Label("\(toolCount) 次工具", systemImage: "wrench.and.screwdriver")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.purple.opacity(0.95))
+                            }
+
+                            if !workspaceLabel.isEmpty {
+                                Text(workspaceLabel)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.55))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer()
+                        }
+
+                        if !toolCalls.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(Array(toolCalls.enumerated()), id: \.offset) { idx, toolName in
+                                        let isLatest = (idx == toolCalls.count - 1)
+                                        Text(toolName)
+                                            .font(.system(size: 11, weight: isLatest ? .bold : .medium, design: .monospaced))
+                                            .foregroundColor(isLatest ? .black : .cyan)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                Capsule().fill(isLatest ? Color.cyan : Color.cyan.opacity(0.15))
+                                            )
+                                        if idx < toolCalls.count - 1 {
+                                            Image(systemName: "arrow.right")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundColor(.white.opacity(0.45))
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Text("尚無工具呼叫軌跡紀錄")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.45))
+                        }
+                    }
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                            )
+                    )
+
+                    // 2. 唯讀檢視輔助工具列（自動換行、追隨最新行、一鍵複製全文）
+                    HStack(spacing: 8) {
+                        Toggle("自動換行", isOn: $wrapLines)
+                            .toggleStyle(.button)
+                            .font(.caption)
+                            .tint(.cyan)
+
+                        Toggle("追隨最新", isOn: $followTail)
+                            .toggleStyle(.button)
+                            .font(.caption)
+                            .tint(.green)
+
+                        Spacer()
+
+                        Button {
+                            UIPasteboard.general.string = terminalText
+                            copiedAll = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                copiedAll = false
+                            }
+                        } label: {
+                            Label(copiedAll ? "已複製全文" : "複製全文", systemImage: copiedAll ? "checkmark" : "doc.on.doc")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(copiedAll ? .green : .cyan)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill((copiedAll ? Color.green : Color.cyan).opacity(0.16)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(terminalText.isEmpty)
+                    }
+
+                    // 3. 深色等寬終端機唯讀輸出區（自動捲動追隨最新一行）
+                    if isLoading && terminalLines.isEmpty {
+                        Spacer()
+                        ProgressView("正在連線讀取終端機畫面...")
+                            .tint(.cyan)
+                        Spacer()
+                    } else if terminalLines.isEmpty {
+                        Spacer()
+                        VStack(spacing: 8) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 28))
+                                .foregroundColor(.white.opacity(0.35))
+                            Text(loadFailed ? "終端機視窗已關閉或暫無可讀取輸出" : "目前終端機尚無可視輸出紀錄")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView(wrapLines ? [.vertical] : [.vertical, .horizontal]) {
+                                LazyVStack(alignment: .leading, spacing: 3) {
+                                    ForEach(Array(terminalLines.enumerated()), id: \.offset) { idx, line in
+                                        Text(line.isEmpty ? " " : line)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(lineColor(line))
+                                            .fixedSize(horizontal: !wrapLines, vertical: false)
+                                            .frame(maxWidth: wrapLines ? .infinity : nil, alignment: .leading)
+                                            .textSelection(.enabled)
+                                            .id(idx)
+                                    }
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("terminal_bottom")
+                                }
+                                .padding(12)
+                            }
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.black.opacity(0.82))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                    )
+                            )
+                            .onAppear {
+                                if followTail {
+                                    proxy.scrollTo("terminal_bottom", anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: terminalText) { _, _ in
+                                if followTail {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo("terminal_bottom", anchor: .bottom)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+            }
+            .navigationTitle("終端機實況（唯讀）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await reload() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("關閉") { dismiss() }
+                        .bold()
+                }
+            }
+            .task {
+                await reload()
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    await reload()
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func reload() async {
+        let targetAgent = actionItem.agent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetAgent.isEmpty else {
+            await MainActor.run {
+                self.isLoading = false
+                self.loadFailed = true
+            }
+            return
+        }
+        let fetched = await MacMiniAPIClient.shared.fetchHerdrAgentTerminal(agent: targetAgent, lines: 140)
+        await MainActor.run {
+            if let fetched {
+                self.detail = fetched
+                self.loadFailed = false
+            } else if self.detail == nil {
+                self.loadFailed = true
+            }
+            self.isLoading = false
         }
     }
 }

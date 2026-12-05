@@ -448,6 +448,7 @@ def _upsert_pending_action(
             "task_title": effective_task_title,
             "task_summary": effective_task_summary,
             "summary": effective_summary,
+            "elapsed_seconds": int(elapsed_seconds) if int(elapsed_seconds or 0) > 0 else int((existing or {}).get("elapsed_seconds") or 0),
             "tool_count": int(tool_count if tool_count > 0 else ((existing or {}).get("tool_count") or 0 if effective_status != "working" else 0)),
             "tool_calls": [str(t).strip() for t in (tool_calls or []) if str(t).strip()] or ((existing or {}).get("tool_calls") or [] if effective_status != "working" else []),
             "live_preview": (live_preview or "").strip(),
@@ -2579,6 +2580,124 @@ def list_herdr_agents(_authorized: bool = Depends(verify_token)):
         return {"agents": agents}
     except Exception as ex:
         return {"agents": [], "error": str(ex)}
+
+
+@app.get("/api/herdr/agents/{agent}/terminal")
+def get_herdr_agent_terminal(
+    agent: str,
+    lines: int = 120,
+    _authorized: bool = Depends(verify_token),
+):
+    """零 Token 即時讀取指定 Herdr Agent/窗格最新終端可視輸出、累計耗時與結構化工具軌跡。"""
+    from scripts.herdr_coordinator import (
+        clean_terminal_text,
+        get_herdr_agent,
+        read_herdr_agent_visible,
+        read_session_turns,
+        resolve_workspace_label,
+    )
+
+    target = (agent or "").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="Agent 識別碼不可為空")
+
+    safe_lines = max(20, min(400, int(lines or 120)))
+    with _PENDING_ACTIONS_LOCK:
+        pending_items = _load_pending_actions()
+        history_items = _load_herdr_history()
+    matched_action = next((x for x in pending_items if (x.get("agent") or "").strip() == target), None)
+    if not matched_action:
+        matched_action = next((x for x in history_items if (x.get("agent") or "").strip() == target), None)
+
+    agent_info = get_herdr_agent(target)
+    if not agent_info and matched_action:
+        pane_fallback = (matched_action.get("pane_id") or "").strip()
+        if pane_fallback and pane_fallback != target:
+            agent_info = get_herdr_agent(pane_fallback)
+
+    if not agent_info and not matched_action:
+        raise HTTPException(status_code=404, detail=f"找不到 Herdr Agent：{target}")
+
+    query_target = (agent_info.get("agent") or agent_info.get("pane_id") or target) if isinstance(agent_info, dict) else target
+    raw_visible = read_herdr_agent_visible(query_target, lines=safe_lines) if agent_info else ""
+    cleaned_terminal = clean_terminal_text(raw_visible)
+    if not cleaned_terminal and matched_action:
+        cleaned_terminal = (matched_action.get("terminal_tail") or "").strip()
+
+    turns = read_session_turns(query_target, agent_info=agent_info, baseline_lines=0) if agent_info else {}
+    raw_tools = [str(t).strip() for t in (turns.get("tool_calls") or []) if str(t).strip()]
+    if not raw_tools and matched_action:
+        raw_tools = [str(t).strip() for t in (matched_action.get("tool_calls") or []) if str(t).strip()]
+
+    tool_count = max(
+        len(raw_tools),
+        int((matched_action or {}).get("tool_count") or 0),
+    )
+    recent_tools = raw_tools[-8:]
+
+    status_val = ""
+    if isinstance(agent_info, dict):
+        status_val = str(agent_info.get("agent_status") or "").strip()
+    if not status_val and matched_action:
+        status_val = str(matched_action.get("status") or "unknown").strip()
+    if not status_val:
+        status_val = "unknown"
+
+    elapsed_seconds = int((matched_action or {}).get("elapsed_seconds") or 0)
+    if elapsed_seconds <= 0 and matched_action:
+        created_raw = str(matched_action.get("created_at") or "").strip()
+        if created_raw:
+            try:
+                created_dt = datetime.fromisoformat(created_raw)
+                if created_dt.tzinfo is not None:
+                    now_dt = datetime.now(created_dt.tzinfo)
+                else:
+                    now_dt = datetime.now()
+                elapsed_seconds = max(0, int((now_dt - created_dt).total_seconds()))
+            except Exception:
+                pass
+
+    title_val = (
+        (matched_action or {}).get("title")
+        or (resolve_workspace_label(query_target, agent_info=agent_info) if agent_info else target)
+    )
+    pane_id_val = (
+        (agent_info.get("pane_id") if isinstance(agent_info, dict) else "")
+        or (matched_action or {}).get("pane_id")
+        or ""
+    )
+    cwd_val = (
+        ((agent_info.get("cwd") or agent_info.get("foreground_cwd")) if isinstance(agent_info, dict) else "")
+        or (matched_action or {}).get("cwd")
+        or ""
+    )
+    model_val = (
+        (matched_action or {}).get("model_name")
+        or (
+            _detect_herdr_agent_model(
+                pane_id_val,
+                str(agent_info.get("agent") or ""),
+                agent_info.get("agent_session"),
+            )
+            if isinstance(agent_info, dict)
+            else ""
+        )
+    )
+
+    return {
+        "agent": target,
+        "pane_id": pane_id_val,
+        "title": title_val,
+        "cwd": cwd_val,
+        "model_name": model_val,
+        "status": status_val,
+        "elapsed_seconds": elapsed_seconds,
+        "tool_count": tool_count,
+        "tool_calls": recent_tools,
+        "terminal": cleaned_terminal,
+        "lines": len(cleaned_terminal.splitlines()) if cleaned_terminal else 0,
+        "is_live": bool(agent_info),
+    }
 
 
 class HerdrSpawnDispatchRequest(BaseModel):
