@@ -57,7 +57,13 @@ class Settings(BaseModel):
     )
     LLM_BASE_URL: str = os.getenv("LLM_BASE_URL", "")
     LLM_MODEL: str = os.getenv("LLM_MODEL", "gpt-4o-mini")
-    
+
+    # 無狀態輕量 Agent 統一入口設定 (背景巡檢 / 記憶沉澱 / 效能審查 / 表單屬性 / 驗收快檢)
+    # 支援: 'agy' | 'omp' | 'claude' | 'direct'
+    STATELESS_ENGINE: str = os.getenv("STATELESS_ENGINE", "agy")
+    STATELESS_MODEL_FAST: str = os.getenv("STATELESS_MODEL_FAST", "gemini-4-hydrogen-low")
+    STATELESS_MODEL_SMART: str = os.getenv("STATELESS_MODEL_SMART", "gemini-4-hydrogen-low")
+    STATELESS_THINKING: str = os.getenv("STATELESS_THINKING", "low")
     # Telegram Bot 設定
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")

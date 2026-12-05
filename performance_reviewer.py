@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 from config import settings
+from common.stateless_llm import run_stateless_json
 
 VOICE_VOCABULARY_PATH = settings.DATA_DIR / "voice_vocabulary.json"
 _LENGTH_CONSTRAINT_PREFIX_RE = re.compile(r"^\s*【回覆長度約束：[^】]*】[^\n]*\s*")
@@ -182,28 +183,12 @@ class PerformanceReviewer:
 """
 
         try:
-            cmd = [settings.AGY_BIN, "-p", prompt, "--model", "gemini-3.8-flash-low"]
-            print(f"[PerformanceReviewer] 🤖 呼叫 Gemini 3.8 Flash (agy -p) 進行 {len(audit_items)} 筆慢問答深入架構審查...")
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=90,
-                cwd=str(settings.BASE_DIR)
-            )
-
-            if res.returncode == 0 and res.stdout.strip():
-                raw_out = res.stdout.strip()
-                # 提取 JSON 區塊
-                json_match = re.search(r"\{[\s\S]*\}", raw_out)
-                if json_match:
-                    diag_data = json.loads(json_match.group(0))
-                    print(f"[PerformanceReviewer] ✅ LLM 診斷完成：偵測到 {diag_data.get('summary', {}).get('system_bottleneck_count', 0)} 個系統瓶頸，{diag_data.get('summary', {}).get('legitimate_inquiry_count', 0)} 筆良性深研")
-                    return diag_data
-                else:
-                    print(f"[PerformanceReviewer] ⚠️ LLM 回傳未能提取有效 JSON，切換至備援規則診斷")
-            else:
-                print(f"[PerformanceReviewer] ⚠️ LLM 呼叫失敗 (RC={res.returncode}): {res.stderr[:200]}")
+            print(f"[PerformanceReviewer] 🤖 呼叫無狀態 LLM ({settings.STATELESS_ENGINE}) 進行 {len(audit_items)} 筆慢問答深入架構審查...")
+            diag_data = run_stateless_json(prompt, tier="smart", expect="object", timeout=90)
+            if isinstance(diag_data, dict):
+                print(f"[PerformanceReviewer] ✅ LLM 診斷完成：偵測到 {diag_data.get('summary', {}).get('system_bottleneck_count', 0)} 個系統瓶頸，{diag_data.get('summary', {}).get('legitimate_inquiry_count', 0)} 筆良性深研")
+                return diag_data
+            print("[PerformanceReviewer] ⚠️ LLM 回傳未能提取有效 JSON，切換至備援規則診斷")
         except Exception as e:
             print(f"[PerformanceReviewer] ❌ 呼叫 LLM 診斷異常: {e}")
 
@@ -375,21 +360,11 @@ class PerformanceReviewer:
 {{"new_terms": ["詞彙1", "詞彙2"]}}"""
 
         try:
-            cmd = [settings.AGY_BIN, "-p", prompt, "--model", "gemini-3.8-flash-low"]
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                cwd=str(settings.BASE_DIR),
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                json_match = re.search(r"\{[\s\S]*\}", res.stdout.strip())
-                if json_match:
-                    parsed = json.loads(json_match.group(0))
-                    terms = parsed.get("new_terms", [])
-                    if isinstance(terms, list):
-                        return [str(t) for t in terms]
+            parsed = run_stateless_json(prompt, tier="fast", expect="object", timeout=60)
+            if isinstance(parsed, dict):
+                terms = parsed.get("new_terms", [])
+                if isinstance(terms, list):
+                    return [str(t) for t in terms]
         except Exception as e:
             print(f"[PerformanceReviewer] ⚠️ 語音熱詞 LLM 萃取異常: {e}")
         return []

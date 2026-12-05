@@ -764,11 +764,11 @@ def fetch_group_posts(group_key: str, chronological_url: str, max_posts: int = 8
 
 
 # ============================================================================
-# 5. agy -p Inline Prompt 語意＋視覺判讀器 (LLM Multimodal Evaluator)
+# 5. 統一無狀態語意＋視覺判讀器 (Stateless LLM Multimodal Evaluator)
 # ============================================================================
 
 def download_post_images(posts: List[Dict[str, Any]], tmp_dir: Path) -> List[Path]:
-    """下載新貼文的附圖至 /tmp 暫存目錄供 agy 視覺辨識，回傳所有已下載之檔案路徑以便後續清理"""
+    """下載新貼文的附圖至 /tmp 暫存目錄供無狀態視覺辨識，回傳所有已下載之檔案路徑以便後續清理"""
     tmp_dir.mkdir(parents=True, exist_ok=True)
     downloaded: List[Path] = []
     for p in posts:
@@ -788,10 +788,10 @@ def download_post_images(posts: List[Dict[str, Any]], tmp_dir: Path) -> List[Pat
     return downloaded
 
 
-def evaluate_posts_with_agy(posts: List[Dict[str, Any]], criteria: str) -> Optional[List[Dict[str, Any]]]:
+def evaluate_posts_with_llm(posts: List[Dict[str, Any]], criteria: str) -> Optional[List[Dict[str, Any]]]:
     """
-    將新發現的貼文與附圖批次打包，透過 `agy -p` 進行無狀態語意＋視覺篩選。
-    注意：工作目錄設為 /tmp 以避免載入專案巨型上下文，判讀完成後自動清除暫存圖片。
+    將新發現的貼文與附圖批次打包，透過 common.stateless_llm 進行零上下文語意＋視覺篩選。
+    判讀完成後自動清除暫存圖片。
     """
     if not posts:
         return []
@@ -805,7 +805,7 @@ def evaluate_posts_with_agy(posts: List[Dict[str, Any]], criteria: str) -> Optio
             "author": p.get("author", ""),
             "text": p.get("text", "")[:900],
             "image_count": p.get("image_count", 0),
-            "local_images": p.get("local_images", [])
+            "local_images": p.get("local_images", []),
         }
         for p in posts
     ]
@@ -817,7 +817,7 @@ def evaluate_posts_with_agy(posts: List[Dict[str, Any]], criteria: str) -> Optio
         f"{json.dumps(compact_posts, ensure_ascii=False, indent=2)}\n\n"
         "【重要判讀規則】：\n"
         "1. 若貼文內文已經明確寫出商品名稱與買賣/贈送性質，可直接依文字快速判斷。\n"
-        "2. 若貼文文字極短或未寫明具體物品名稱（例如只寫「贈」、「贈送」、「清空間」等），且 `local_images` 有圖片路徑，**請務必呼叫 `view_file` 工具查看該圖片檔案**，辨識照片中的實際物品是否符合主人的目標條件！\n"
+        "2. 若貼文文字極短或未寫明具體物品名稱（例如只寫「贈」、「贈送」、「清空間」等），請同時結合隨附的圖片內容進行視覺辨識，判斷照片中的實際物品是否符合主人的目標條件。\n"
         "3. 請逐篇判斷並嚴格只回傳 JSON 陣列（不要加上任何 Markdown 語法或額外說明）：\n"
         "[\n"
         "  {\n"
@@ -830,29 +830,19 @@ def evaluate_posts_with_agy(posts: List[Dict[str, Any]], criteria: str) -> Optio
     )
 
     try:
-        cmd = [settings.AGY_BIN, "--dangerously-skip-permissions", "-p", prompt]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
+        from common.stateless_llm import run_stateless_json
+        parsed = run_stateless_json(
+            prompt,
+            images=downloaded_files,
+            tier="fast",
+            expect="array",
             timeout=90,
-            cwd="/tmp"
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            print(f"[FBMonitor] ⚠️ agy -p 執行失敗 (code={proc.returncode}): {proc.stderr}", file=sys.stderr)
-            return None
-
-        raw_out = proc.stdout.strip()
-        match = re.search(r"\[[\s\S]*\]", raw_out)
-        if not match:
-            print(f"[FBMonitor] ⚠️ 無法從 agy -p 輸出解析 JSON 陣列: {raw_out[:200]}", file=sys.stderr)
-            return None
-
-        parsed = json.loads(match.group(0))
         if isinstance(parsed, list):
             return parsed
+        print("[FBMonitor] ⚠️ 無法從無狀態 LLM 輸出解析 JSON 陣列", file=sys.stderr)
     except Exception as e:
-        print(f"[FBMonitor] ⚠️ 呼叫 agy -p 發生異常: {e}", file=sys.stderr)
+        print(f"[FBMonitor] ⚠️ 呼叫無狀態 LLM 發生異常: {e}", file=sys.stderr)
     finally:
         for f in downloaded_files:
             try:
@@ -862,6 +852,9 @@ def evaluate_posts_with_agy(posts: List[Dict[str, Any]], criteria: str) -> Optio
 
     return None
 
+
+# 向下相容別名
+evaluate_posts_with_agy = evaluate_posts_with_llm
 
 def format_match_notification(
     group_title: str,
@@ -1009,11 +1002,10 @@ def cmd_scan(group_input: str, criteria: Optional[str], max_posts: int, notify: 
         }, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"[FBMonitor] 🤖 擷取到 {len(posts)} 篇貼文，正在透過 agy -p 判讀條件：「{criteria}」...")
-    eval_results = evaluate_posts_with_agy(posts, criteria)
+    print(f"[FBMonitor] 🤖 擷取到 {len(posts)} 篇貼文，正在透過無狀態 LLM ({settings.STATELESS_ENGINE}) 判讀條件：「{criteria}」...")
+    eval_results = evaluate_posts_with_llm(posts, criteria)
     if eval_results is None:
-        print("[FBMonitor] ❌ agy -p 判讀失敗。", file=sys.stderr)
-        return 2
+        print("[FBMonitor] ❌ 無狀態 LLM 判讀失敗。", file=sys.stderr)
 
     eval_map = {item.get("post_id"): item for item in eval_results if isinstance(item, dict)}
     matched_list = []
@@ -1121,11 +1113,11 @@ def cmd_watch(
                     save_seen_store(store)
                 else:
                     print(
-                        f"[{now_str}] 🌟 [第 {cycle} 輪] 發現 {len(unseen_posts)} 篇新貼文！呼叫 agy -p 進行視覺＋語意審核...",
+                        f"[{now_str}] 🌟 [第 {cycle} 輪] 發現 {len(unseen_posts)} 篇新貼文！呼叫無狀態 LLM ({settings.STATELESS_ENGINE}) 進行視覺＋語意審核...",
                         flush=True
                     )
                     t_llm_start = time.time()
-                    eval_results = evaluate_posts_with_agy(unseen_posts, criteria)
+                    eval_results = evaluate_posts_with_llm(unseen_posts, criteria)
                     llm_time = time.time() - t_llm_start
 
                     eval_map = {}

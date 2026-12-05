@@ -21,6 +21,7 @@ from typing import Dict, Any, List, Optional
 
 from config import settings
 from memory_manager import memory_manager
+from common.stateless_llm import run_stateless_json
 from telegram_service import send_telegram_sync
 import backlog_store
 
@@ -105,24 +106,13 @@ def extract_memories_with_llm(
     )
 
     try:
-        cmd = [settings.AGY_BIN, "-p", prompt]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=settings.BASE_DIR,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            raw_out = proc.stdout.strip()
-            json_match = re.search(r"\{[\s\S]*\}", raw_out)
-            if json_match:
-                data = json.loads(json_match.group(0))
-                return {
-                    "preferences": data.get("preferences") if isinstance(data.get("preferences"), list) else [],
-                    "projects": data.get("projects") if isinstance(data.get("projects"), list) else [],
-                    "notes": data.get("notes") if isinstance(data.get("notes"), list) else [],
-                }
+        data = run_stateless_json(prompt, tier="smart", expect="object", timeout=60)
+        if isinstance(data, dict):
+            return {
+                "preferences": data.get("preferences") if isinstance(data.get("preferences"), list) else [],
+                "projects": data.get("projects") if isinstance(data.get("projects"), list) else [],
+                "notes": data.get("notes") if isinstance(data.get("notes"), list) else [],
+            }
     except Exception as e:
         print(f"[MemoryScheduler] ⚠️ 每日對話記憶沉澱 LLM 調用異常 ({e})")
 
@@ -154,35 +144,22 @@ def extract_backlog_candidates_with_llm(
     )
 
     try:
-        cmd = [settings.AGY_BIN, "-p", prompt]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=settings.BASE_DIR,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            raw_out = proc.stdout.strip()
-            json_match = re.search(r"\{[\s\S]*\}", raw_out)
-            if json_match:
-                data = json.loads(json_match.group(0))
-                raw_items = data.get("items") if isinstance(data, dict) else []
-                if isinstance(raw_items, list):
-                    results: List[Dict[str, str]] = []
-                    for item in raw_items:
-                        if not isinstance(item, dict):
-                            continue
-                        title = str(item.get("title", "")).strip()
-                        if not title:
-                            continue
-                        project = str(item.get("project", "")).strip() or "personal-assistant"
-                        context = str(item.get("context", "")).strip()
-                        results.append({"title": title, "project": project, "context": context})
-                    return results
+        data = run_stateless_json(prompt, tier="smart", expect="object", timeout=60)
+        raw_items = data.get("items") if isinstance(data, dict) else []
+        if isinstance(raw_items, list):
+            results: List[Dict[str, str]] = []
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title", "")).strip()
+                if not title:
+                    continue
+                project = str(item.get("project", "")).strip() or "personal-assistant"
+                context = str(item.get("context", "")).strip()
+                results.append({"title": title, "project": project, "context": context})
+            return results
     except Exception as e:
         print(f"[MemoryScheduler] ⚠️ 每日 Backlog 提案補漏 LLM 調用異常 ({e})")
-
     return []
 
 
@@ -404,23 +381,12 @@ def audit_diff_with_llm(diff_text: str, status_text: str) -> Dict[str, str]:
     )
 
     try:
-        cmd = [settings.AGY_BIN, "-p", prompt]
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=40,
-            cwd=settings.BASE_DIR,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            raw_out = proc.stdout.strip()
-            json_match = re.search(r"\{[\s\S]*\}", raw_out)
-            if json_match:
-                data = json.loads(json_match.group(0))
-                return {
-                    "summary": data.get("summary", "• 更新記憶庫模組與全域聚合檔"),
-                    "commit_message": data.get("commit_message", f"docs(memory): sync daily memory ({datetime.now().strftime('%Y-%m-%d')})"),
-                }
+        data = run_stateless_json(prompt, tier="smart", expect="object", timeout=40)
+        if isinstance(data, dict):
+            return {
+                "summary": data.get("summary", "• 更新記憶庫模組與全域聚合檔"),
+                "commit_message": data.get("commit_message", f"docs(memory): sync daily memory ({datetime.now().strftime('%Y-%m-%d')})"),
+            }
     except Exception as e:
         print(f"[MemoryScheduler] ⚠️ LLM 審查調用異常 ({e})，使用預設規則回退。")
 

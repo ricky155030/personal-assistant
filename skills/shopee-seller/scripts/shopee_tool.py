@@ -820,11 +820,10 @@ def save_attribute_rule(field_name: str, chosen_option: str, category_id: Option
         sys.stderr.write(f"[SelfHealing] 儲存 attribute_rules.json 失敗: {e}\n")
 
 
-def _agy_bin() -> str:
-    """本機 agy 執行檔路徑，優先走 PATH，找不到才用硬編碼後備。"""
-    import shutil
-    return shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
-
+def _ensure_project_sys_path() -> None:
+    proj = str(PROJECT_ROOT)
+    if proj not in sys.path:
+        sys.path.insert(0, proj)
 RISKY_OPTION_SUBSTR = ("新增選項", "自填選項", "AI 推薦", "載入中...", "請選擇")
 
 def safe_default_option(options: list) -> str:
@@ -862,21 +861,16 @@ def ask_agy_attribute_decision(field_name: str, options: list, product_title: st
     )
 
     try:
-        res = subprocess.run(
-            [_agy_bin(), "-p", prompt, "--model", "gemini-3.8-flash-low"],
-            capture_output=True,
-            text=True,
-            timeout=25,
-            cwd=str(PROJECT_ROOT)
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            raw = res.stdout.strip().replace('"', '').replace("'", "")
+        _ensure_project_sys_path()
+        from common.stateless_llm import run_stateless
+        stdout_text = run_stateless(prompt, tier="fast", timeout=25)
+        if stdout_text:
+            raw = stdout_text.strip().replace('"', '').replace("'", "")
             m = re.search(r"\d+", raw)
             if m:
                 idx = int(m.group(0)) - 1
                 if 0 <= idx < len(clean_options):
                     return clean_options[idx]
-            # 後備：LLM 回了文字而非編號 → 精確匹配優先
             for opt in clean_options:
                 if raw == opt:
                     return opt
@@ -884,8 +878,7 @@ def ask_agy_attribute_decision(field_name: str, options: list, product_title: st
                 if raw and (raw in opt or opt in raw):
                     return opt
     except Exception as e:
-        sys.stderr.write(f"[SelfHealing] agy 決策執行失敗: {e}\n")
-
+        sys.stderr.write(f"[SelfHealing] 無狀態 LLM 決策執行失敗: {e}\n")
     return safe_default_option(clean_options)
 
 

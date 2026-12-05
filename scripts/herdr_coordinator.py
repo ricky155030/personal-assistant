@@ -1876,27 +1876,10 @@ def review_worker_output(
         '"feedback": "若 REJECT 給具體簡短修正指示；若 PASS 留空"}'
     )
 
-    agy_bin = get_agy_bin()
-    if not agy_bin:
-        return {
-            "verdict": "PASS",
-            "summary": fallback_bullet_summary,
-            "feedback": "",
-        }
-
     try:
-        proc = subprocess.run(
-            [agy_bin, "-p", review_prompt],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=REVIEW_TIMEOUT_SECONDS,
-        )
-        raw_out = (proc.stdout or "").strip()
-        m = re.search(r"\{[\s\S]*\}", raw_out)
-        if m:
-            parsed = json.loads(m.group(0))
+        from common.stateless_llm import run_stateless_json
+        parsed = run_stateless_json(review_prompt, tier="fast", expect="object", timeout=REVIEW_TIMEOUT_SECONDS)
+        if isinstance(parsed, dict):
             verdict = str(parsed.get("verdict", "PASS")).upper()
             if verdict not in {"PASS", "REJECT"}:
                 verdict = "PASS"
@@ -1908,7 +1891,6 @@ def review_worker_output(
             }
     except Exception as e:
         print(f"[HerdrCoordinator] ⚠️ 驗收評審逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為精簡條列回報: {e}", file=sys.stderr)
-
     return {
         "verdict": "PASS",
         "summary": fallback_bullet_summary,
