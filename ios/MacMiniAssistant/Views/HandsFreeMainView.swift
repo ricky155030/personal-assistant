@@ -5511,9 +5511,18 @@ private struct PendingActionsSheetView: View {
              get: { customReplies[item.id] ?? "" },
              set: { customReplies[item.id] = $0 }
          )
-        let primaryTitle = item.displayTaskTitle
+        let rawTaskTitle = item.taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackPromptTitle: String = {
+            let raw = item.taskPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty else { return "" }
+            return raw
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty && !$0.hasPrefix("【協調指令規範】") } ?? ""
+        }()
+        let primaryTitle = !rawTaskTitle.isEmpty ? rawTaskTitle : (!fallbackPromptTitle.isEmpty ? fallbackPromptTitle : "未命名派工任務")
         let workspaceSubtitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let showWorkspaceSubtitle = !workspaceSubtitle.isEmpty && workspaceSubtitle != primaryTitle
+        let showWorkspaceSubtitle = !workspaceSubtitle.isEmpty
         let timeLabel = item.formattedTimestamp
         let shortModel = item.modelName.split(separator: "/").last.map(String.init) ?? item.modelName
         let shortSid = String(item.sessionId.prefix(8))
@@ -5601,15 +5610,18 @@ private struct PendingActionsSheetView: View {
                         }
 
                         if showWorkspaceSubtitle {
-                            Text("· \(workspaceSubtitle)")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.white.opacity(0.5))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                            HStack(spacing: 3) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 9))
+                                Text(workspaceSubtitle)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .foregroundColor(.white.opacity(0.55))
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }

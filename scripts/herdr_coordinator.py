@@ -1183,8 +1183,19 @@ def _refine_via_local_gateway(
     parsed = json.loads(m.group(0))
     return parsed if isinstance(parsed, dict) else None
 
+def _extract_backlog_prompt_title(text: str) -> str:
+    """若為 Backlog 派工模板首行（請執行 Backlog 提案任務（專案：`@proj`）：**標題**），萃取純標題。"""
+    m = re.match(
+        r"^請執行\s*Backlog\s*提案任務（專案：[^）]+）：\s*(?:\*\*([^\*]+)\*\*|(.+))$",
+        (text or "").strip(),
+    )
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or "").strip()
+
+
 def _strip_boilerplate_prompt_prefix(text: str) -> str:
-    """過濾固定前置規範句（如請先閱讀 AGENTS.md），避免本地擷取標題或摘要抓到模板文字。"""
+    """過濾固定前置規範句（如請先閱讀 AGENTS.md）與 Backlog 模板前綴，避免擷取標題抓到模板文字。"""
     raw = (text or "").strip()
     if not raw:
         return ""
@@ -1196,6 +1207,10 @@ def _strip_boilerplate_prompt_prefix(text: str) -> str:
         if cleaned.startswith("【協調指令規範】"):
             continue
         if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
+            continue
+        backlog_title = _extract_backlog_prompt_title(cleaned)
+        if backlog_title:
+            filtered_lines.append(backlog_title)
             continue
         cleaned = re.sub(r"^(?:【[^】]+】|\[[^\]]+\])\s*", "", cleaned)
         if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
@@ -1214,8 +1229,8 @@ def _clean_custom_display_title(custom_name: Optional[str]) -> str:
     if " · " in raw:
         parts = [p.strip() for p in raw.split(" · ") if p.strip()]
         if len(parts) >= 2:
-            return parts[-1][:36]
-    return raw[:36]
+            return parts[-1][:60]
+    return raw[:60]
 
 
 def refine_task_requirement_for_action_queue(
@@ -1223,16 +1238,18 @@ def refine_task_requirement_for_action_queue(
     task_prompt: str,
     timeout_sec: float = 20.0,
     custom_name: Optional[str] = None,
+    explicit_task_title: Optional[str] = None,
 ) -> Dict[str, str]:
     """
     透過本機 Gemini Load Balancer (8786 `gemini-4-hydrogen`) 解析交辦需求，
     優先萃取簡潔任務標題 (task_title) 與條列化需求重點 (task_summary)。
-    失敗或超時時自動降級為本地精簡標題（優先採用 custom_name / 過濾規範前綴）與條列摘要。
+    若已提供 explicit_task_title，則固定作為唯一真相來源（Single Source of Truth），不被降級或覆蓋。
     """
     raw_clean = (task_prompt or "").strip()
     cleaned_for_fallback = _strip_boilerplate_prompt_prefix(raw_clean)
+    canonical_explicit = summarize_task_title(explicit_task_title or "", max_len=60)
     custom_short = _clean_custom_display_title(custom_name)
-    fallback_title = custom_short or summarize_task_title(cleaned_for_fallback, max_len=60)
+    fallback_title = canonical_explicit or custom_short or summarize_task_title(cleaned_for_fallback, max_len=60)
     fallback_summary = _compact_bullet_fallback(cleaned_for_fallback, max_chars=220)
     fallback = {
         "task_title": fallback_title,
@@ -1260,7 +1277,7 @@ def refine_task_requirement_for_action_queue(
         t_title = summarize_task_title(raw_t_title, max_len=60) if raw_t_title else ""
         raw_t_summary = str(parsed.get("task_summary") or "").strip()
         t_summary = _compact_bullet_fallback(raw_t_summary, max_chars=260) if raw_t_summary else ""
-        if t_title or t_summary:
+        if canonical_explicit or t_title or t_summary:
             first_bullet = ""
             if not t_title and t_summary:
                 for b_ln in t_summary.splitlines():
@@ -1269,7 +1286,7 @@ def refine_task_requirement_for_action_queue(
                         first_bullet = b_clean[:48]
                         break
             return {
-                "task_title": t_title or custom_short or first_bullet or fallback_title,
+                "task_title": canonical_explicit or t_title or custom_short or first_bullet or fallback_title,
                 "task_summary": t_summary or fallback_summary,
             }
     return fallback
@@ -1288,13 +1305,15 @@ def summarize_task_title(task_prompt: str, max_len: int = 60) -> str:
             break
     if not first_line:
         return ""
+    backlog_inner = _extract_backlog_prompt_title(first_line)
+    if backlog_inner:
+        first_line = backlog_inner
     first_line = re.sub(r"^(?:請)?(?:幫我)?(?:(?:為|替|針對|在)\s*[A-Za-z0-9._-]+\s*(?:專案)?(?:實作|新增|加上|加入|建立|修改|調整|優化|修復)|(?:將|把)\s*[A-Za-z0-9._-]+\s*(?:專案)?的)[:：]?\s*", "", first_line)
     first_line = re.sub(r"^[「『]([^」』]+)[」』].*$", r"\1", first_line)
     first_line = re.sub(r"^[「『]", "", first_line)
     if len(first_line) > max_len:
         return first_line[: max_len - 1].rstrip() + "…"
     return first_line
-
 def _summarize_fallback_question(raw_clean: str) -> str:
     """當無狀態 LLM 精煉超時或不可用時，從尾端萃取 1~2 句精簡核心問題並壓縮為條列重點（<=300字）。"""
     lines = [ln.strip() for ln in raw_clean.splitlines() if ln.strip()]
@@ -1550,9 +1569,6 @@ def _push_pending_action(
     raw_task_title = re.sub(r"\s+", " ", (task_title or "")).strip()
     if raw_task_title:
         eff_task_title = raw_task_title[:60].rstrip() if len(raw_task_title) <= 60 else (raw_task_title[:59].rstrip() + "…")
-    else:
-        eff_task_title = summarize_task_title(task_prompt) if task_prompt else ""
-    if eff_task_title:
         payload["task_title"] = eff_task_title
     if task_summary:
         payload["task_summary"] = task_summary
@@ -2023,6 +2039,7 @@ def dispatch_task(
     pane_id: Optional[str] = None,
     ephemeral: Optional[bool] = None,
     cwd: Optional[str] = None,
+    task_title: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     派發任務給 Herdr Agent：
@@ -2062,7 +2079,14 @@ def dispatch_task(
 
     if not no_watch:
         workspace_label = resolve_workspace_label(agent, agent_info=agent_info)
-        req_meta = refine_task_requirement_for_action_queue(workspace_label, prompt, custom_name=name)
+        req_meta = refine_task_requirement_for_action_queue(
+            workspace_label,
+            prompt,
+            custom_name=name,
+            explicit_task_title=task_title,
+        )
+        canonical_task_title = req_meta["task_title"]
+        res["task_title"] = canonical_task_title
         ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
         watch_task_id = ""
         try:
@@ -2078,6 +2102,8 @@ def dispatch_task(
             ]
             if name:
                 watch_args.extend(["--name", name])
+            if canonical_task_title:
+                watch_args.extend(["--task-title", canonical_task_title])
             if criteria:
                 watch_args.extend(["--criteria", criteria])
             if batch_id:
@@ -2109,7 +2135,7 @@ def dispatch_task(
             options=[],
             status="working",
             task_prompt=prompt,
-            task_title=req_meta["task_title"],
+            task_title=canonical_task_title,
             task_summary=req_meta["task_summary"],
             live_preview="已送出任務指令，等待工人回應...",
             max_retries=max_retries,
@@ -2122,6 +2148,7 @@ def dispatch_task(
             thinking_level=ctx_meta["thinking_level"],
             context_tokens=ctx_meta["context_tokens"],
         )
+    else:
         print(f"🚀 任務已成功派發給 Herdr Agent [{agent}] (略過背景守護)。")
     return res
 
@@ -2143,6 +2170,7 @@ def spawn_and_dispatch(
     batch_total: Optional[int] = None,
     auto_review: bool = True,
     startup_timeout: float = 45.0,
+    task_title: Optional[str] = None,
 ) -> Dict[str, Any]:
     """原子化在目標專案目錄建立全新 Herdr 分頁 + 啟動子代理（預設 OMP）並立即派發任務。"""
     spawned = spawn_herdr_agent(
@@ -2163,23 +2191,26 @@ def spawn_and_dispatch(
     project_name = Path(resolved_cwd).name
     eff_name = name or f"{project_name} · {label or kind}"
 
-    res = dispatch_task(
-        agent=agent_name,
-        prompt=prompt,
-        name=eff_name,
-        no_watch=no_watch,
-        interval=interval,
-        ttl_minutes=ttl_minutes,
-        criteria=criteria,
-        max_retries=max_retries,
-        batch_id=batch_id,
-        batch_total=batch_total,
-        auto_review=auto_review,
-        force=True,
-        pane_id=pane_id,
-        ephemeral=True,
-        cwd=resolved_cwd,
-    )
+    dispatch_kwargs: Dict[str, Any] = {
+        "agent": agent_name,
+        "prompt": prompt,
+        "name": eff_name,
+        "no_watch": no_watch,
+        "interval": interval,
+        "ttl_minutes": ttl_minutes,
+        "criteria": criteria,
+        "max_retries": max_retries,
+        "batch_id": batch_id,
+        "batch_total": batch_total,
+        "auto_review": auto_review,
+        "force": True,
+        "pane_id": pane_id,
+        "ephemeral": True,
+        "cwd": resolved_cwd,
+    }
+    if task_title:
+        dispatch_kwargs["task_title"] = task_title
+    res = dispatch_task(**dispatch_kwargs)
     if not res.get("success"):
         close_herdr_pane(pane_id)
     else:
@@ -2479,6 +2510,7 @@ def watch_agent(
     batch_id: Optional[str] = None,
     batch_total: Optional[int] = None,
     auto_review: bool = True,
+    task_title: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     背景守護主循環（含即時進度同步、自動代答常規問題、品管驗收與打回重修迴圈）：
@@ -2691,6 +2723,7 @@ def main():
     sub_dispatch.add_argument("--thinking", default=None, help="OMP 思考強度（預設 medium）")
     sub_dispatch.add_argument("--prompt", "-p", required=True, help="要派發的任務 Prompt")
     sub_dispatch.add_argument("--name", "-n", default=None, help="自訂顯示名稱 (例如: 個人助理 · Git檢查)")
+    sub_dispatch.add_argument("--task-title", default=None, help="明確指定督工卡片任務標題（Single Source of Truth）")
     sub_dispatch.add_argument("--criteria", "-c", default=None, help="驗收標準 (Definition of Done)")
     sub_dispatch.add_argument("--max-retries", type=int, default=3, help="品管驗收未通過時自動打回重修上限 (預設 3 次)")
     sub_dispatch.add_argument("--batch-id", default=None, help="多任務併發批次 ID")
@@ -2710,6 +2743,7 @@ def main():
     sub_spawn.add_argument("--model", default=None, help="指定模型（選填）")
     sub_spawn.add_argument("--thinking", default=None, help="OMP 思考強度（預設 medium）")
     sub_spawn.add_argument("--name", "-n", default=None, help="自訂顯示名稱")
+    sub_spawn.add_argument("--task-title", default=None, help="明確指定督工卡片任務標題（Single Source of Truth）")
     sub_spawn.add_argument("--criteria", "-c", default=None, help="驗收標準 (Definition of Done)")
     sub_spawn.add_argument("--max-retries", type=int, default=3, help="品管驗收未通過時自動打回重修上限 (預設 3 次)")
     sub_spawn.add_argument("--batch-id", default=None, help="多任務併發批次 ID")
@@ -2723,6 +2757,7 @@ def main():
     sub_watch = subparsers.add_parser("watch", help="啟動背景守護監聽特定 Agent")
     sub_watch.add_argument("--agent", "-a", required=True, help="目標 Agent 名稱或 Pane ID")
     sub_watch.add_argument("--name", "-n", default=None, help="自訂顯示名稱")
+    sub_watch.add_argument("--task-title", default=None, help="明確指定督工卡片任務標題")
     sub_watch.add_argument("--task", default=None, help="原始派發任務需求（供自動驗收參考）")
     sub_watch.add_argument("--criteria", "-c", default=None, help="驗收標準 (Definition of Done)")
     sub_watch.add_argument("--max-retries", type=int, default=3, help="自動打回重修上限 (預設 3 次)")
@@ -2761,38 +2796,44 @@ def main():
 
     elif args.subcommand == "dispatch":
         if args.cwd and not args.agent:
-            res = spawn_and_dispatch(
-                cwd=args.cwd,
-                prompt=args.prompt,
-                label=args.label,
-                kind=args.kind,
-                model=args.model,
-                thinking=args.thinking,
-                name=args.name,
-                no_watch=args.no_watch,
-                interval=args.interval,
-                ttl_minutes=args.ttl,
-                criteria=args.criteria,
-                max_retries=args.max_retries,
-                batch_id=args.batch_id,
-                batch_total=args.batch_total,
-                auto_review=not args.no_review,
-            )
+            spawn_kwargs: Dict[str, Any] = {
+                "cwd": args.cwd,
+                "prompt": args.prompt,
+                "label": args.label,
+                "kind": args.kind,
+                "model": args.model,
+                "thinking": args.thinking,
+                "name": args.name,
+                "no_watch": args.no_watch,
+                "interval": args.interval,
+                "ttl_minutes": args.ttl,
+                "criteria": args.criteria,
+                "max_retries": args.max_retries,
+                "batch_id": args.batch_id,
+                "batch_total": args.batch_total,
+                "auto_review": not args.no_review,
+            }
+            if getattr(args, "task_title", None):
+                spawn_kwargs["task_title"] = args.task_title
+            res = spawn_and_dispatch(**spawn_kwargs)
         elif args.agent:
-            res = dispatch_task(
-                agent=args.agent,
-                prompt=args.prompt,
-                name=args.name,
-                no_watch=args.no_watch,
-                interval=args.interval,
-                ttl_minutes=args.ttl,
-                criteria=args.criteria,
-                max_retries=args.max_retries,
-                batch_id=args.batch_id,
-                batch_total=args.batch_total,
-                auto_review=not args.no_review,
-                force=args.force,
-            )
+            disp_kwargs: Dict[str, Any] = {
+                "agent": args.agent,
+                "prompt": args.prompt,
+                "name": args.name,
+                "no_watch": args.no_watch,
+                "interval": args.interval,
+                "ttl_minutes": args.ttl,
+                "criteria": args.criteria,
+                "max_retries": args.max_retries,
+                "batch_id": args.batch_id,
+                "batch_total": args.batch_total,
+                "auto_review": not args.no_review,
+                "force": args.force,
+            }
+            if getattr(args, "task_title", None):
+                disp_kwargs["task_title"] = args.task_title
+            res = dispatch_task(**disp_kwargs)
         else:
             print("❌ dispatch 必須提供 --agent 或 --cwd", file=sys.stderr)
             sys.exit(2)
@@ -2800,28 +2841,30 @@ def main():
             sys.exit(1)
 
     elif args.subcommand == "spawn-dispatch":
-        res = spawn_and_dispatch(
-            cwd=args.cwd,
-            prompt=args.prompt,
-            label=args.label,
-            kind=args.kind,
-            model=args.model,
-            thinking=args.thinking,
-            name=args.name,
-            no_watch=args.no_watch,
-            interval=args.interval,
-            ttl_minutes=args.ttl,
-            criteria=args.criteria,
-            max_retries=args.max_retries,
-            batch_id=args.batch_id,
-            batch_total=args.batch_total,
-            auto_review=not args.no_review,
-        )
+        spawn_kwargs = {
+            "cwd": args.cwd,
+            "prompt": args.prompt,
+            "label": args.label,
+            "kind": args.kind,
+            "model": args.model,
+            "thinking": args.thinking,
+            "name": args.name,
+            "no_watch": args.no_watch,
+            "interval": args.interval,
+            "ttl_minutes": args.ttl,
+            "criteria": args.criteria,
+            "max_retries": args.max_retries,
+            "batch_id": args.batch_id,
+            "batch_total": args.batch_total,
+            "auto_review": not args.no_review,
+        }
+        if getattr(args, "task_title", None):
+            spawn_kwargs["task_title"] = args.task_title
+        res = spawn_and_dispatch(**spawn_kwargs)
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         if not res.get("success"):
             sys.exit(1)
-
     elif args.subcommand == "close":
         pane_target = (args.pane or "").strip()
         if not pane_target and args.agent:
@@ -2844,19 +2887,22 @@ def main():
         else:
             print(f"⏹️ 已中止 Herdr 任務 {args.agent or args.pane} (pane_closed={res.get('pane_closed')})")
     elif args.subcommand == "watch":
-        res = watch_agent(
-            agent=args.agent,
-            name=args.name,
-            interval=args.interval,
-            timeout=args.timeout,
-            task_prompt=args.task,
-            criteria=args.criteria,
-            max_retries=args.max_retries,
-            baseline_lines=args.baseline_lines,
-            batch_id=args.batch_id,
-            batch_total=args.batch_total,
-            auto_review=not args.no_review,
-        )
+        watch_call_kwargs: Dict[str, Any] = {
+            "agent": args.agent,
+            "name": args.name,
+            "interval": args.interval,
+            "timeout": args.timeout,
+            "task_prompt": args.task,
+            "criteria": args.criteria,
+            "max_retries": args.max_retries,
+            "baseline_lines": args.baseline_lines,
+            "batch_id": args.batch_id,
+            "batch_total": args.batch_total,
+            "auto_review": not args.no_review,
+        }
+        if getattr(args, "task_title", None):
+            watch_call_kwargs["task_title"] = args.task_title
+        res = watch_agent(**watch_call_kwargs)
         print(f"[HerdrCoordinator] 守護結束: {res.get('status')}")
 
     elif args.subcommand == "relay":

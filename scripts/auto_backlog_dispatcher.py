@@ -199,15 +199,15 @@ def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
 
     prompt = build_dispatch_prompt(item)
     project_name = (item.get("project") or "general").strip() or "general"
-    title_short = (item.get("title") or "Backlog 任務").strip()[:28]
+    canonical_title = (item.get("title") or "Backlog 任務").strip()
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
         label=f"auto-{item['id'][:6]}",
         kind="omp",
-        name=f"自動派工 · {project_name} · {title_short}",
+        name=f"自動派工 · {project_name} · {canonical_title[:28]}",
+        task_title=canonical_title,
     )
-
 
 def run_auto_dispatch_cycle(
     db_path: Optional[Path | str] = None,

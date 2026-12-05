@@ -324,7 +324,7 @@ def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
 
 
 def _summarize_task_title(task_prompt: str, max_len: int = 60) -> str:
-    """從原始交辦需求萃取精簡單行短標題供督工卡片標頭顯示（去除「為 xxx 實作」等贅字）。"""
+    """從原始交辦需求萃取精簡單行短標題供督工卡片標頭顯示（去除「為 xxx 實作」與 Backlog 模板前綴）。"""
     raw = (task_prompt or "").strip()
     if not raw:
         return ""
@@ -335,6 +335,12 @@ def _summarize_task_title(task_prompt: str, max_len: int = 60) -> str:
             continue
         if re.match(r"^(?:請先閱讀|請先查閱|請務必閱讀|嚴格遵守).*(?:AGENTS\.md|CLAUDE\.md|DEV_WORKFLOW|規範)", cleaned, re.IGNORECASE):
             continue
+        m_backlog = re.match(
+            r"^請執行\s*Backlog\s*提案任務（專案：[^）]+）：\s*(?:\*\*([^\*]+)\*\*|(.+))$",
+            cleaned,
+        )
+        if m_backlog:
+            cleaned = (m_backlog.group(1) or m_backlog.group(2) or "").strip()
         cleaned = re.sub(r"^(?:任務目標|目標|需求|Task\s*Goal)[:：]\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"^(?:請)?(?:幫我)?(?:(?:為|替|針對|在)\s*[A-Za-z0-9._-]+\s*(?:專案)?(?:實作|新增|加上|加入|建立|修改|調整|優化|修復)|(?:將|把)\s*[A-Za-z0-9._-]+\s*(?:專案)?的)[:：]?\s*", "", cleaned)
         cleaned = re.sub(r"^[「『]([^」』]+)[」』].*$", r"\1", cleaned)
@@ -347,7 +353,6 @@ def _summarize_task_title(task_prompt: str, max_len: int = 60) -> str:
     if len(first_line) > max_len:
         return first_line[: max_len - 1].rstrip() + "…"
     return first_line
-
 
 def _upsert_pending_action(
     agent: str,
@@ -394,13 +399,14 @@ def _upsert_pending_action(
         clean_task_prompt = (task_prompt or "").strip()
 
         # 若該 Agent 先前處於 completed，且收到新一輪派工 (working + 新 task_prompt)，自動將上一輪收合進 rounds
-        if (
+        is_new_round = bool(
             existing
             and existing.get("status") == "completed"
             and effective_status == "working"
             and clean_task_prompt
             and clean_task_prompt != prev_task_prompt
-        ):
+        )
+        if is_new_round:
             rounds.append({
                 "round_no": round_no,
                 "task_prompt": prev_task_prompt,
@@ -414,8 +420,16 @@ def _upsert_pending_action(
         prompt_changed = bool(clean_task_prompt and clean_task_prompt != prev_task_prompt)
         existing_title = re.sub(r"\s+", " ", ((existing or {}).get("task_title") or "")).strip()
         clean_task_title = re.sub(r"\s+", " ", (task_title or "")).strip()
-        if clean_task_title:
-            effective_task_title = clean_task_title[:60].rstrip() if len(clean_task_title) <= 60 else (clean_task_title[:59].rstrip() + "…")
+        formatted_incoming_title = (
+            (clean_task_title[:60].rstrip() if len(clean_task_title) <= 60 else (clean_task_title[:59].rstrip() + "…"))
+            if clean_task_title
+            else ""
+        )
+        # Single Source of Truth / Immutability：同一任務進行中若已有既有 task_title，進度輪詢與同輪狀態更新絕不覆蓋
+        if existing and not is_new_round and existing_title:
+            effective_task_title = existing_title
+        elif formatted_incoming_title:
+            effective_task_title = formatted_incoming_title
         elif prompt_changed:
             effective_task_title = _summarize_task_title(clean_task_prompt, max_len=60)
         else:
@@ -423,7 +437,7 @@ def _upsert_pending_action(
         clean_task_summary = (task_summary or "").strip()
         if clean_task_summary:
             effective_task_summary = clean_task_summary
-        elif prompt_changed:
+        elif is_new_round:
             effective_task_summary = ""
         else:
             effective_task_summary = ((existing or {}).get("task_summary") or "").strip()
@@ -3166,9 +3180,9 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["round_no"] = prev_round_no + 1
                 updated_card["rounds"] = prev_rounds
                 updated_card["task_prompt"] = answer_text
-                updated_card["task_title"] = _summarize_task_title(answer_text)
+                if not (updated_card.get("task_title") or "").strip():
+                    updated_card["task_title"] = _summarize_task_title(answer_text)
                 updated_card["task_summary"] = ""
-                updated_card["question"] = "🔨 續派任務已送出，工人執行中..."
                 updated_card["summary"] = ""
                 updated_card["options"] = []
                 updated_card["question_items"] = []

@@ -712,6 +712,86 @@ def test_push_and_upsert_pending_action_preserve_llm_task_title(tmp_path, monkey
     )
     assert updated["task_title"] == "新增 LB 節點停用隔離與持久化"
 
+
+def test_title_single_source_of_truth_and_immutability(tmp_path, monkeypatch):
+    import urllib.request
+    import main as app_main
+    from scripts.herdr_coordinator import (
+        dispatch_task,
+        refine_task_requirement_for_action_queue,
+        summarize_task_title,
+    )
+
+    # 1. Backlog 模板前綴應被乾淨剝除，萃取出純標題
+    backlog_prompt = "請執行 Backlog 提案任務（專案：`@personal-assistant-prod`）：**修復督工卡片標題錯亂**\n\n【背景脈絡與定案規格】\n細節"
+    assert summarize_task_title(backlog_prompt) == "修復督工卡片標題錯亂"
+
+    # 2. explicit_task_title 優先於 LLM 與 custom_name
+    with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value={"task_title": "LLM 猜測標題", "task_summary": "- 重點"}):
+        refined = refine_task_requirement_for_action_queue(
+            "personal-assistant-prod · omp · w1:p1",
+            backlog_prompt,
+            custom_name="自動派工 · personal-assistant-prod · 截斷標題",
+            explicit_task_title="修復督工卡片標題錯亂",
+        )
+    assert refined["task_title"] == "修復督工卡片標題錯亂"
+
+    # 3. _push_pending_action 未傳 task_title 時，不從 task_prompt 捏造覆蓋
+    captured = []
+
+    class _DummyResp:
+        def read(self):
+            return b'{"ok":true}'
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("scripts.herdr_coordinator._get_assistant_endpoint_config", lambda: (8899, "test-key"))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=5: (captured.append(json.loads(req.data.decode("utf-8"))), _DummyResp())[1])
+
+    _REAL_PUSH_PENDING_ACTION(
+        agent="omp-poll-test",
+        title="personal-assistant-prod · omp · w2:p1",
+        question_text="🔨 工人正在執行任務...",
+        status="working",
+        task_prompt="另一段不同的輪詢 Prompt",
+    )
+    assert "task_title" not in captured[-1]
+
+    # 4. _upsert_pending_action 同一輪進行中任務已確立 task_title 時不可被後續進度更新覆蓋
+    pending_file = tmp_path / "pending_actions.json"
+    monkeypatch.setattr(app_main, "_pending_actions_file", lambda: pending_file)
+    app_main._upsert_pending_action(
+        agent="omp-poll-test",
+        title="personal-assistant-prod · omp · w2:p1",
+        question="🔨 任務已派發",
+        status="working",
+        task_prompt="初始需求",
+        task_title="原始定案標題",
+    )
+    polled = app_main._upsert_pending_action(
+        agent="omp-poll-test",
+        title="personal-assistant-prod · omp · w2:p1",
+        question="🔨 工人正在執行任務...",
+        status="working",
+        task_prompt="被重寫的輪詢 Prompt",
+        task_title="企圖覆蓋的錯誤標題",
+    )
+    assert polled["task_title"] == "原始定案標題"
+
+    # 5. dispatch_task 傳遞 --task-title 給 watch 子進程
+    with patch("scripts.herdr_coordinator.get_herdr_agent", return_value={"agent": "omp-1", "agent_status": "idle", "pane_id": "w3:p1", "cwd": str(tmp_path)}), \
+         patch("scripts.herdr_coordinator.submit_herdr_prompt", return_value={"success": True}), \
+         patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value=None), \
+         patch("task_manager.TaskManager.spawn", return_value={"task_id": "t1"}) as mock_spawn:
+        disp_res = dispatch_task(agent="omp-1", prompt=backlog_prompt, task_title="修復督工卡片標題錯亂")
+    assert disp_res["success"] is True
+    assert disp_res["task_title"] == "修復督工卡片標題錯亂"
+    spawn_args = mock_spawn.call_args.kwargs["args"]
+    assert "--task-title" in spawn_args
+    assert spawn_args[spawn_args.index("--task-title") + 1] == "修復督工卡片標題錯亂"
+
 def test_detect_question_ignores_working_and_stale_scrollback():
     stale_top = "\n".join([f"Q1: 舊問題 {i}？" for i in range(5)] + [f"普通輸出行 {i}" for i in range(35)])
     assert detect_question_or_confirmation(stale_top, status="idle") is None
