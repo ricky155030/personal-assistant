@@ -1367,6 +1367,16 @@ struct HandsFreeMainView: View {
                                     }
 
                                     Button {
+                                        haptic.impactOccurred()
+                                        quotedMessage = nil
+                                        discussingBacklogItem = nil
+                                        coordinator.textInput = msg.content
+                                        isInputFocused = true
+                                    } label: {
+                                        Label("帶入編輯", systemImage: "square.and.pencil")
+                                    }
+
+                                    Button {
                                         coordinator.toggleSpeakMessage(msg)
                                     } label: {
                                         Label(
