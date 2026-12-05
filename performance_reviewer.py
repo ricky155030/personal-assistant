@@ -23,9 +23,29 @@ from typing import List, Dict, Any, Optional
 
 from config import settings
 
+VOICE_VOCABULARY_PATH = settings.DATA_DIR / "voice_vocabulary.json"
+_LENGTH_CONSTRAINT_PREFIX_RE = re.compile(r"^\s*【回覆長度約束：[^】]*】[^\n]*\s*")
+_PUNCTUATION_OR_SENTENCE_RE = re.compile(r"[\s，。！？、；：（）()「」『』《》〈〉,.!?;:\"']")
+_HUMAN_VOICE_SOURCES = {"ios", "watch", "homepod", "telegram"}
+
+
+def _clean_voice_vocab_term(term: Any, existing_lower: set[str]) -> Optional[str]:
+    if not isinstance(term, str):
+        return None
+    cleaned = term.strip()
+    if not (2 <= len(cleaned) <= 15):
+        return None
+    if _PUNCTUATION_OR_SENTENCE_RE.search(cleaned):
+        return None
+    if cleaned.lower() in existing_lower:
+        return None
+    return cleaned
+
 class PerformanceReviewer:
     def __init__(self):
         self.history_file = settings.HISTORY_LOG_PATH
+        self.vocabulary_file = VOICE_VOCABULARY_PATH
+
         self.reports_dir = settings.REPORTS_DIR
 
     def get_slow_queries(
@@ -253,6 +273,158 @@ class PerformanceReviewer:
             ],
             "items": items
         }
+    def _get_voice_vocabulary_path(self) -> Path:
+        if self.vocabulary_file != VOICE_VOCABULARY_PATH:
+            return Path(self.vocabulary_file)
+        return Path(VOICE_VOCABULARY_PATH)
+
+    def _load_voice_vocabulary(self) -> List[str]:
+        vocab_path = self._get_voice_vocabulary_path()
+        if vocab_path.exists():
+            try:
+                with open(vocab_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("vocabulary"), list):
+                    seen = set()
+                    words: List[str] = []
+                    for w in data["vocabulary"]:
+                        s = str(w).strip()
+                        if s and s.lower() not in seen:
+                            seen.add(s.lower())
+                            words.append(s)
+                    if words:
+                        return words
+            except Exception as e:
+                print(f"[PerformanceReviewer] ⚠️ 讀取語音詞庫失敗: {e}")
+        try:
+            from main import DEFAULT_VOICE_VOCABULARY
+            return list(DEFAULT_VOICE_VOCABULARY)
+        except Exception:
+            return []
+
+    def _save_voice_vocabulary(self, words: List[str]) -> Dict[str, Any]:
+        vocab_path = self._get_voice_vocabulary_path()
+        vocab_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "vocabulary": words,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        with open(vocab_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return payload
+
+    def get_recent_human_turns(
+        self,
+        hours: int = 24,
+        date_filter: Optional[str] = None,
+        limit: int = 80,
+    ) -> List[Dict[str, str]]:
+        from history_store import get_history_store
+
+        cutoff_time = datetime.now() - timedelta(hours=hours)
+        rows = get_history_store(history_path=self.history_file).get_turns_since(
+            since_iso=None if date_filter else cutoff_time.isoformat(),
+            date_prefix=date_filter,
+        )
+        filtered: List[Dict[str, str]] = []
+        for row in rows:
+            source = str(row.get("source") or "").strip().lower()
+            if source not in _HUMAN_VOICE_SOURCES:
+                continue
+            raw_query = str(row.get("query") or "")
+            cleaned_query = _LENGTH_CONSTRAINT_PREFIX_RE.sub("", raw_query).strip()
+            reply = str(row.get("reply") or "").strip()
+            if not cleaned_query or not reply:
+                continue
+            filtered.append({
+                "source": source,
+                "query": cleaned_query,
+                "reply": reply,
+            })
+        return filtered[-limit:]
+
+    def _extract_voice_vocab_candidates(
+        self,
+        turns: List[Dict[str, str]],
+        existing_words: List[str],
+    ) -> List[str]:
+        if not turns:
+            return []
+
+        dialogue_pairs = [
+            {
+                "index": i,
+                "query": t["query"][:300],
+                "reply": t["reply"][:400],
+            }
+            for i, t in enumerate(turns, 1)
+        ]
+
+        prompt = f"""你是語音辨識（ASR）熱詞審查專家。請比對以下主人語音轉錄原文 (query) 與助理實際理解並採納的正確回覆 (reply)，找出發生「同音/近音誤辨」的專有名詞、專案代號、股票/金融術語或品牌名稱。
+
+【嚴格篩選規則】：
+1. 只萃取高信心度、明確在 query 中被同音錯字誤辨（例如「庫朋」->「酷澎」、「芬蘭」->「FinLab」），且在 reply 中出現正確寫法的詞彙。
+2. 輸出詞彙必須是「正確的標準寫法」（2~15 字，不含標點符號或空白），嚴禁輸出錯誤轉錄詞、完整句子、日常動詞或無意義口頭禪。
+3. 排除已存在於現有詞庫的詞彙：{json.dumps(existing_words, ensure_ascii=False)}
+4. 若無任何高信心度誤辨熱詞，請回傳空陣列。
+
+待審查對話（共 {len(dialogue_pairs)} 輪）：
+{json.dumps(dialogue_pairs, ensure_ascii=False, indent=2)}
+
+請僅輸出 JSON（不要有其他說明）：
+{{"new_terms": ["詞彙1", "詞彙2"]}}"""
+
+        try:
+            cmd = [settings.AGY_BIN, "-p", prompt, "--model", "gemini-3.8-flash-low"]
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=str(settings.BASE_DIR),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                json_match = re.search(r"\{[\s\S]*\}", res.stdout.strip())
+                if json_match:
+                    parsed = json.loads(json_match.group(0))
+                    terms = parsed.get("new_terms", [])
+                    if isinstance(terms, list):
+                        return [str(t) for t in terms]
+        except Exception as e:
+            print(f"[PerformanceReviewer] ⚠️ 語音熱詞 LLM 萃取異常: {e}")
+        return []
+
+    def review_voice_vocabulary(
+        self,
+        hours: int = 24,
+        date_filter: Optional[str] = None,
+    ) -> List[str]:
+        try:
+            turns = self.get_recent_human_turns(hours=hours, date_filter=date_filter, limit=80)
+        except Exception as e:
+            print(f"[PerformanceReviewer] ⚠️ 讀取語音審查對話失敗: {e}")
+            return []
+
+        if not turns:
+            return []
+
+        existing_words = self._load_voice_vocabulary()
+        existing_lower = {w.lower() for w in existing_words}
+        candidates = self._extract_voice_vocab_candidates(turns, existing_words)
+
+        added_words: List[str] = []
+        for raw_term in candidates:
+            valid = _clean_voice_vocab_term(raw_term, existing_lower)
+            if valid:
+                existing_lower.add(valid.lower())
+                added_words.append(valid)
+
+        if added_words:
+            self._save_voice_vocabulary(existing_words + added_words)
+            print(f"[PerformanceReviewer] 🎙️ 語音熱詞詞庫新增 {len(added_words)} 筆: {added_words}")
+
+        return added_words
+
 
     def generate_html_report(
         self, 
@@ -672,13 +844,33 @@ class PerformanceReviewer:
         date_filter: Optional[str] = None
     ) -> Dict[str, Any]:
         """執行審查分析、呼叫 LLM 診斷、生成報告並推播 Telegram 通知"""
+        added_vocab = self.review_voice_vocabulary(hours=hours, date_filter=date_filter)
+        vocab_tg_section = ""
+        if added_vocab:
+            vocab_list_str = "、".join(f"<code>{w}</code>" for w in added_vocab)
+            vocab_tg_section = (
+                f"🎙️ <b>【語音辨識詞庫自動擴充】</b>\n"
+                f"已自動收錄 <b>{len(added_vocab)} 個</b> 高信心度專有名詞：{vocab_list_str}\n"
+            )
+
         slow_queries = self.get_slow_queries(hours=hours, min_latency=min_latency, date_filter=date_filter)
 
         if not slow_queries:
             date_desc = f"（日期: {date_filter}）" if date_filter else f"過去 {hours} 小時內"
             msg = f"{date_desc} 所有問答皆維持在 {min_latency} 秒以內，系統體感極佳，無偏長紀錄！"
             print(f"[PerformanceReviewer] ℹ️ {msg}")
-            return {"status": "clean", "count": 0, "message": msg}
+            if added_vocab and notify_telegram:
+                try:
+                    from telegram_service import send_telegram_sync
+                    send_telegram_sync(vocab_tg_section.strip(), parse_mode="HTML")
+                except Exception as e:
+                    print(f"[PerformanceReviewer] ⚠️ Telegram 語音詞庫推播失敗: {e}")
+            return {
+                "status": "clean",
+                "count": 0,
+                "message": msg,
+                "added_vocabulary": added_vocab,
+            }
 
         # 呼叫 LLM 進行深入診斷
         diagnosis = self.diagnose_with_llm(slow_queries)
@@ -716,12 +908,14 @@ class PerformanceReviewer:
             proposals_tg_text += "\n✅ <b>今日長耗時皆屬良性深研，系統無明顯架構性阻塞瓶頸。</b>\n\n"
 
         date_tag = f" ({date_filter})" if date_filter else ""
+        vocab_block = f"\n{vocab_tg_section}" if vocab_tg_section else ""
         tg_text = (
             f"📊 <b>【助理效能審查與改進提案{date_tag}】</b>\n"
             f"共審查 <b>{len(slow_queries)} 筆</b> 偏長問答（&gt;15s）：\n"
             f"• 🚨 系統瓶頸待優化：<b>{bottleneck_cnt} 筆</b>\n"
             f"• 🔍 良性深度調研：<b>{legit_cnt} 筆</b> (正常無需干預)\n"
             f"{proposals_tg_text}"
+            f"{vocab_block}"
             f"🌐 <b>線上完整分析報告</b>：\n"
             f"👉 <a href=\"{report_url}\">點此查看詳情報告</a> ｜ 📂 <a href=\"{portal_url}\">報告總覽中心</a>\n\n"
             f"💡 <b>由主人決定是否採納</b>：若想執行哪項優化，直接向助理交代即可！"
@@ -739,7 +933,8 @@ class PerformanceReviewer:
             "count": len(slow_queries),
             "report_file": report_filename,
             "report_url": report_url,
-            "diagnosis": diagnosis
+            "diagnosis": diagnosis,
+            "added_vocabulary": added_vocab,
         }
 
 performance_reviewer = PerformanceReviewer()
