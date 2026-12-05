@@ -550,3 +550,190 @@ def test_auto_backlog_dispatcher_cycle_and_api(tmp_path: Path):
         res_pin = client.patch(f"/api/backlog/{a1['id']}/pin", json={"pinned": True}, headers=headers)
         assert res_pin.status_code == 200
         assert res_pin.json()["item"]["pinned"] is True
+
+
+def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    import json
+    from scripts import auto_backlog_dispatcher as disp
+    db_file = tmp_path / "nightly_draft.db"
+    tz = timezone(timedelta(hours=8))
+    night_now = datetime(2026, 12, 6, 2, 30, 0, tzinfo=tz)
+    day_now = datetime(2026, 12, 6, 14, 30, 0, tzinfo=tz)
+
+    class FakeQuota:
+        def __init__(self, p5: float, p7: float):
+            self.p5 = p5
+            self.p7 = p7
+
+        def get_quota_summary(self, force_refresh: bool = False):
+            return {
+                "gemini": {
+                    "rolling_5h": {"remaining_pct": self.p5},
+                    "weekly_7d": {"remaining_pct": self.p7},
+                }
+            }
+
+    ready_item = store.add_backlog_item(title="既定可派工任務", project="personal-assistant", db_path=db_file)
+    store.update_backlog_item(ready_item["id"], status="ready", db_path=db_file)
+    pending_item = store.add_backlog_item(
+        title="支援語音指令批次匯入",
+        project="personal-assistant",
+        context="初步點子",
+        db_path=db_file,
+    )
+
+    store.update_auto_dispatch_config(
+        {
+            "enabled": True,
+            "nightly_draft_enabled": True,
+            "nightly_start_hour": 0,
+            "nightly_end_hour": 7,
+            "nightly_max_new_per_night": 2,
+            "min_5h_pct": 50.0,
+            "min_7d_pct": 50.0,
+        },
+        db_path=db_file,
+    )
+
+    draft_calls = []
+
+    def fake_draft_dispatch(track, prompt, cwd, item):
+        draft_calls.append((track, prompt, item["id"] if item else ""))
+        return {"success": True, "agent": f"draft-agent-{len(draft_calls)}"}
+
+    with patch.object(disp.settings, "DATA_DIR", tmp_path):
+        impl_calls = []
+
+        def fake_impl_dispatch(item, cwd):
+            impl_calls.append(item["id"])
+            return {"success": True, "agent": "impl-worker-01"}
+
+        r_ready_first = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_now,
+            quota_service=FakeQuota(90.0, 90.0),
+            dispatcher_fn=fake_impl_dispatch,
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        assert r_ready_first["triggered"] is True
+        assert r_ready_first["item"]["id"] == ready_item["id"]
+        assert draft_calls == []
+
+        store.record_auto_dispatch_success(
+            ready_item["id"],
+            finished_at=(night_now - timedelta(minutes=90)).isoformat(),
+            db_path=db_file,
+        )
+
+        r_day = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=day_now,
+            quota_service=FakeQuota(90.0, 90.0),
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        assert r_day["triggered"] is False
+        assert r_day["reason"] == "no_ready_items_outside_nightly_window"
+
+        r_track_a = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_now,
+            quota_service=FakeQuota(90.0, 90.0),
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        assert r_track_a["triggered"] is True
+        assert r_track_a["mode"] == "nightly_draft"
+        assert r_track_a["track"] == "track_a"
+        assert r_track_a["agent"] == "draft-agent-1"
+        assert "絕對禁止" in draft_calls[-1][1]
+
+        (tmp_path / "herdr_history.json").write_text(
+            json.dumps([{
+                "agent": "draft-agent-1",
+                "status": "archived",
+                "question": (
+                    "```json\n"
+                    + json.dumps({
+                        "proposals": [{
+                            "item_id": pending_item["id"],
+                            "title": "支援語音指令批次匯入（四要素規格）",
+                            "context": (
+                                "## 目標\n補齊批次解析\n\n"
+                                "## 已定案決策（草擬建議）\n1. 單次上限 10 筆\n\n"
+                                "## 排除範圍 (Out of Scope)\n- 不動語音串流\n\n"
+                                "## 驗收標準 (DoD)\n1. pytest 通過"
+                            ),
+                        }]
+                    }, ensure_ascii=False)
+                    + "\n```"
+                ),
+            }], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        night_reconcile_1 = night_now + timedelta(minutes=5)
+        r_rec_1 = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_reconcile_1,
+            quota_service=FakeQuota(90.0, 90.0),
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        refreshed_pending = store.get_backlog_item(pending_item["id"], db_path=db_file)
+        assert refreshed_pending is not None
+        assert refreshed_pending["status"] == "refining"
+        assert "## 目標" in refreshed_pending["context"]
+        assert r_rec_1["triggered"] is False
+        assert "waiting_cooldown" in r_rec_1["reason"]
+
+        night_later = night_reconcile_1 + timedelta(minutes=65)
+        r_track_b = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_later,
+            quota_service=FakeQuota(90.0, 90.0),
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        assert r_track_b["triggered"] is True
+        assert r_track_b["track"] == "track_b"
+
+        (tmp_path / "herdr_history.json").write_text(
+            json.dumps([{
+                "agent": "draft-agent-2",
+                "status": "archived",
+                "question": (
+                    "```json\n"
+                    + json.dumps({
+                        "proposals": [
+                            {"project": "personal-assistant", "title": "支援語音指令批次匯入（四要素規格）", "context": "重複提案"},
+                            {"project": "personal-assistant", "title": "補齊歷史檢索 FTS5 索引損毀自動重建", "context": "## 目標\n自動修復 FTS5"},
+                            {"project": "gemini-ai-gateway", "title": "新增多帳號 429 退避熔斷指標匯出", "context": "## 目標\n匯出指標"},
+                            {"project": "personal-assistant", "title": "第三筆超出單夜上限提案", "context": "## 目標\n應被上限截斷"},
+                        ]
+                    }, ensure_ascii=False)
+                    + "\n```"
+                ),
+            }], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        night_reconcile_2 = night_later + timedelta(minutes=5)
+        night_later_2 = night_reconcile_2 + timedelta(minutes=65)
+        disp.reconcile_active_auto_dispatch(db_path=db_file, live_agents=[], now=night_reconcile_2)
+        r_quota_full = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_later_2,
+            quota_service=FakeQuota(90.0, 90.0),
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        assert r_quota_full["triggered"] is False
+        assert r_quota_full["reason"] == "nightly_new_proposal_quota_exhausted"
+        assert store.list_backlog_items(status="ready", db_path=db_file) == []
+        refining_items = store.list_backlog_items(status="refining", db_path=db_file)
+        refining_titles = {it["title"] for it in refining_items}
+        assert "支援語音指令批次匯入（四要素規格）" in refining_titles
+        assert "補齊歷史檢索 FTS5 索引損毀自動重建" in refining_titles
+        assert "新增多帳號 429 退避熔斷指標匯出" in refining_titles
+        assert "第三筆超出單夜上限提案" not in refining_titles

@@ -653,7 +653,10 @@ class AutoDispatchConfigPatchRequest(BaseModel):
     idle_minutes: Optional[int] = None
     cooldown_minutes: Optional[int] = None
     max_failures: Optional[int] = None
-
+    nightly_draft_enabled: Optional[bool] = None
+    nightly_start_hour: Optional[int] = None
+    nightly_end_hour: Optional[int] = None
+    nightly_max_new_per_night: Optional[int] = None
 
 class BacklogPinRequest(BaseModel):
     pinned: Optional[bool] = None

@@ -32,6 +32,17 @@ DEFAULT_AUTO_DISPATCH_CONFIG: Dict[str, Any] = {
     "active_item_id": "",
     "active_agent": "",
     "last_dispatched_at": "",
+    "nightly_draft_enabled": True,
+    "nightly_start_hour": 0,
+    "nightly_end_hour": 7,
+    "nightly_max_new_per_night": 2,
+    "nightly_date": "",
+    "nightly_new_count": 0,
+    "nightly_track_cursor": 0,
+    "active_draft_mode": "",
+    "active_draft_item_id": "",
+    "active_draft_agent": "",
+    "last_draft_finish_at": "",
 }
 
 
@@ -369,12 +380,13 @@ def build_dispatch_prompt(item: Dict[str, Any]) -> str:
 
 def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     cfg = dict(DEFAULT_AUTO_DISPATCH_CONFIG)
-    if "enabled" in raw:
-        val = raw["enabled"]
-        if isinstance(val, str):
-            cfg["enabled"] = val.strip().lower() in {"1", "true", "yes", "on"}
-        else:
-            cfg["enabled"] = bool(val)
+    for bool_key in ("enabled", "nightly_draft_enabled"):
+        if bool_key in raw:
+            val = raw[bool_key]
+            if isinstance(val, str):
+                cfg[bool_key] = val.strip().lower() in {"1", "true", "yes", "on"}
+            else:
+                cfg[bool_key] = bool(val)
     for pct_key in ("min_5h_pct", "min_7d_pct"):
         if pct_key in raw and raw[pct_key] is not None:
             try:
@@ -396,7 +408,43 @@ def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             cfg["max_failures"] = max(1, min(10, int(raw["max_failures"])))
         except (TypeError, ValueError):
             pass
-    for str_key in ("last_auto_finish_at", "last_user_chat_at", "active_item_id", "active_agent", "last_dispatched_at"):
+    if "nightly_start_hour" in raw and raw["nightly_start_hour"] is not None:
+        try:
+            cfg["nightly_start_hour"] = max(0, min(23, int(raw["nightly_start_hour"])))
+        except (TypeError, ValueError):
+            pass
+    if "nightly_end_hour" in raw and raw["nightly_end_hour"] is not None:
+        try:
+            cfg["nightly_end_hour"] = max(0, min(23, int(raw["nightly_end_hour"])))
+        except (TypeError, ValueError):
+            pass
+    if "nightly_max_new_per_night" in raw and raw["nightly_max_new_per_night"] is not None:
+        try:
+            cfg["nightly_max_new_per_night"] = max(0, min(2, int(raw["nightly_max_new_per_night"])))
+        except (TypeError, ValueError):
+            pass
+    if "nightly_new_count" in raw and raw["nightly_new_count"] is not None:
+        try:
+            cfg["nightly_new_count"] = max(0, int(raw["nightly_new_count"]))
+        except (TypeError, ValueError):
+            pass
+    if "nightly_track_cursor" in raw and raw["nightly_track_cursor"] is not None:
+        try:
+            cfg["nightly_track_cursor"] = max(0, int(raw["nightly_track_cursor"]))
+        except (TypeError, ValueError):
+            pass
+    for str_key in (
+        "last_auto_finish_at",
+        "last_user_chat_at",
+        "active_item_id",
+        "active_agent",
+        "last_dispatched_at",
+        "nightly_date",
+        "active_draft_mode",
+        "active_draft_item_id",
+        "active_draft_agent",
+        "last_draft_finish_at",
+    ):
         if str_key in raw and raw[str_key] is not None:
             cfg[str_key] = str(raw[str_key]).strip()
     return cfg
@@ -433,7 +481,10 @@ def update_auto_dispatch_config(
                     merged[k] = v
             coerced = _coerce_auto_dispatch_config(merged)
             for k, v in coerced.items():
-                stored_val = "1" if (k == "enabled" and v) else ("0" if k == "enabled" else str(v))
+                if isinstance(v, bool):
+                    stored_val = "1" if v else "0"
+                else:
+                    stored_val = str(v)
                 conn.execute(
                     "INSERT INTO backlog_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (f"auto_dispatch.{k}", stored_val),
@@ -569,3 +620,190 @@ def evaluate_auto_dispatch_timing(
         "reason": f"waiting_first_of_cooldown_or_idle:cooldown={cooldown_elapsed_min:.1f}/{cooldown_min}m,idle={chat_elapsed_min:.1f}/{idle_min}m",
         "remaining_minutes": round(min(rem_cooldown, rem_idle), 1),
     }
+
+
+def _normalize_dedup_tokens(text: str) -> set[str]:
+    import re
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", (text or "").lower()).strip()
+    tokens: set[str] = set()
+    for part in cleaned.split():
+        if any("\u4e00" <= ch <= "\u9fff" for ch in part):
+            if len(part) <= 2:
+                tokens.add(part)
+            else:
+                for i in range(len(part) - 1):
+                    tokens.add(part[i : i + 2])
+        elif len(part) >= 2:
+            tokens.add(part)
+    return tokens
+
+
+def is_duplicate_backlog_proposal(
+    title: str,
+    project: str = "",
+    db_path: Optional[Path | str] = None,
+    threshold: float = 0.62,
+) -> Optional[Dict[str, Any]]:
+    """比對既有全狀態 Backlog（pending/refining/ready/dispatched/completed/archived），避免重複提案。"""
+    clean_title = _normalize_newlines(title)
+    if not clean_title:
+        return None
+    norm_target = "".join(clean_title.lower().split())
+    target_tokens = _normalize_dedup_tokens(clean_title)
+    clean_proj = (project or "").strip().lstrip("@").lower()
+
+    existing = list_backlog_items(status="all", limit=500, db_path=db_path)
+    for it in existing:
+        ex_title = _normalize_newlines(it.get("title") or "")
+        norm_ex = "".join(ex_title.lower().split())
+        if not norm_ex:
+            continue
+        if norm_target == norm_ex:
+            return it
+        if len(norm_target) >= 6 and (norm_target in norm_ex or norm_ex in norm_target):
+            return it
+        ex_tokens = _normalize_dedup_tokens(ex_title)
+        if target_tokens and ex_tokens:
+            union = target_tokens | ex_tokens
+            jaccard = len(target_tokens & ex_tokens) / len(union)
+            ex_proj = (it.get("project") or "").strip().lstrip("@").lower()
+            eff_threshold = threshold if (clean_proj and ex_proj and clean_proj == ex_proj) else min(0.85, threshold + 0.13)
+            if jaccard >= eff_threshold:
+                return it
+    return None
+
+
+def add_refining_proposal(
+    title: str,
+    project: str = "general",
+    context: str = "",
+    source_query: str = "",
+    db_path: Optional[Path | str] = None,
+) -> Optional[Dict[str, Any]]:
+    """新增夜間草擬提案並直接鎖定狀態為 refining，寫入前強制去重。"""
+    if is_duplicate_backlog_proposal(title=title, project=project, db_path=db_path) is not None:
+        return None
+    created = add_backlog_item(
+        title=title,
+        project=project,
+        context=context,
+        source_query=source_query,
+        db_path=db_path,
+    )
+    return update_backlog_item(created["id"], status="refining", db_path=db_path)
+
+
+def select_next_pending_draft_item(db_path: Optional[Path | str] = None) -> Optional[Dict[str, Any]]:
+    """挑選最優先待補齊規格的 pending 提案（pinned DESC, created_at ASC）。"""
+    with _LOCK:
+        conn = _connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM backlog_items WHERE status = 'pending' ORDER BY pinned DESC, created_at ASC LIMIT 1"
+            ).fetchone()
+            return _row_to_dict(row) if row else None
+        finally:
+            conn.close()
+
+
+def is_nightly_window(cfg: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    """判斷當前本地時間是否落在夜間草擬時段（預設 00:00 ~ 07:00，支援跨午夜區間）。"""
+    current = now or datetime.now(timezone.utc).astimezone()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    start_h = int(cfg.get("nightly_start_hour", 0)) % 24
+    end_h = int(cfg.get("nightly_end_hour", 7)) % 24
+    hour = current.hour
+    if start_h == end_h:
+        return True
+    if start_h < end_h:
+        return start_h <= hour < end_h
+    return hour >= start_h or hour < end_h
+
+
+def get_nightly_new_quota_remaining(cfg: Dict[str, Any], now: Optional[datetime] = None) -> tuple[int, str]:
+    """計算當晚（以夜間視窗起始日為 key）剩餘可新增提案上限（硬上限 2 筆）。"""
+    current = now or datetime.now(timezone.utc).astimezone()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    night_key = current.strftime("%Y-%m-%d")
+    max_per_night = max(0, min(2, int(cfg.get("nightly_max_new_per_night", 2))))
+    used = int(cfg.get("nightly_new_count", 0)) if (cfg.get("nightly_date") or "") == night_key else 0
+    return max(0, max_per_night - used), night_key
+
+
+def build_nightly_draft_prompt(
+    track: str,
+    *,  # keyword-only
+    item: Optional[Dict[str, Any]] = None,
+    workspace_projects: Optional[List[str]] = None,
+    existing_titles: Optional[List[str]] = None,
+    max_new_items: int = 1,
+) -> str:
+    """組裝唯讀調研與規格草擬 Prompt，嚴格禁止修改程式碼或升為 ready。"""
+    read_only_guard = (
+        "【最高唯讀安全邊界（嚴格遵守）】\n"
+        "1. 本任務為『夜間唯讀調研與規格草擬』，**絕對禁止**修改、建立或刪除任何專案程式碼、設定檔或執行 git commit/push。\n"
+        "2. 僅允許使用唯讀檢索工具（read/grep/glob/只讀指令/網路搜尋）進行程式碼 Grounding 與外部標竿分析。\n"
+        "3. 嚴禁自行將任何 Backlog 提案狀態設為 ready 或派工實作；所有產出必須駐留在 refining 等待主人審閱。\n"
+    )
+    dedup_block = ""
+    if existing_titles:
+        sample = "\n".join(f"- {t}" for t in existing_titles[:60])
+        dedup_block = f"\n【既有 Backlog 清單（嚴禁提出重複或高度重疊提案）】\n{sample}\n"
+
+    spec_template = (
+        "規格內容（context）必須嚴格包含以下四要素 Markdown 結構：\n"
+        "## 目標\n說明要解決的問題、目標專案與相關模組路徑（附實際檔案與函式 Grounding 依據）。\n\n"
+        "## 已定案決策（草擬建議）\n1. 列出建議的設計方案與 1～2 個關鍵取捨點供主人審閱拍板。\n\n"
+        "## 排除範圍 (Out of Scope)\n- 明確列出不更動的檔案、模組與延後功能。\n\n"
+        "## 驗收標準 (DoD)\n1. **程式與靜態驗證**：指定必跑的測試指令與編譯檢查。\n"
+        "2. **實機／端點驗證**：指定真實 API 實測或驗證步驟。\n"
+        "3. **乾淨交付與資安**：通過零機敏掃描，僅原子提交相關檔案。"
+    )
+
+    if track == "track_a" and item is not None:
+        proj = (item.get("project") or "general").strip()
+        title = (item.get("title") or "").strip()
+        raw_ctx = (item.get("context") or "").strip()
+        src_q = (item.get("source_query") or "").strip()
+        return (
+            f"請執行夜間 Backlog 規格草擬任務（軌道 A：消化既有 pending 提案）：\n"
+            f"- 提案 ID：`{item.get('id')}`\n"
+            f"- 目標專案：`@{proj}`\n"
+            f"- 提案標題：**{title}**\n"
+            + (f"- 既有脈絡：{raw_ctx}\n" if raw_ctx else "")
+            + (f"- 原始觸發：{src_q}\n" if src_q else "")
+            + f"\n{read_only_guard}\n"
+            + "請先唯讀檢視目標專案相關檔案與架構（Grounding），將此提案補齊為完整結構化規格，"
+            + f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
+            + f"{spec_template}\n\n"
+            + 'JSON 格式：{"proposals": [{"item_id": "' + str(item.get("id", "")) + '", "project": "' + proj + '", "title": "精煉後標題", "context": "完整四要素 Markdown 規格"}]}'
+        )
+
+    projects_str = ", ".join(workspace_projects or ["personal-assistant-prod"])
+    cap = max(1, min(2, int(max_new_items)))
+    if track == "track_b":
+        return (
+            f"請執行夜間 Backlog 自主巡檢草擬任務（軌道 B：全專案內省掃描）：\n"
+            f"- 掃描範圍專案：{projects_str}\n"
+            f"- 本次新增提案上限：最多 {cap} 筆（寧缺勿濫，若無實質工程價值可回傳空陣列 []）\n\n"
+            f"{read_only_guard}{dedup_block}\n"
+            "請唯讀盤點上述工作區專案的慢問答紀錄（如 data/history.db）、錯誤日誌、測試覆蓋缺口與重複樣板債，"
+            "篩選出最具工程投資報酬率（ROI）的系統瓶頸或防呆重構點（嚴禁空泛建議），"
+            f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
+            f"{spec_template}\n\n"
+            'JSON 格式：{"proposals": [{"project": "專案目錄名", "title": "具體提案標題", "source_query": "軌道 B 內省掃描依據", "context": "完整四要素 Markdown 規格"}]}'
+        )
+
+    return (
+        f"請執行夜間 Backlog 外部標竿調研任務（軌道 C：開源專案截長補短）：\n"
+        f"- 既有工作區專案：{projects_str}\n"
+        f"- 本次新增提案上限：最多 {cap} 筆（寧缺勿濫，若無高價值差異點可回傳空陣列 []）\n\n"
+        f"{read_only_guard}{dedup_block}\n"
+        "請分析現有各專案核心定位與功能邊界，透過網路搜尋對標同類熱門開源專案的成熟架構、可靠性護欄或開發體驗亮點，"
+        "萃取能直接補強現有專案短板的『截長補短』改進提案（須具體對應到目標專案模組），"
+        f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
+        f"{spec_template}\n\n"
+        'JSON 格式：{"proposals": [{"project": "專案目錄名", "title": "具體提案標題", "source_query": "軌道 C 標竿對標來源", "context": "完整四要素 Markdown 規格"}]}'
+    )

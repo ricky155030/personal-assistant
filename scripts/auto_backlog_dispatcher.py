@@ -29,15 +29,22 @@ from common.venv_guard import ensure_venv
 ensure_venv()
 
 from backlog_store import (
+    add_refining_proposal,
     build_dispatch_prompt,
+    build_nightly_draft_prompt,
     evaluate_auto_dispatch_timing,
     get_auto_dispatch_config,
     get_backlog_item,
+    get_nightly_new_quota_remaining,
+    is_nightly_window,
+    list_backlog_items,
     mark_backlog_dispatched,
     record_auto_dispatch_failure,
     record_auto_dispatch_success,
     select_next_auto_dispatch_item,
+    select_next_pending_draft_item,
     update_auto_dispatch_config,
+    update_backlog_item,
 )
 from config import settings
 from quota_service import QuotaService
@@ -132,11 +139,220 @@ def _notify_circuit_breaker(item: Dict[str, Any], max_failures: int, reason: str
     _send_telegram_notice(msg)
 
 
+
+def _list_workspace_project_names() -> List[str]:
+    env_root = (os.getenv("HERDR_WORKSPACE_ROOT") or "").strip()
+    workspace_root = Path(env_root).expanduser() if env_root else settings.BASE_DIR.parent
+    if not workspace_root.is_dir():
+        return [settings.BASE_DIR.name]
+    names: List[str] = []
+    for child in sorted(workspace_root.iterdir(), key=lambda p: p.name.lower()):
+        if child.name.startswith(".") or not child.is_dir():
+            continue
+        if (child / ".git").exists() or (child / "pyproject.toml").exists() or (child / "package.json").exists():
+            names.append(child.name)
+    return names or [settings.BASE_DIR.name]
+
+
+def _extract_draft_proposals_from_text(raw_text: str) -> List[Dict[str, Any]]:
+    import re
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    candidates: List[str] = []
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+        candidates.append(m.group(1))
+    brace_start = text.find("{")
+    brace_end = text.rfind("}")
+    if brace_start != -1 and brace_end > brace_start:
+        candidates.append(text[brace_start : brace_end + 1])
+    for raw_json in candidates:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and isinstance(parsed.get("proposals"), list):
+                return [p for p in parsed["proposals"] if isinstance(p, dict)]
+        except Exception:
+            continue
+    return []
+
+
+def _read_draft_agent_full_output(
+    agent_name: str,
+    pending_actions: List[Dict[str, Any]],
+    history_actions: List[Dict[str, Any]],
+) -> str:
+    for act in pending_actions:
+        if str(act.get("agent") or "").strip() == agent_name:
+            for key in ("summary", "question", "terminal_tail"):
+                val = str(act.get(key) or "").strip()
+                if '"proposals"' in val:
+                    return val
+    for h in history_actions:
+        if str(h.get("agent") or "").strip() == agent_name:
+            for key in ("summary", "question"):
+                val = str(h.get(key) or "").strip()
+                if '"proposals"' in val:
+                    return val
+    try:
+        from scripts.herdr_coordinator import read_session_turns
+        turns = read_session_turns(agent_name)
+        latest = str(turns.get("latest_reply") or "").strip()
+        if latest:
+            return latest
+        outputs = [str(o).strip() for o in (turns.get("assistant_outputs") or []) if str(o).strip()]
+        if outputs:
+            return "\n".join(outputs[-2:])
+    except Exception:
+        pass
+    for act in pending_actions:
+        if str(act.get("agent") or "").strip() == agent_name:
+            return str(act.get("summary") or act.get("question") or "").strip()
+    for h in history_actions:
+        if str(h.get("agent") or "").strip() == agent_name:
+            return str(h.get("summary") or h.get("question") or "").strip()
+    return ""
+
+
+def _reconcile_active_nightly_draft(
+    cfg: Dict[str, Any],
+    pending_actions: List[Dict[str, Any]],
+    history_actions: List[Dict[str, Any]],
+    agents: List[Dict[str, Any]],
+    db_path: Optional[Path | str] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    draft_mode = (cfg.get("active_draft_mode") or "").strip()
+    draft_item_id = (cfg.get("active_draft_item_id") or "").strip()
+    draft_agent = (cfg.get("active_draft_agent") or "").strip()
+
+    completed = False
+    failed_reason = ""
+    for act in pending_actions:
+        if str(act.get("agent") or "").strip() == draft_agent:
+            st = str(act.get("status") or "").strip().lower()
+            q_text = str(act.get("question") or act.get("summary") or "").strip()
+            if st in {"working", "retrying"}:
+                return {"state": "draft_running", "mode": draft_mode, "agent": draft_agent, "item_id": draft_item_id}
+            if st == "completed":
+                if q_text.startswith("⚠️"):
+                    failed_reason = q_text
+                else:
+                    completed = True
+                break
+
+    if not completed and not failed_reason:
+        for h in history_actions:
+            if str(h.get("agent") or "").strip() == draft_agent:
+                q_text = str(h.get("question") or h.get("summary") or "").strip()
+                if q_text.startswith("⚠️"):
+                    failed_reason = q_text
+                else:
+                    completed = True
+                break
+
+    if not completed and not failed_reason:
+        for ag in agents:
+            if str(ag.get("agent") or "").strip() == draft_agent:
+                st = str(ag.get("agent_status") or "").strip().lower()
+                if st == "working":
+                    return {"state": "draft_running", "mode": draft_mode, "agent": draft_agent, "item_id": draft_item_id}
+
+    finish_stamp = (now or datetime.now(timezone.utc).astimezone()).isoformat(timespec="seconds")
+    clear_patch: Dict[str, Any] = {
+        "active_draft_mode": "",
+        "active_draft_item_id": "",
+        "active_draft_agent": "",
+        "last_draft_finish_at": finish_stamp,
+    }
+    if not completed:
+        update_auto_dispatch_config(clear_patch, db_path=db_path)
+        return {
+            "state": "draft_failed",
+            "mode": draft_mode,
+            "agent": draft_agent,
+            "item_id": draft_item_id,
+            "reason": failed_reason or "draft_agent_lost",
+        }
+
+    raw_output = _read_draft_agent_full_output(draft_agent, pending_actions, history_actions)
+    proposals = _extract_draft_proposals_from_text(raw_output)
+
+    if draft_mode == "track_a" and draft_item_id:
+        existing = get_backlog_item(draft_item_id, db_path=db_path)
+        updated_item = None
+        if existing:
+            prop = proposals[0] if proposals else {}
+            refined_title = str(prop.get("title") or "").strip() or existing["title"]
+            refined_ctx = str(prop.get("context") or "").strip() or raw_output.strip() or existing.get("context", "")
+            updated_item = update_backlog_item(
+                draft_item_id,
+                title=refined_title,
+                context=refined_ctx,
+                status="refining",
+                db_path=db_path,
+            )
+        update_auto_dispatch_config(clear_patch, db_path=db_path)
+        return {
+            "state": "draft_completed",
+            "mode": draft_mode,
+            "agent": draft_agent,
+            "item": updated_item,
+        }
+
+    remaining_quota, night_key = get_nightly_new_quota_remaining(cfg, now=now)
+    used_so_far = int(cfg.get("nightly_new_count", 0)) if (cfg.get("nightly_date") or "") == night_key else 0
+    created_items: List[Dict[str, Any]] = []
+    for prop in proposals:
+        if len(created_items) >= remaining_quota:
+            break
+        p_title = str(prop.get("title") or "").strip()
+        p_proj = str(prop.get("project") or "general").strip() or "general"
+        p_ctx = str(prop.get("context") or "").strip()
+        p_src = str(prop.get("source_query") or f"夜間草擬 ({draft_mode})").strip()
+        if not p_title:
+            continue
+        added = add_refining_proposal(
+            title=p_title,
+            project=p_proj,
+            context=p_ctx,
+            source_query=p_src,
+            db_path=db_path,
+        )
+        if added is not None:
+            created_items.append(added)
+
+    clear_patch["nightly_date"] = night_key
+    clear_patch["nightly_new_count"] = used_so_far + len(created_items)
+    update_auto_dispatch_config(clear_patch, db_path=db_path)
+    return {
+        "state": "draft_completed",
+        "mode": draft_mode,
+        "agent": draft_agent,
+        "created_count": len(created_items),
+        "items": created_items,
+    }
+
 def reconcile_active_auto_dispatch(
     db_path: Optional[Path | str] = None,
     live_agents: Optional[List[Dict[str, Any]]] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     cfg = get_auto_dispatch_config(db_path=db_path)
+    pending_actions = _load_json_list(settings.DATA_DIR / "pending_actions.json")
+    history_actions = _load_json_list(settings.DATA_DIR / "herdr_history.json")
+    agents = live_agents if live_agents is not None else _list_live_herdr_agents()
+
+    active_draft_agent = (cfg.get("active_draft_agent") or "").strip()
+    if active_draft_agent:
+        return _reconcile_active_nightly_draft(
+            cfg=cfg,
+            pending_actions=pending_actions,
+            history_actions=history_actions,
+            agents=agents,
+            db_path=db_path,
+            now=now,
+        )
+
     active_item_id = (cfg.get("active_item_id") or "").strip()
     active_agent = (cfg.get("active_agent") or "").strip()
     if not active_item_id:
@@ -146,11 +362,6 @@ def reconcile_active_auto_dispatch(
     if not item:
         update_auto_dispatch_config({"active_item_id": "", "active_agent": ""}, db_path=db_path)
         return {"state": "cleared_missing_item", "item_id": active_item_id}
-
-    pending_actions = _load_json_list(settings.DATA_DIR / "pending_actions.json")
-    history_actions = _load_json_list(settings.DATA_DIR / "herdr_history.json")
-    agents = live_agents if live_agents is not None else _list_live_herdr_agents()
-
     if active_agent:
         for act in pending_actions:
             if str(act.get("agent") or "").strip() == active_agent:
@@ -208,17 +419,150 @@ def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
         name=f"自動派工 · {project_name} · {canonical_title[:28]}",
         task_title=canonical_title,
     )
+def _spawn_nightly_draft_agent(track: str, prompt: str, cwd: Path, item_id: str = "") -> Dict[str, Any]:
+    from scripts.herdr_coordinator import spawn_and_dispatch
+
+    tag_suffix = item_id[:6] if item_id else track.replace("_", "-")
+    return spawn_and_dispatch(
+        cwd=str(cwd),
+        prompt=prompt,
+        label=f"draft-{tag_suffix}",
+        kind="omp",
+        name=f"夜間草擬 · {track}",
+        task_title=f"夜間唯讀規格草擬 ({track})",
+        auto_review=False,
+        max_retries=0,
+    )
+
+
+def _run_nightly_draft_cycle(
+    cfg: Dict[str, Any],
+    db_path: Optional[Path | str],
+    now: Optional[datetime],
+    quota_service: Optional[QuotaService],
+    draft_dispatcher_fn: Optional[Any],
+    reconciled: Dict[str, Any],
+) -> Dict[str, Any]:
+    if not cfg.get("nightly_draft_enabled", True):
+        return {"triggered": False, "reason": "no_ready_items_and_nightly_draft_disabled", "reconciled": reconciled}
+
+    if not is_nightly_window(cfg, now=now):
+        return {"triggered": False, "reason": "no_ready_items_outside_nightly_window", "reconciled": reconciled}
+
+    qs = quota_service or QuotaService()
+    summary = qs.get_quota_summary(force_refresh=False)
+    g_info = summary.get("gemini", {})
+    rem_5h = float((g_info.get("rolling_5h") or {}).get("remaining_pct", 0.0))
+    rem_7d = float((g_info.get("weekly_7d") or {}).get("remaining_pct", 0.0))
+    min_5h = float(cfg.get("min_5h_pct", 50.0))
+    min_7d = float(cfg.get("min_7d_pct", 50.0))
+    if rem_5h <= min_5h or rem_7d <= min_7d:
+        return {
+            "triggered": False,
+            "reason": f"nightly_quota_below_threshold:5h={rem_5h}%<={min_5h}%,7d={rem_7d}%<={min_7d}%",
+            "quota": {"5h": rem_5h, "7d": rem_7d},
+            "reconciled": reconciled,
+        }
+
+    draft_timing_cfg = dict(cfg)
+    last_auto = (cfg.get("last_auto_finish_at") or "").strip()
+    last_draft = (cfg.get("last_draft_finish_at") or "").strip()
+    if last_draft and (not last_auto or last_draft > last_auto):
+        draft_timing_cfg["last_auto_finish_at"] = last_draft
+    timing = evaluate_auto_dispatch_timing(draft_timing_cfg, now=now)
+    if not timing.get("ready"):
+        return {
+            "triggered": False,
+            "reason": f"nightly_{timing.get('reason', 'timing_not_ready')}",
+            "timing": timing,
+            "quota": {"5h": rem_5h, "7d": rem_7d},
+            "reconciled": reconciled,
+        }
+
+    pending_item = select_next_pending_draft_item(db_path=db_path)
+    existing_titles = [str(it.get("title") or "").strip() for it in list_backlog_items(status="all", limit=300, db_path=db_path) if str(it.get("title") or "").strip()]
+    workspace_projects = _list_workspace_project_names()
+    cursor = int(cfg.get("nightly_track_cursor", 0))
+
+    if pending_item is not None:
+        track = "track_a"
+        cwd = resolve_project_cwd(pending_item.get("project", "general")) or settings.BASE_DIR.resolve()
+        prompt = build_nightly_draft_prompt(
+            track="track_a",
+            item=pending_item,
+            workspace_projects=workspace_projects,
+            existing_titles=existing_titles,
+        )
+        target_item_id = str(pending_item.get("id") or "")
+    else:
+        remaining_quota, _ = get_nightly_new_quota_remaining(cfg, now=now)
+        if remaining_quota <= 0:
+            return {
+                "triggered": False,
+                "reason": "nightly_new_proposal_quota_exhausted",
+                "quota": {"5h": rem_5h, "7d": rem_7d},
+                "reconciled": reconciled,
+            }
+        track = "track_b" if (cursor % 2 == 0) else "track_c"
+        cwd = settings.BASE_DIR.resolve()
+        prompt = build_nightly_draft_prompt(
+            track=track,
+            workspace_projects=workspace_projects,
+            existing_titles=existing_titles,
+            max_new_items=min(2, remaining_quota),
+        )
+        target_item_id = ""
+
+    try:
+        if draft_dispatcher_fn is not None:
+            disp_res = draft_dispatcher_fn(track, prompt, cwd, pending_item)
+        else:
+            disp_res = _spawn_nightly_draft_agent(track, prompt, cwd, item_id=target_item_id)
+    except Exception as ex:
+        disp_res = {"success": False, "error": str(ex)}
+
+    if not isinstance(disp_res, dict) or not disp_res.get("success"):
+        err_msg = str((disp_res or {}).get("error") or (disp_res or {}).get("message") or "nightly_draft_spawn_failed")
+        return {
+            "triggered": False,
+            "reason": f"nightly_draft_failed:{err_msg}",
+            "track": track,
+            "reconciled": reconciled,
+        }
+
+    agent_name = str(disp_res.get("agent") or "").strip()
+    patch_cfg: Dict[str, Any] = {
+        "active_draft_mode": track,
+        "active_draft_item_id": target_item_id,
+        "active_draft_agent": agent_name,
+    }
+    if track in {"track_b", "track_c"}:
+        patch_cfg["nightly_track_cursor"] = cursor + 1
+    update_auto_dispatch_config(patch_cfg, db_path=db_path)
+    return {
+        "triggered": True,
+        "mode": "nightly_draft",
+        "track": track,
+        "reason": f"nightly_draft:{track}:{timing.get('reason', 'ready')}",
+        "item": pending_item,
+        "agent": agent_name,
+        "cwd": str(cwd),
+        "quota": {"5h": rem_5h, "7d": rem_7d},
+        "reconciled": reconciled,
+    }
+
 
 def run_auto_dispatch_cycle(
     db_path: Optional[Path | str] = None,
     now: Optional[datetime] = None,
     quota_service: Optional[QuotaService] = None,
     dispatcher_fn: Optional[Any] = None,
+    draft_dispatcher_fn: Optional[Any] = None,
     live_agents: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     agents = live_agents if live_agents is not None else _list_live_herdr_agents()
-    reconciled = reconcile_active_auto_dispatch(db_path=db_path, live_agents=agents)
-    if reconciled.get("state") == "running":
+    reconciled = reconcile_active_auto_dispatch(db_path=db_path, live_agents=agents, now=now)
+    if reconciled.get("state") in {"running", "draft_running"}:
         return {
             "triggered": False,
             "reason": f"active_auto_dispatch_running:{reconciled.get('agent')}",
@@ -243,12 +587,14 @@ def run_auto_dispatch_cycle(
 
     candidate = select_next_auto_dispatch_item(db_path=db_path)
     if not candidate:
-        return {
-            "triggered": False,
-            "reason": "no_ready_items",
-            "reconciled": reconciled,
-        }
-
+        return _run_nightly_draft_cycle(
+            cfg=cfg,
+            db_path=db_path,
+            now=now,
+            quota_service=quota_service,
+            draft_dispatcher_fn=draft_dispatcher_fn,
+            reconciled=reconciled,
+        )
     qs = quota_service or QuotaService()
     summary = qs.get_quota_summary(force_refresh=False)
     g_info = summary.get("gemini", {})
