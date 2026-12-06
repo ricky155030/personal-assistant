@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.11",
+          "buildVersion": "258",
+          "date": "2026-12-06T04:57:32Z",
+          "localizedDescription": "顯示 Backlog 與督工卡片建立時間",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.11/MacMiniAssistant.ipa",
+          "size": 6044929,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.10",
-          "buildVersion": "256",
-          "date": "2026-12-06T04:46:42Z",
-          "localizedDescription": "新增對話數字編號標記與長按一鍵引用前後文功能",
+          "buildVersion": "257",
+          "date": "2026-12-06T04:57:00Z",
+          "localizedDescription": "顯示 Backlog 與督工卡片建立時間",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.10/MacMiniAssistant.ipa",
-          "size": 6044925,
+          "size": 6044928,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.2/MacMiniAssistant.ipa",
           "size": 5652106,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.1",
-          "buildVersion": "241",
-          "date": "2026-12-05T02:41:41Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.1/MacMiniAssistant.ipa",
-          "size": 5648554,
           "minOSVersion": "17.0"
         }
       ]
