@@ -1360,23 +1360,18 @@ struct HandsFreeMainView: View {
 
                                     Button {
                                         haptic.impactOccurred()
-                                        quotedMessage = msg
-                                        isInputFocused = true
-                                    } label: {
-                                        Label("引用追問", systemImage: "quote.bubble")
-                                    }
-
-                                    if let tid = msg.turnId {
-                                        Button {
-                                            haptic.impactOccurred()
+                                        if let tid = msg.turnId {
                                             let prefix = "[引用對話 #\(tid)] "
                                             if !coordinator.textInput.hasPrefix(prefix) {
                                                 coordinator.textInput = prefix + coordinator.textInput
                                             }
-                                            isInputFocused = true
-                                        } label: {
-                                            Label("引用此對話", systemImage: "number.square")
+                                            quotedMessage = msg
+                                        } else {
+                                            quotedMessage = msg
                                         }
+                                        isInputFocused = true
+                                    } label: {
+                                        Label("引用追問", systemImage: "quote.bubble")
                                     }
 
                                     Button {
@@ -2155,13 +2150,23 @@ struct HandsFreeMainView: View {
                         .cornerRadius(2)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(quoted.role == .user ? "引用你的提問" : "引用助理回覆")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.cyan)
-                        Text(quoted.content.replacingOccurrences(of: "\n", with: " "))
-                            .font(.system(size: 12))
-                            .foregroundColor(Color(white: 0.78))
-                            .lineLimit(1)
+                        if let tid = quoted.turnId {
+                            Text("引用對話 #\(tid)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(.cyan)
+                            Text(quoted.content.replacingOccurrences(of: "\n", with: " "))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Color(white: 0.72))
+                                .lineLimit(1)
+                        } else {
+                            Text(quoted.role == .user ? "引用你的提問" : "引用助理回覆")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.cyan)
+                            Text(quoted.content.replacingOccurrences(of: "\n", with: " "))
+                                .font(.system(size: 12))
+                                .foregroundColor(Color(white: 0.78))
+                                .lineLimit(1)
+                        }
                     }
 
                     Spacer()
@@ -2534,13 +2539,20 @@ struct HandsFreeMainView: View {
                             haptic.impactOccurred()
                             isInputFocused = false
                             if let quoted = quotedMessage {
-                                let snippet = quoted.content
-                                    .replacingOccurrences(of: "\n", with: " ")
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                let truncated = snippet.count > 160 ? String(snippet.prefix(160)) + "..." : snippet
-                                let roleLabel = quoted.role == .user ? "我先前提問" : "助理先前回覆"
                                 let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                coordinator.textInput = "【引用\(roleLabel)：『\(truncated)』】\n\(userText)"
+                                if let tid = quoted.turnId {
+                                    let tag = "[引用對話 #\(tid)]"
+                                    if !userText.contains(tag) {
+                                        coordinator.textInput = userText.isEmpty ? tag : "\(tag) \(userText)"
+                                    }
+                                } else {
+                                    let snippet = quoted.content
+                                        .replacingOccurrences(of: "\n", with: " ")
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let truncated = snippet.count > 160 ? String(snippet.prefix(160)) + "..." : snippet
+                                    let roleLabel = quoted.role == .user ? "我先前提問" : "助理先前回覆"
+                                    coordinator.textInput = "【引用\(roleLabel)：『\(truncated)』】\n\(userText)"
+                                }
                                 quotedMessage = nil
                             }
                             if let backlogItem = discussingBacklogItem {
@@ -3563,7 +3575,9 @@ struct GeminiMessageRow: View {
                                         .font(.system(size: 10.5, weight: .semibold))
                                     Text(reportBadgeLabel)
                                         .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
                                 }
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundColor(reportBadgeForeground)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -3572,7 +3586,6 @@ struct GeminiMessageRow: View {
                                     Capsule().stroke(reportBadgeStroke, lineWidth: 0.8)
                                 )
                                 .clipShape(Capsule())
-
                                 Text(backgroundReportTitle)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundColor(.white.opacity(0.92))
