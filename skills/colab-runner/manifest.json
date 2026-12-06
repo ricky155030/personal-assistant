@@ -1,0 +1,32 @@
+{
+  "name": "colab-runner",
+  "title": "Colab GPU 彈性雲端執行器",
+  "category": "compute",
+  "description": "讓助理依當下需求動態撰寫 Python 腳本，透過 Google Colab L4/T4/A100 背景執行影像處理、人像精修、去背放大或長影音作業，完畢強制關機並將成品圖與對照頁直接回傳至助理 App。",
+  "required": false,
+  "default": false,
+  "prerequisites": {
+    "binaries": [
+      {
+        "cmd": "colab",
+        "install_hint": "請先執行 uv tool install google-colab-cli 並完成 Google OAuth 或 gcloud ADC 授權。"
+      }
+    ]
+  },
+  "config": [
+    {
+      "key": "COLAB_DEFAULT_GPUS",
+      "label": "預設 Colab GPU 嘗試順序 (逗號分隔)",
+      "default": "L4,T4",
+      "required": false,
+      "hint": "預設先嘗試 L4，若後端 503 滿載會自動降級為 T4。"
+    },
+    {
+      "key": "COLAB_JOB_TIMEOUT_SEC",
+      "label": "單次任務最長執行秒數",
+      "default": "1200",
+      "required": false,
+      "hint": "超時將強制中斷並執行 colab stop 避免過度耗點。"
+    }
+  ]
+}
