@@ -425,7 +425,7 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
         prep = _run_colab(
             colab_bin,
             auth_flags,
-            ["exec", "-s", session_name],
+            ["exec", "-s", session_name, "--timeout", "60"],
             input_text=(
                 "import os, shutil\n"
                 "shutil.rmtree('/content/input', ignore_errors=True)\n"
@@ -434,7 +434,7 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
                 "os.makedirs('/content/output', exist_ok=True)\n"
                 "print('DIRS_READY')\n"
             ),
-            timeout=60,
+            timeout=90,
             runner=runner,
         )
         if prep.returncode != 0:
@@ -502,14 +502,14 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
         exec_proc = _run_colab(
             colab_bin,
             auth_flags,
-            ["exec", "-s", session_name],
+            ["exec", "-s", session_name, "--timeout", str(timeout_sec)],
             input_text=(
                 "import subprocess, sys\n"
                 "proc = subprocess.run([sys.executable, '/content/job.py'], check=False)\n"
                 "if proc.returncode != 0:\n"
                 "    raise SystemExit(proc.returncode)\n"
             ),
-            timeout=timeout_sec,
+            timeout=timeout_sec + 30,
             runner=runner,
         )
         logs_chunks.append((exec_proc.stdout or "") + "\n" + (exec_proc.stderr or ""))
@@ -522,14 +522,14 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
         list_proc = _run_colab(
             colab_bin,
             auth_flags,
-            ["exec", "-s", session_name],
+            ["exec", "-s", session_name, "--timeout", "60"],
             input_text=(
                 "import json, pathlib\n"
                 "out_dir = pathlib.Path('/content/output')\n"
                 "files = sorted(str(p.relative_to(out_dir)) for p in out_dir.rglob('*') if p.is_file())\n"
                 "print('__COLAB_OUTPUTS__:' + json.dumps(files))\n"
             ),
-            timeout=60,
+            timeout=90,
             runner=runner,
         )
         list_stdout = list_proc.stdout or ""

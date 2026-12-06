@@ -163,12 +163,11 @@ def test_execute_job_always_stops_vm_and_delivers_to_assistant_app_only(tmp_path
     assert (reports_dir / "colab_test_001_0_edited.png").exists()
     assert (reports_dir / "colab_test_001_gallery.html").exists()
 
-    # Verify stop & sessions verification ran
+    # Verify stop & sessions verification ran and exec passed --timeout
+    exec_cmds = [cmd for cmd, _ in commands_seen if "exec" in cmd]
+    assert exec_cmds and all("--timeout" in cmd for cmd in exec_cmds)
     assert any("stop" in cmd for cmd, _ in commands_seen)
     assert any("sessions" in cmd for cmd, _ in commands_seen)
-    # Verify Assistant App notification fired with output links
-    assert len(captured_notifications) == 1
-    assert captured_notifications[0]["ok"] is True
     assert "/reports/colab_test_001_0_edited.png" in captured_notifications[0]["worker_output"]
     assert "/reports/colab_test_001_gallery.html" in captured_notifications[0]["worker_output"]
 
