@@ -333,9 +333,9 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         set { serverTurnId = newValue }
     }
     public var isUnread: Bool = false
+    public var isSystemNotice: Bool = false
     public var systemNoticeIcon: String? = nil
     public var isSystemNoticeLoading: Bool = false
-
     public var isBackgroundReport: Bool {
         source == "background_report"
     }
