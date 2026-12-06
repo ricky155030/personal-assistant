@@ -41,6 +41,7 @@
      `📝 秘書備忘：已將 [...] 收錄至 memory/...。若不需要請直接告知撤回。`
      主人若告知「這不用記」或要求撤回，必須立刻從對應模組移除並重新同步 `MEMORY.md`。
    - **情節記憶檢索 (`scripts/history_search.py`)**：對話全紀錄存於 SQLite (`data/history.db`, FTS5)。當主人提及過往對話/決策（「之前」「上次」「為什麼又出現」）且 `MEMORY.md` 未收錄，或排查既有服務/工具報錯卡關時，**按需先用兩段式檢索回查**（`python3 scripts/history_search.py --q "關鍵字" --limit 8` 取得 `#id` 摘要，再以 `--around <id> --context 2` 回讀完整前後文）；禁止直接全文掃描 `data/history.jsonl`。
+   - **對話編號引用展開 (`[引用對話 #<id>]`)**：當主人訊息包含 `[引用對話 #<id>]` 標籤時，必須優先執行 `python3 scripts/history_search.py --around <id> --context 2` 取得該輪完整前後文後再行作答。
 2. **專屬技能與排程管理**：
    - 優先調用 `.agents/skills/` 內之專屬技能。所有日程、會議、待辦與提醒一律寫入 Google Calendar「**待辦事項**」行事曆。
    - 生成報告網址一律使用 Tailscale DNS（`http://<your-device-domain>.ts.net:8899/reports/<檔名>.html`），嚴禁使用 `localhost` 或 `127.0.0.1`。

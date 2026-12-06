@@ -526,16 +526,16 @@ public final class MacMiniAPIClient {
                             if let metaObj = json["metadata"] as? [String: Any],
                                let metaData = try? JSONSerialization.data(withJSONObject: metaObj) {
                                 parsedMeta = try? JSONDecoder().decode(TurnMetadata.self, from: metaData)
-                            }
+                            let turnId = (json["turn_id"] as? NSNumber)?.intValue
                             continuation.yield(.done(
                                 fullReply: fullReply,
                                 latency: latency,
                                 thinkingLevel: thinkingLevel,
                                 reportUrl: reportUrl,
                                 quickReplies: quickReplies,
-                                metadata: parsedMeta
+                                metadata: parsedMeta,
+                                turnId: turnId
                             ))
-
                         case "error":
                             let errMsg = json["error"] as? String ?? "未知錯誤"
                             continuation.yield(.error(message: errMsg))
@@ -555,9 +555,9 @@ public final class MacMiniAPIClient {
 
     public struct RemoteHistoryItem: Codable {
         public let id: Int?
+        public let turn_id: Int?
+        public var resolvedTurnId: Int? { turn_id ?? id }
         public let timestamp: String
-        public let query: String
-        public let reply: String
         public let is_unread: Bool?
         public let source: String?
         public let metadata: TurnMetadata?

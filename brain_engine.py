@@ -552,16 +552,17 @@ class BrainRouter:
                 try:
                     saved_images = memory_manager.save_compressed_history_images(media)
                     actions = turn_result.get("actions") or [f"engine:{eng.engine_id}"]
-                    memory_manager.log_interaction(
+                    logged_turn_id = memory_manager.log_interaction(
                         raw_clean_query or query,
                         clean_reply,
                         actions,
                         images=saved_images,
                         metadata=meta or None,
                     )
+                    if isinstance(logged_turn_id, int):
+                        turn_result["turn_id"] = logged_turn_id
                 except Exception as log_ex:
                     print(f"[BrainRouter] ⚠️ 寫入對話紀錄失敗: {log_ex}")
-
         if not (isinstance(turn_result, dict) and (turn_result.get("cancelled") or turn_result.get("status") == "TIMEOUT")):
             self._maybe_schedule_auto_compact(eng)
         return turn_result

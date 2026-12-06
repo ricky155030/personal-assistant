@@ -1256,17 +1256,18 @@ class AgyBrainPool:
                 turn_result["metadata"] = metadata
                 actions_str = f"singleton_agy_acp ({chosen_level}) (ttft: {ttft:.2f}s, total: {tot:.2f}s)"
                 saved_images = memory_manager.save_compressed_history_images(media)
-                memory_manager.log_interaction(
+                logged_turn_id = memory_manager.log_interaction(
                     clean_query_for_history(query),
                     clean_reply_text or turn_result.get("clean_reply", ""),
                     [actions_str],
                     metadata=metadata,
                     images=saved_images,
                 )
+                if isinstance(logged_turn_id, int):
+                    turn_result["turn_id"] = logged_turn_id
                 logged = True
             if not logged:
                 print(f"[AgyBrainPool] 🛑 統一大腦本次 Turn 已被使用者中途取消且無文字產出 (耗時: {turn_result.get('total_latency', 0):.2f}s)")
-
         return turn_result
 
     def send_query(

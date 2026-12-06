@@ -328,7 +328,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
     public var metadata: TurnMetadata?
     public var source: String?
     public var serverTurnId: Int?
-    public var isUnread: Bool
+    public var turnId: Int? {
+        get { serverTurnId }
+        set { serverTurnId = newValue }
+    }
     public var isSystemNotice: Bool = false
     public var systemNoticeIcon: String? = nil
     public var isSystemNoticeLoading: Bool = false
@@ -458,8 +461,7 @@ public enum SSEEvent {
     case textDelta(delta: String)
     case ttsSentence(sentence: String)
     case audioChunk(seq: Int, sentence: String, audioData: Data)
-    case done(fullReply: String, latency: Double, thinkingLevel: String, reportUrl: String, quickReplies: [String], metadata: TurnMetadata?)
-    case error(message: String)
+    case done(fullReply: String, latency: Double, thinkingLevel: String, reportUrl: String, quickReplies: [String], metadata: TurnMetadata?, turnId: Int?)
 }
 
 public struct GatewayQuotaItem: Codable, Equatable, Identifiable {

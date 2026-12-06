@@ -1366,6 +1366,19 @@ struct HandsFreeMainView: View {
                                         Label("引用追問", systemImage: "quote.bubble")
                                     }
 
+                                    if let tid = msg.turnId {
+                                        Button {
+                                            haptic.impactOccurred()
+                                            let prefix = "[引用對話 #\(tid)] "
+                                            if !coordinator.textInput.hasPrefix(prefix) {
+                                                coordinator.textInput = prefix + coordinator.textInput
+                                            }
+                                            isInputFocused = true
+                                        } label: {
+                                            Label("引用此對話", systemImage: "number.square")
+                                        }
+                                    }
+
                                     Button {
                                         haptic.impactOccurred()
                                         quotedMessage = nil
@@ -3514,11 +3527,17 @@ struct GeminiMessageRow: View {
                         )
                         .textSelection(.enabled)
 
-                    Text(bubbleTimestampText)
-                        .font(.caption2)
-                        .foregroundColor(Color(white: 0.48))
-                        .padding(.trailing, 4)
-                }
+                    HStack(spacing: 5) {
+                        if let tid = message.turnId {
+                            Text("#\(tid)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(Color(white: 0.44))
+                        }
+                        Text(bubbleTimestampText)
+                            .font(.caption2)
+                            .foregroundColor(Color(white: 0.48))
+                    }
+                    .padding(.trailing, 4)
             }
             .fullScreenCover(item: $previewPhoto) { item in
                 FullScreenPhotoViewer(photos: item.photos, initialIndex: item.initialIndex)
@@ -3612,11 +3631,15 @@ struct GeminiMessageRow: View {
                                     .frame(width: 6, height: 6)
                                     .shadow(color: .cyan.opacity(0.8), radius: 3)
                             }
+                            if let tid = message.turnId {
+                                Text("#\(tid)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(Color(white: 0.44))
+                            }
                             Text(bubbleTimestampText)
                                 .font(.caption2)
                                 .foregroundColor(message.isUnread ? .cyan.opacity(0.9) : Color(white: 0.48))
                         }
-                    }
 
                     // 語音朗讀 / 停止按鈕（自由選字已收斂至長按選單，維持標題列乾淨單行）
                     if !message.content.isEmpty {

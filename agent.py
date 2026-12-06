@@ -35,7 +35,7 @@ def build_ios_voice_query(query: str) -> str:
     )
 
 class PersonalAgent:
-    def _log_fast(self, query: str, reply: str) -> None:
+    def _log_fast(self, query: str, reply: str) -> Optional[int]:
         try:
             from memory_manager import memory_manager as _mm
             from widget_html_utils import extract_rich_blocks as _extract
@@ -45,15 +45,14 @@ class PersonalAgent:
                 _meta["widget_html"] = _widget
             if _image_urls:
                 _meta["image_urls"] = _image_urls
-            _mm.log_interaction(
+            return _mm.log_interaction(
                 query,
                 (_stripped or "").strip() or reply,
                 actions=["engine: fast-path"],
                 metadata=_meta,
             )
         except Exception:
-            pass
-
+            return None
     def process(self, query: str, client: str = "apple-watch", media: Optional[List[dict]] = None, level: Optional[str] = None) -> Tuple[str, List[str]]:
         """直通處理查詢：優先經由 Fast-Path，未命中或有圖片則直通常駐 agy 代理"""
         if not media:
@@ -81,10 +80,12 @@ class PersonalAgent:
         if not media:
             fast_reply = try_fast_intent(query)
             if fast_reply:
-                self._log_fast(query, fast_reply)
+                fast_turn_id = self._log_fast(query, fast_reply)
                 yield ("text", fast_reply)
-                return {"status": "SUCCESS", "mode": "fast-path", "clean_reply": fast_reply}
-        
+                res = {"status": "SUCCESS", "mode": "fast-path", "clean_reply": fast_reply}
+                if fast_turn_id is not None:
+                    res["turn_id"] = fast_turn_id
+                return res
         if client == "homepod":
             formatted_query = f"[來源管道: HomePod 音箱] {query}"
         elif client == "apple-watch":

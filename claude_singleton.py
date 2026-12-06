@@ -760,12 +760,13 @@ class ClaudeBrainPool:
         ttft = turn_result.get("time_to_first_token", 0)
         tot = turn_result.get("total_latency", 0)
         actions_str = f"singleton_claude ({chosen_level}) (ttft: {ttft:.2f}s, total: {tot:.2f}s)"
-        memory_manager.log_interaction(
+        logged_turn_id = memory_manager.log_interaction(
             query,
             turn_result.get("clean_reply", ""),
             [actions_str]
         )
-
+        if isinstance(logged_turn_id, int):
+            turn_result["turn_id"] = logged_turn_id
         return turn_result
 
     def send_query(

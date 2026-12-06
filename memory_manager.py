@@ -272,10 +272,10 @@ class MemoryManager:
         actions: List[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         images: Optional[List[str]] = None,
-    ):
-        """記錄每筆語音對話紀錄與執行的動作及花費 Metadata"""
+    ) -> int:
+        """記錄每筆語音對話紀錄與執行的動作及花費 Metadata，並回傳 SQLite turns.id"""
         from history_store import get_history_store
-        get_history_store().append_turn(
+        turn_id = get_history_store().append_turn(
             query=query,
             reply=reply,
             actions=actions or [],
@@ -288,7 +288,7 @@ class MemoryManager:
                 register_artifacts_from_reply(reply, user_query=query)
             except Exception:
                 pass
-
+        return turn_id
     def _log_audit(self, event_type: str, data: Dict[str, Any]):
         audit_file = settings.DATA_DIR / "audit.jsonl"
         entry = {

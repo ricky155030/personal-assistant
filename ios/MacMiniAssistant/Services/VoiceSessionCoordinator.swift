@@ -1282,9 +1282,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     attachedImageData: oldUser?.attachedImageData ?? imgList?.first,
                     attachedImagesData: imgList,
                     attachedFileNames: finalFileNames,
-                    serverTurnId: item.id,
+                    serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
-                )
                 addedUserId = uMsg.id
                 rebuilt.append(uMsg)
             }
@@ -1305,18 +1304,16 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     reportUrl: oldAst?.reportUrl,
                     metadata: item.metadata ?? oldAst?.metadata,
                     source: item.source ?? oldAst?.source,
-                    serverTurnId: item.id,
+                    serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
-                )
                 rebuilt.append(aMsg)
                 if itemIsUnread {
                     detectedUnreadCount += 1
                     if detectedFirstUnreadId == nil {
                         detectedFirstUnreadId = addedUserId ?? aMsg.id
                     }
-                    if let tid = item.id {
+                    if let tid = item.resolvedTurnId {
                         maxUnreadId = max(maxUnreadId ?? tid, tid)
-                    }
                 }
             }
 
@@ -1557,9 +1554,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     status: .completed,
                     attachedImageData: fetched.first,
                     attachedImagesData: fetched.isEmpty ? nil : fetched,
-                    serverTurnId: item.id,
+                    serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
-                )
                 addedUserId = uMsg.id
                 messages.append(uMsg)
                 changed = true
@@ -1572,9 +1568,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     status: .completed,
                     metadata: item.metadata,
                     source: item.source,
-                    serverTurnId: item.id,
+                    serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
-                )
                 messages.append(aMsg)
                 changed = true
                 if itemIsUnread {
@@ -1582,9 +1577,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     if newlyDetectedFirstId == nil {
                         newlyDetectedFirstId = addedUserId ?? aMsg.id
                     }
-                    if let tid = item.id {
+                    if let tid = item.resolvedTurnId {
                         newlyDetectedMaxId = max(newlyDetectedMaxId ?? tid, tid)
-                    }
                 }
             }
 
@@ -2078,7 +2072,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 self.speechPlayer.enqueueAudioChunk(seq: seq, sentence: sentence, audioData: audioData)
             }
 
-        case .done(let fullReply, _, _, let reportUrl, let quickReplies, let metadata):
+        case .done(let fullReply, _, _, let reportUrl, let quickReplies, let metadata, let turnId):
             self.currentToolStatus = nil
             self.stopThinkingPulseTask()
             if let idx = self.messages.firstIndex(where: { $0.id == assistantMessageId }) {
@@ -2088,8 +2082,13 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 self.messages[idx].reportUrl = reportUrl.isEmpty ? nil : reportUrl
                 self.messages[idx].quickReplies = quickReplies
                 self.messages[idx].metadata = metadata
+                if let tid = turnId {
+                    self.messages[idx].turnId = tid
+                    if idx > 0, self.messages[idx - 1].role == .user, self.messages[idx - 1].turnId == nil {
+                        self.messages[idx - 1].turnId = tid
+                    }
+                }
             }
-            self.syncCurrentSessionToHistory()
             self.refreshQuotaStatus(force: false)
             if speakThisTurn {
                 self.speechPlayer.markGenerationFinished()

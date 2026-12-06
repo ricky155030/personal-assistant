@@ -205,3 +205,31 @@ def test_incremental_merge_leftover_jsonl_into_existing_db(tmp_path):
     assert len(list(tmp_path.glob("history.jsonl.migrated*.bak"))) == 2
     hits = s2.search("第二筆")
     assert len(hits) == 1 and hits[0]["reply"] == "回覆二"
+
+
+def test_log_interaction_and_api_history_expose_turn_id(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main as app_main
+    from config import settings
+    from memory_manager import MemoryManager
+
+    db_path = tmp_path / "api_turn_id.db"
+    jsonl_path = tmp_path / "api_turn_id.jsonl"
+    monkeypatch.setattr(settings, "HISTORY_LOG_PATH", jsonl_path)
+    monkeypatch.setattr(settings, "HISTORY_DB_PATH", db_path, raising=False)
+    monkeypatch.setattr(settings, "API_KEY", "test-secret-key")
+    mm = MemoryManager()
+    tid1 = mm.log_interaction("[來源管道: iOS 隨身語音對話 App] 第一輪測試", "第一輪回覆", actions=["client: ios-voice"])
+    tid2 = mm.log_interaction("[來源管道: iOS 隨身語音對話 App] 第二輪測試", "第二輪回覆", actions=["client: ios-voice"])
+    assert isinstance(tid1, int) and tid1 == 1
+    assert isinstance(tid2, int) and tid2 == 2
+
+    client = TestClient(app_main.app)
+    resp = client.get("/api/history?limit=10", headers={"X-Agent-Key": "test-secret-key"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["history"]) == 2
+    assert data["history"][0]["id"] == 1
+    assert data["history"][0]["turn_id"] == 1
+    assert data["history"][1]["id"] == 2
+    assert data["history"][1]["turn_id"] == 2
