@@ -1119,7 +1119,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         return title
     }
     public var formattedTimestamp: String {
-        let raw = updatedAt.isEmpty ? createdAt : updatedAt
+        let raw = createdAt.isEmpty ? updatedAt : createdAt
         guard !raw.isEmpty else { return "" }
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

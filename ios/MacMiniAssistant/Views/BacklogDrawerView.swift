@@ -260,7 +260,7 @@ struct BacklogDrawerView: View {
                         .accessibilityLabel(item.pinned ? "取消置頂優先" : "設為置頂優先")
                     }
 
-                    Text(formattedTime(item.updatedAt.isEmpty ? item.createdAt : item.updatedAt))
+                    Text(formattedTime(item.createdAt.isEmpty ? item.updatedAt : item.createdAt))
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
 
