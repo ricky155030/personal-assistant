@@ -16,7 +16,8 @@ description: 通用 Google Colab GPU/TPU 雲端執行技能；AI 依主人當下
 ## 核心黃金守則（嚴格遵守）
 
 1. **禁止直接手動操作 `colab new` / `colab run`**：
-   - 一律透過 `colab_tool.py submit` 派送，因為 Worker 內建 **預設 `A100,T4` 30 分鐘（1800 秒）高負載輪詢重試**、**單次執行超時保護**、**`try...finally` 強制 `colab stop` 關機驗收**，以及 **`on_fail_cmd` 殘留清理**，絕對不會漏關燒乾點數。
+   - 一律透過 `colab_tool.py submit` 派送，因為 Worker 內建 **預設 `A100,L4` 嚴格算力鎖定（`strict_gpu=True`）與 30 分鐘（1800 秒）高負載輪詢重試**——若 Colab CLI 靜默配發非指定顯卡（如指定 `A100,L4` 卻配發 `T4`），Worker 會自動驗證實際顯卡型號並立即 `force_stop_session` 拒絕降級 VM 繼續重試，絕不靜默降級執行（除非明確指定 `--gpus T4` 或 `--allow-downgrade`）。
+   - 內建 **單次執行超時保護**、**完整 Python Traceback 堆疊與終端輸出擷取**（同時寫入 `status['error']`、App 通知摘要與展開至 16,000 字元的 `gallery.html` 日誌區）、**`try...finally` 強制 `colab stop` 關機驗收**，以及 **`on_fail_cmd` 殘留清理**，絕對不會漏關燒乾點數。
    - 依主人需求寫好 `job.py` ➔ 執行 `colab_tool.py submit`（< 1 秒返回 `job_id` 與 `task_id`）➔ 立即回覆主人「已送往 Colab GPU 背景處理，完成後會直接推播並送上成品到助理 App」，立刻結束當前 turn。
 3. **只回傳給「助理 App」，絕不透過 Telegram 推播**：
    - `colab_worker.py` 完成後會自動產出結果圖與 Before/After 對照 HTML 並寫入 `/api/internal/brain-event`（同時自動登記進 App「產物櫃」與發送 iOS 未讀提醒）。
@@ -41,11 +42,11 @@ description: 通用 Google Colab GPU/TPU 雲端執行技能；AI 依主人當下
    - **路線 A — 瘦臉 / 美白 / 五官不變形精修（要求「不動長相」首選）**：
      - **不要用擴散模型重繪整張臉**（容易改變五官神韻）！
      - 用 `mediapipe` / `insightface` + `opencv-python-headless` 偵測指定人臉座標（依主大腦判斷的左/右或男女目標定位）做物理網格液化瘦臉（MLS），再用皮膚遮罩在 LAB 色彩空間柔和提亮 L 通道＋微調色溫，**100% 保留原臉像素與本人特徵**。
-     - 建議：`--gpus T4,L4` `--pip "opencv-python-headless mediapipe numpy pillow"`。
+     - 建議：`--gpus L4`（或 `--gpus L4,T4`） `--pip "opencv-python-headless mediapipe numpy pillow"`。
    - **路線 B — 頭髮增量 / 髮際線補強 / 局部無中生有**：
      - 用 `jonathandinu/face-parsing`（**務必使用 `SegformerImageProcessor.from_pretrained(...)`，不可用 `AutoImageProcessor`**）精準切出頭髮＋頭頂擴張遮罩並嚴格鎖死眉毛、眼睛、鼻嘴與脖子（保護遮罩建議 `MaxFilter(size=23)`）。
      - 用免 Token 的 `diffusers/stable-diffusion-xl-1.0-inpainting-0.1`（`torch.float16` + `enable_model_cpu_offload()`，`strength` 建議 `0.48~0.58`）局部生成後，只將羽化頭髮區貼回原始高解析度照片。
-     - 建議：`--gpus L4,T4` `--pip "diffusers transformers accelerate safetensors pillow"`。
+     - 建議：`--gpus A100,L4` `--pip "diffusers transformers accelerate safetensors pillow"`。
    - **路線 C — 自由中文語意改圖（指定多人中某一位換衣／去路人／換場景／拿掉物品）**：
      - 使用開放權重 `Qwen/Qwen-Image-Edit-2511`（`QwenImageEditPlusPipeline`，搭配 `enable_model_cpu_offload()` 與 `vae.enable_tiling()`，`true_cfg_scale=4.0`，`negative_prompt=" "`）。
      - 因 20B 模型較重，建議：`--gpus A100,L4` `--timeout-sec 1800` `--pip "git+https://github.com/huggingface/diffusers.git transformers accelerate"`。
@@ -57,7 +58,7 @@ description: 通用 Google Colab GPU/TPU 雲端執行技能；AI 依主人當下
      --title "女方瘦臉與自然提亮" \
      --prompt "一男一女合照，將右側女生臉微修小不動長相、膚色自然提亮" \
      --input "/abs/path/to/photo.jpg" \
-     --gpus "L4,T4" \
+     --gpus "A100,L4" \
      --pip "opencv-python-headless pillow numpy" \
      --script-stdin <<'EOF'
    # 你的 Python 腳本：讀 /content/input/... -> 輸出到 /content/output/...

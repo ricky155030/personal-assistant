@@ -17,9 +17,9 @@
     {
       "key": "COLAB_DEFAULT_GPUS",
       "label": "預設 Colab GPU 嘗試順序 (逗號分隔)",
-      "default": "L4,T4",
+      "default": "A100,L4",
       "required": false,
-      "hint": "預設先嘗試 L4，若後端 503 滿載會自動降級為 T4。"
+      "hint": "預設嚴格鎖定 A100 或 L4（禁止靜默降級為 T4）；除非明確包含 T4 否則配發降級顯卡會立即關閉重試。"
     },
     {
       "key": "COLAB_JOB_TIMEOUT_SEC",

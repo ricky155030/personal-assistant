@@ -78,8 +78,9 @@ def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
     staged_script = job_dir / "job.py"
     staged_script.write_text(script_code, encoding="utf-8")
 
-    default_gpus = os.getenv("COLAB_DEFAULT_GPUS", "A100,T4")
-    gpus = _parse_list_arg([args.gpus] if args.gpus else [default_gpus]) or ["A100", "T4"]
+    default_gpus = os.getenv("COLAB_DEFAULT_GPUS", "A100,L4")
+    gpus = [g.upper() for g in (_parse_list_arg([args.gpus] if args.gpus else [default_gpus]) or ["A100", "L4"])]
+    strict_gpu = not bool(getattr(args, "allow_downgrade", False))
     pip_packages = _parse_list_arg(args.pip)
     default_timeout = int(os.getenv("COLAB_JOB_TIMEOUT_SEC", "1200") or "1200")
     timeout_sec = max(60, min(5400, int(args.timeout_sec or default_timeout)))
@@ -96,6 +97,7 @@ def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
         "inputs": resolved_inputs,
         "pip_packages": pip_packages,
         "gpus": gpus,
+        "strict_gpu": strict_gpu,
         "timeout_sec": timeout_sec,
         "provision_wait_sec": provision_wait_sec,
         "auth": args.auth,
@@ -129,6 +131,7 @@ def cmd_submit(args: argparse.Namespace) -> Dict[str, Any]:
         "session_name": session_name,
         "title": title,
         "gpus": gpus,
+        "strict_gpu": strict_gpu,
         "provision_wait_sec": provision_wait_sec,
         "inputs": resolved_inputs,
         "job_file": str(job_file),
@@ -205,7 +208,8 @@ def main() -> int:
     p_sub.add_argument("--script-stdin", action="store_true", help="從 stdin 讀取 Python 腳本內容")
     p_sub.add_argument("--input", action="append", help="需上傳至 /content/input/ 的本機檔案（可多次指定）")
     p_sub.add_argument("--pip", action="append", help="需預先於 Colab 安裝的 Python 套件（空白或逗號分隔）")
-    p_sub.add_argument("--gpus", default="", help="GPU 嘗試順序（預設 A100,T4），例如 A100,T4")
+    p_sub.add_argument("--gpus", default="", help="GPU 嘗試順序（預設 A100,L4；嚴格鎖定不降級），例如 A100,L4")
+    p_sub.add_argument("--allow-downgrade", action="store_true", help="允許 Colab 靜默降級至候選清單外的顯卡（預設嚴格禁止）")
     p_sub.add_argument("--timeout-sec", type=int, default=0, help="遠端腳本執行超時秒數（預設 1200）")
     p_sub.add_argument("--provision-wait-sec", type=int, default=None, help="雲端高負載配發 GPU 最大輪詢等待秒數（預設 1800 = 30 分鐘）")
     p_sub.add_argument("--auth", default="auto", choices=["auto", "oauth2", "adc"])

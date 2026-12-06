@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Colab Runner detached worker.
 
-Executes an AI-authored Python script on a Colab GPU runtime with:
-1. GPU fallback allocation (e.g. L4 -> T4 on 503 capacity errors)
+1. Strict GPU lock & anti-downgrade verification (default A100 -> L4, rejecting silent T4 downgrades)
 2. Explicit input/output staging (/content/input -> /content/output)
-3. Strict timeout + try/finally + SIGTERM-safe forced `colab stop` cleanup
+3. Strict timeout + try/finally + SIGTERM-safe forced `colab stop` cleanup + full Python traceback capture
 4. Assistant-App-only delivery via /reports/ + /api/internal/brain-event (never Telegram)
 """
 
@@ -34,11 +33,17 @@ if str(BASE_DIR) not in sys.path:
 from config import settings  # noqa: E402
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+DEFAULT_GPU_CANDIDATES = ["A100", "L4"]
 DEFAULT_PROVISION_TIMEOUT_SEC = 55
 DEFAULT_PROVISION_WAIT_SEC = 1800
 DEFAULT_PROVISION_RETRY_INTERVAL_SEC = 15.0
 DEFAULT_STOP_TIMEOUT_SEC = 45
+GALLERY_LOG_MAX_CHARS = 16000
 ADC_CRED_PATH = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+_KNOWN_GPU_PATTERN = re.compile(
+    r"\b(?:NVIDIA\s+|Tesla\s+)?(A100|H100|L4|T4|V100|P100|K80|TPU)(?:-[A-Za-z0-9-]+)?\b",
+    re.IGNORECASE,
+)
 
 
 class ColabWorkerInterrupted(RuntimeError):
@@ -144,22 +149,100 @@ def force_stop_session(
         return True, f"stop_sent (verify skipped: {ex})"
 
 
+def detect_gpu_model(text: str) -> Optional[str]:
+    """Extract canonical accelerator model (e.g. A100, L4, T4) from Colab CLI or nvidia-smi output."""
+    if not text:
+        return None
+    for line in text.splitlines():
+        if any(k in line.lower() for k in ("allocat", "gpu", "accelerator", "nvidia", "tesla", "tpu", "assigned")):
+            m = _KNOWN_GPU_PATTERN.search(line)
+            if m:
+                return m.group(1).upper()
+    m = _KNOWN_GPU_PATTERN.search(text)
+    return m.group(1).upper() if m else None
+
+
+def _verify_allocated_gpu(
+    colab_bin: str,
+    auth_flags: Sequence[str],
+    session_name: str,
+    requested_gpu: str,
+    new_output: str,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> Optional[str]:
+    """Verify the actual GPU allocated to `session_name` via CLI output, `sessions`, or `nvidia-smi`."""
+    detected = detect_gpu_model(new_output)
+    if detected:
+        return detected
+    if requested_gpu == "CPU":
+        return "CPU"
+
+    try:
+        sess_proc = _run_colab(
+            colab_bin,
+            auth_flags,
+            ["sessions"],
+            timeout=20,
+            input_text="",
+            runner=runner,
+        )
+        sess_out = (sess_proc.stdout or "") + "\n" + (sess_proc.stderr or "")
+        for line in sess_out.splitlines():
+            if session_name in line:
+                line_gpu = detect_gpu_model(line)
+                if line_gpu:
+                    return line_gpu
+    except Exception:
+        pass
+
+    try:
+        probe_proc = _run_colab(
+            colab_bin,
+            auth_flags,
+            ["exec", "-s", session_name, "--timeout", "30"],
+            input_text=(
+                "import subprocess\n"
+                "r = subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], "
+                "capture_output=True, text=True, check=False)\n"
+                "print('__COLAB_GPU_PROBE__:' + (r.stdout or r.stderr or '').strip())\n"
+            ),
+            timeout=40,
+            runner=runner,
+        )
+        probe_out = (probe_proc.stdout or "") + "\n" + (probe_proc.stderr or "")
+        m = re.search(r"__COLAB_GPU_PROBE__:(.+)", probe_out)
+        if m:
+            return detect_gpu_model(m.group(1))
+        return detect_gpu_model(probe_out)
+    except Exception:
+        return None
+
+
 def provision_session_with_fallback(
     colab_bin: str,
     auth_flags: Sequence[str],
     session_name: str,
     gpu_candidates: Sequence[str],
     *,
+    strict_gpu: bool = True,
     provision_timeout_sec: int = DEFAULT_PROVISION_TIMEOUT_SEC,
     provision_wait_sec: int = DEFAULT_PROVISION_WAIT_SEC,
     retry_interval_sec: float = DEFAULT_PROVISION_RETRY_INTERVAL_SEC,
     status_callback: Optional[Callable[[str, int], None]] = None,
+    stats_out: Optional[Dict[str, Any]] = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> str:
-    """Poll `colab new` across GPU candidates (e.g. A100 -> T4) for up to `provision_wait_sec` under high load."""
+    """Poll `colab new` across GPU candidates (default A100 -> L4) and reject silent downgrades."""
     normalized_gpus = [g.strip().upper() for g in gpu_candidates if (g or "").strip()]
     if not normalized_gpus:
         raise ValueError("未指定任何可用 GPU 規格")
+
+    allowed_gpus = set(normalized_gpus)
+    rejected_downgrades = 0
+    rejected_details: List[str] = []
+    if stats_out is not None:
+        stats_out["rejected_downgrades"] = 0
+        stats_out["rejected_details"] = rejected_details
 
     deadline = time.monotonic() + max(0, int(provision_wait_sec))
     last_attempts: List[str] = []
@@ -185,12 +268,33 @@ def provision_session_with_fallback(
                     runner=runner,
                 )
                 if proc.returncode == 0:
-                    return gpu
+                    new_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                    actual_gpu = _verify_allocated_gpu(
+                        colab_bin,
+                        auth_flags,
+                        session_name,
+                        gpu,
+                        new_out,
+                        runner=runner,
+                    )
+                    resolved_gpu = actual_gpu or gpu
+                    if strict_gpu and resolved_gpu not in allowed_gpus:
+                        rejected_downgrades += 1
+                        detail = (
+                            f"round {round_num}: requested {gpu} (allowed={','.join(normalized_gpus)}) "
+                            f"but Colab silently allocated {resolved_gpu}; force-stopped VM"
+                        )
+                        rejected_details.append(detail)
+                        if stats_out is not None:
+                            stats_out["rejected_downgrades"] = rejected_downgrades
+                        last_attempts.append(f"{gpu}: silent downgrade to {resolved_gpu} rejected")
+                        force_stop_session(colab_bin, auth_flags, session_name, runner=runner)
+                        continue
+                    return resolved_gpu
                 err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
                 last_attempts.append(f"{gpu}: {err[-240:]}")
             except subprocess.TimeoutExpired:
                 last_attempts.append(f"{gpu}: timed out after {provision_timeout_sec}s (likely 503/capacity)")
-            # Clean up any partial assignment before trying the next GPU tier
             force_stop_session(colab_bin, auth_flags, session_name, runner=runner)
 
         remaining = deadline - time.monotonic()
@@ -202,7 +306,8 @@ def provision_session_with_fallback(
 
     waited_min = round(max(0, int(provision_wait_sec)) / 60.0, 1)
     raise RuntimeError(
-        f"在 {waited_min} 分鐘內輪詢 {round_num} 輪後，所有指定 Colab GPU 皆配發失敗: " + " | ".join(last_attempts)
+        f"在 {waited_min} 分鐘內輪詢 {round_num} 輪後，所有指定 Colab GPU 皆配發失敗"
+        f"（已拒絕靜默降級 {rejected_downgrades} 次）: " + " | ".join(last_attempts)
     )
 
 def build_gallery_html(
@@ -294,8 +399,7 @@ def build_gallery_html(
   {after_section}
   {before_section}
   <section>
-    <h2>執行日誌</h2>
-    <pre>{html.escape(logs_tail[-4000:] if logs_tail else "(no logs)")}</pre>
+    <pre>{html.escape(logs_tail[-GALLERY_LOG_MAX_CHARS:] if logs_tail else "(no logs)")}</pre>
   </section>
 </body>
 </html>
@@ -349,6 +453,27 @@ def _notify_assistant_app(
         return False
 
 
+def extract_remote_error_summary(stdout: str, stderr: str, returncode: int) -> str:
+    """Extract concise, high-signal Python traceback or error tail from remote execution output."""
+    combined = "\n".join(part for part in ((stdout or "").strip(), (stderr or "").strip()) if part).strip()
+    if not combined:
+        return f"遠端腳本執行失敗 (rc={returncode})"
+
+    tb_matches = list(re.finditer(r"Traceback \(most recent call last\):", combined))
+    if tb_matches:
+        tb_block = combined[tb_matches[-1].start() :].strip()
+        tb_block = re.sub(r"\n__COLAB_JOB_FAILED__.*$", "", tb_block, flags=re.DOTALL).strip()
+        if len(tb_block) > 1200:
+            tb_block = tb_block[-1200:]
+        return f"遠端腳本執行失敗 (rc={returncode}):\n{tb_block}"
+
+    marker = re.search(r"__COLAB_JOB_FAILED__\s+rc=\d+\s*\n(.+)$", combined, flags=re.DOTALL)
+    tail = (marker.group(1) if marker else combined).strip()
+    if len(tail) > 900:
+        tail = tail[-900:]
+    return f"遠端腳本執行失敗 (rc={returncode}): {tail}"
+
+
 def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> int:
     job = json.loads(job_file.read_text(encoding="utf-8"))
     job_id = str(job["job_id"])
@@ -357,7 +482,10 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
     script_path = Path(job["script_path"])
     inputs = [Path(p) for p in job.get("inputs", [])]
     pip_packages = [str(p).strip() for p in job.get("pip_packages", []) if str(p).strip()]
-    gpu_candidates = [str(g).strip() for g in job.get("gpus", ["A100", "T4"]) if str(g).strip()]
+    gpu_candidates = [str(g).strip().upper() for g in job.get("gpus", DEFAULT_GPU_CANDIDATES) if str(g).strip()]
+    if not gpu_candidates:
+        gpu_candidates = list(DEFAULT_GPU_CANDIDATES)
+    strict_gpu = bool(job.get("strict_gpu", True))
     timeout_sec = int(job.get("timeout_sec", 1200))
     provision_wait_sec = max(0, int(job.get("provision_wait_sec", DEFAULT_PROVISION_WAIT_SEC)))
     generate_gallery = bool(job.get("generate_gallery", True))
@@ -374,12 +502,17 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
 
     colab_bin = resolve_colab_bin(job.get("colab_bin"))
     auth_flags = resolve_auth_flags(str(job.get("auth", "auto")))
+    provision_stats: Dict[str, Any] = {"rejected_downgrades": 0, "rejected_details": []}
     status: Dict[str, Any] = {
         "job_id": job_id,
         "title": title,
         "session_name": session_name,
         "stage": "starting",
+        "strict_gpu": strict_gpu,
+        "gpu_candidates": gpu_candidates,
         "gpu_used": None,
+        "rejected_downgrades": 0,
+        "rejected_details": [],
         "vm_stopped": False,
         "outputs": [],
         "gallery_url": None,
@@ -397,13 +530,15 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
     gallery_url: Optional[str] = None
 
     try:
-        # 1. Provision VM (with 30-min high-load retry & GPU fallback)
+        # 1. Provision VM (with 30-min high-load retry & strict GPU lock)
         status["stage"] = "provisioning"
         _write_status(status_path, status)
 
         def _on_provision_attempt(target_gpu: str, attempt_round: int) -> None:
             status["provisioning_target"] = target_gpu
             status["provisioning_round"] = attempt_round
+            status["rejected_downgrades"] = provision_stats.get("rejected_downgrades", 0)
+            status["rejected_details"] = list(provision_stats.get("rejected_details", []))
             _write_status(status_path, status)
 
         gpu_used = provision_session_with_fallback(
@@ -411,13 +546,20 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
             auth_flags,
             session_name,
             gpu_candidates,
+            strict_gpu=strict_gpu,
             provision_wait_sec=provision_wait_sec,
             status_callback=_on_provision_attempt,
+            stats_out=provision_stats,
             runner=runner,
         )
         provisioned = True
         status["gpu_used"] = gpu_used
-        logs_chunks.append(f"[colab-runner] allocated GPU={gpu_used} session={session_name}")
+        status["rejected_downgrades"] = provision_stats.get("rejected_downgrades", 0)
+        status["rejected_details"] = list(provision_stats.get("rejected_details", []))
+        logs_chunks.append(
+            f"[colab-runner] allocated GPU={gpu_used} strict_gpu={strict_gpu} "
+            f"rejected_downgrades={status['rejected_downgrades']} session={session_name}"
+        )
 
         # 2. Prepare /content/input & /content/output
         status["stage"] = "preparing_dirs"
@@ -496,7 +638,7 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
             else:
                 input_preview_entries.append((inp.name, None))
 
-        # 5. Execute AI-authored job.py under strict timeout
+        # 5. Execute AI-authored job.py under strict timeout with streaming output & traceback capture
         status["stage"] = "running"
         _write_status(status_path, status)
         exec_proc = _run_colab(
@@ -505,16 +647,35 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
             ["exec", "-s", session_name, "--timeout", str(timeout_sec)],
             input_text=(
                 "import subprocess, sys\n"
-                "proc = subprocess.run([sys.executable, '/content/job.py'], check=False)\n"
-                "if proc.returncode != 0:\n"
-                "    raise SystemExit(proc.returncode)\n"
+                "proc = subprocess.Popen(\n"
+                "    [sys.executable, '-u', '/content/job.py'],\n"
+                "    stdout=subprocess.PIPE,\n"
+                "    stderr=subprocess.STDOUT,\n"
+                "    text=True,\n"
+                "    bufsize=1,\n"
+                ")\n"
+                "captured = []\n"
+                "assert proc.stdout is not None\n"
+                "for line in proc.stdout:\n"
+                "    sys.stdout.write(line)\n"
+                "    sys.stdout.flush()\n"
+                "    captured.append(line)\n"
+                "rc = proc.wait()\n"
+                "if rc != 0:\n"
+                "    full_out = ''.join(captured)\n"
+                "    tail = full_out[-800:] if len(full_out) > 800 else full_out\n"
+                "    sys.stderr.write(f'\\n__COLAB_JOB_FAILED__ rc={rc}\\n{tail}\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    raise SystemExit(rc)\n"
             ),
             timeout=timeout_sec + 30,
             runner=runner,
         )
-        logs_chunks.append((exec_proc.stdout or "") + "\n" + (exec_proc.stderr or ""))
+        exec_stdout = exec_proc.stdout or ""
+        exec_stderr = exec_proc.stderr or ""
+        logs_chunks.append(exec_stdout + ("\n" + exec_stderr if exec_stderr else ""))
         if exec_proc.returncode != 0:
-            raise RuntimeError(f"遠端腳本執行失敗 (rc={exec_proc.returncode})")
+            raise RuntimeError(extract_remote_error_summary(exec_stdout, exec_stderr, exec_proc.returncode))
 
         # 6. Discover & download /content/output/*
         status["stage"] = "downloading"
@@ -566,6 +727,8 @@ def execute_job(job_file: Path, runner: Callable[..., subprocess.CompletedProces
         stopped, stop_note = force_stop_session(colab_bin, auth_flags, session_name, runner=runner)
         status["vm_stopped"] = stopped
         status["stop_note"] = stop_note
+        status["rejected_downgrades"] = provision_stats.get("rejected_downgrades", 0)
+        status["rejected_details"] = list(provision_stats.get("rejected_details", []))
 
         elapsed = time.monotonic() - started
         logs_text = "\n".join(c for c in logs_chunks if c).strip()
