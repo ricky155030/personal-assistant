@@ -462,6 +462,7 @@ public enum SSEEvent {
     case ttsSentence(sentence: String)
     case audioChunk(seq: Int, sentence: String, audioData: Data)
     case done(fullReply: String, latency: Double, thinkingLevel: String, reportUrl: String, quickReplies: [String], metadata: TurnMetadata?, turnId: Int?)
+    case error(message: String)
 }
 
 public struct GatewayQuotaItem: Codable, Equatable, Identifiable {
