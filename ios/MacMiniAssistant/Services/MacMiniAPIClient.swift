@@ -559,6 +559,8 @@ public final class MacMiniAPIClient {
         public let turn_id: Int?
         public var resolvedTurnId: Int? { turn_id ?? id }
         public let timestamp: String
+        public let query: String
+        public let reply: String
         public let is_unread: Bool?
         public let source: String?
         public let metadata: TurnMetadata?
