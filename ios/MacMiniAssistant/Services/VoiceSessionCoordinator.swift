@@ -1556,8 +1556,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     attachedImagesData: fetched.isEmpty ? nil : fetched,
                     serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
+                )
                 addedUserId = uMsg.id
-                messages.append(uMsg)
                 changed = true
             }
             if !rText.isEmpty {
@@ -1570,8 +1570,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     source: item.source,
                     serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
+                )
                 messages.append(aMsg)
-                changed = true
                 if itemIsUnread {
                     newlyDetectedUnreadCount += 1
                     if newlyDetectedFirstId == nil {
