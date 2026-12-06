@@ -1706,3 +1706,127 @@ def test_triage_question_falls_back_to_stateless_agy_on_brain_timeout():
     mock_stateless_run.assert_called_once()
     assert res.get("handled_by_brain") is not True
     assert res["options"] == ["選項 1: 深色模式", "選項 2: 淺色模式"]
+
+
+def test_hard_gate_runner_and_review_rejects_on_nonzero_exit(tmp_path):
+    from scripts.herdr_coordinator import run_hard_gate, review_worker_output
+
+    pass_res = run_hard_gate(str(tmp_path), ["python3 -c 'print(123)'"])
+    assert pass_res["passed"] is True
+    assert len(pass_res["executed"]) == 1
+
+    fail_res = run_hard_gate(str(tmp_path), ["python3 -c 'import sys; sys.stderr.write(\"boom\"); sys.exit(2)'"])
+    assert fail_res["passed"] is False
+    assert "boom" in fail_res["output"]
+
+    # Hard Gate 失敗時直接打回重修，不放行進入 LLM 驗收
+    with patch("scripts.herdr_coordinator._review_via_main_brain") as mock_brain:
+        rev = review_worker_output(
+            task_prompt="實作功能",
+            criteria="## 驗收標準 (DoD)\n- 執行 `python3 -c 'import sys; sys.exit(1)'` 必須通過",
+            turn_data={"latest_reply": "已完成修改並通過測試", "tool_calls": ["edit"]},
+            cwd=str(tmp_path),
+            verify_commands=["python3 -c 'import sys; sys.stderr.write(\"gate_fail\"); sys.exit(1)'"],
+        )
+    assert rev["verdict"] == "REJECT"
+    assert "Hard Gate" in rev["feedback"]
+    assert "gate_fail" in rev["feedback"]
+    mock_brain.assert_not_called()
+
+
+def test_collect_workspace_evidence_excludes_lockfiles_and_diff_review_blocks_secrets(tmp_path):
+    import subprocess
+    from scripts.herdr_coordinator import collect_workspace_evidence, run_independent_diff_review
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=tmp_path, check=True)
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("lock-v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("lock-v2-noise\n", encoding="utf-8")
+    (tmp_path / "helper.py").write_text("def ok(): return True\n", encoding="utf-8")
+
+    ev = collect_workspace_evidence(str(tmp_path))
+    assert "x = 2" in ev
+    assert "lock-v2-noise" not in ev
+    assert "def ok(): return True" in ev
+
+    # 偵測硬編碼金鑰直接打回（動態組裝測試字串避免觸發暫存區靜態掃描）
+    fake_tok = "sk-" + "1234567890abcdefghijklmno"
+    bad_ev = f"[git diff]\n+API_KEY = '{fake_tok}'"
+    sec_rev = run_independent_diff_review("新增設定", "無硬編碼機敏", bad_ev)
+    assert sec_rev["verdict"] == "REJECT"
+
+def test_git_worktree_isolation_rebase_merge_cleanup_and_conflict_escalation(tmp_path):
+    import subprocess
+    from scripts.herdr_coordinator import create_task_worktree, merge_and_cleanup_worktree
+
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text(".env\n.worktrees/\n", encoding="utf-8")
+    (repo / ".env").write_text("LOCAL_DEV=1\n", encoding="utf-8")
+    (repo / "main.py").write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "main.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # 1. 建立平行隔離 Worktree 並自動複製未追蹤 .env
+    wt = create_task_worktree(str(repo), "task-a")
+    assert wt["success"] is True
+    wt_path = Path(wt["worktree_cwd"])
+    assert wt_path.is_dir()
+    assert (wt_path / ".env").read_text(encoding="utf-8") == "LOCAL_DEV=1\n"
+
+    # 在沙盒修改新檔案，同時主分支推進無衝突提交
+    (wt_path / "feature_a.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "docs on main"], cwd=repo, check=True, capture_output=True)
+
+    merged = merge_and_cleanup_worktree(
+        worktree_cwd=str(wt_path),
+        repo_cwd=str(repo),
+        branch_name=wt["branch_name"],
+        commit_message="feat: add feature_a",
+    )
+    assert merged["success"] is True
+    assert merged["cleaned"] is True
+    assert not wt_path.exists()
+    assert (repo / "feature_a.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+
+    # 2. 製造同檔同列衝突，驗證自動 rebase --abort 並保留現場分支升級
+    wt2 = create_task_worktree(str(repo), "task-conflict")
+    assert wt2["success"] is True
+    wt2_path = Path(wt2["worktree_cwd"])
+    (wt2_path / "main.py").write_text("print('branch_change')\n", encoding="utf-8")
+    (repo / "main.py").write_text("print('main_change')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "main.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "conflict on main"], cwd=repo, check=True, capture_output=True)
+
+    conflict_res = merge_and_cleanup_worktree(
+        worktree_cwd=str(wt2_path),
+        repo_cwd=str(repo),
+        branch_name=wt2["branch_name"],
+    )
+    assert conflict_res["success"] is False
+    assert conflict_res["conflict"] is True
+    assert wt2_path.is_dir()
+
+
+def test_project_aware_post_pipeline_skips_ci_when_no_workflows(tmp_path):
+    import subprocess
+    from scripts.herdr_coordinator import run_project_aware_post_pipeline
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "tool.py").write_text("print('hi')\n", encoding="utf-8")
+    res = run_project_aware_post_pipeline(str(tmp_path), changed_files=["tool.py"])
+    assert res["ci_triggered"] is False
+    assert res["ci_skipped_reason"] == "no_github_workflows"
+    assert res["reload_scheduled"] is False
+    assert res["ios_build_triggered"] is False

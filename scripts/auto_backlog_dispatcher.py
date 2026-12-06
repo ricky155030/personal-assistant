@@ -414,6 +414,7 @@ def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
     prompt = build_dispatch_prompt(item)
     project_name = (item.get("project") or "general").strip() or "general"
     canonical_title = (item.get("title") or "Backlog 任務").strip()
+    criteria_text = (item.get("context") or "").strip() or None
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
@@ -421,6 +422,9 @@ def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
         kind="omp",
         name=f"自動派工 · {project_name} · {canonical_title[:28]}",
         task_title=canonical_title,
+        criteria=criteria_text,
+        use_worktree=True,
+        worktree_slug=f"backlog-{item['id'][:6]}",
     )
 def _spawn_nightly_draft_agent(track: str, prompt: str, cwd: Path, item_id: str = "") -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch

@@ -744,3 +744,34 @@ def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
         assert "補齊歷史檢索 FTS5 索引損毀自動重建" in refining_titles
         assert "新增多帳號 429 退避熔斷指標匯出" in refining_titles
         assert "第三筆超出單夜上限提案" not in refining_titles
+
+
+def test_extract_verify_commands_and_worktree_dispatch_wiring(tmp_path: Path):
+    import backlog_store as store
+    import scripts.auto_backlog_dispatcher as disp
+
+    spec_text = (
+        "## 目標\n實作驗證解析\n\n"
+        "## 驗收標準 (DoD)\n"
+        "1. 執行 `PYTHONPATH=. uv run pytest tests/test_backlog.py` 通過\n"
+        "2. 執行 `ruff check backlog_store.py` 無警告\n"
+        "3. 禁止執行 `rm -rf /tmp/foo` 或 `git push origin main`\n"
+    )
+    cmds = store.extract_verify_commands_from_spec(spec_text)
+    assert cmds == [
+        "PYTHONPATH=. uv run pytest tests/test_backlog.py",
+        "ruff check backlog_store.py",
+    ]
+
+    item = {
+        "id": "abcdef123456",
+        "title": "測試 Worktree 隔離派工",
+        "project": "personal-assistant",
+        "context": spec_text,
+    }
+    with patch("scripts.herdr_coordinator.spawn_and_dispatch", return_value={"success": True, "agent": "auto-abcdef"}) as mock_spawn:
+        res = disp._spawn_dispatch_for_item(item, tmp_path)
+    assert res["success"] is True
+    assert mock_spawn.call_args.kwargs["use_worktree"] is True
+    assert mock_spawn.call_args.kwargs["worktree_slug"] == "backlog-abcdef"
+    assert "## 驗收標準 (DoD)" in (mock_spawn.call_args.kwargs["criteria"] or "")

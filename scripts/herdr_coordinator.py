@@ -318,6 +318,347 @@ def _prepare_herdr_gateway_tag_agent_dir(
         return None
 
 
+def _detect_default_git_branch(repo_cwd: Path) -> str:
+    """偵測 Git 倉庫主分支名稱（優先 origin/HEAD，其次 main / master / 當前分支）。"""
+    try:
+        sym = subprocess.run(
+            ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            cwd=str(repo_cwd),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if sym.returncode == 0 and sym.stdout.strip():
+            ref = sym.stdout.strip()
+            return ref.split("/", 1)[1] if "/" in ref else ref
+    except Exception:
+        pass
+    for candidate in ("main", "master"):
+        chk = subprocess.run(
+            ["git", "rev-parse", "--verify", candidate],
+            cwd=str(repo_cwd),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if chk.returncode == 0:
+            return candidate
+    cur = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=str(repo_cwd),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    branch = (cur.stdout or "").strip()
+    return branch if branch and branch != "HEAD" else "main"
+
+
+def create_task_worktree(repo_cwd: str, task_slug: str) -> Dict[str, Any]:
+    """於目標 Git 倉庫建立隔離工作目錄 (<repo>/.worktrees/<slug>) 與獨立分支 feat/backlog-<slug>。"""
+    repo_path = Path(repo_cwd).expanduser().resolve()
+    if not repo_path.is_dir():
+        return {"success": False, "error": f"repo_not_found: {repo_path}"}
+
+    top = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(repo_path),
+        capture_output=True,
+        text=True,
+        timeout=8.0,
+    )
+    if top.returncode != 0 or not top.stdout.strip():
+        return {"success": False, "error": "not_a_git_repo"}
+
+    git_root = Path(top.stdout.strip()).resolve()
+    safe_slug = _sanitize_agent_label(task_slug) or f"wt-{int(time.time())}"
+    base_branch = _detect_default_git_branch(git_root)
+    branch_name = f"feat/backlog-{safe_slug}"
+    worktrees_dir = git_root / ".worktrees"
+    worktrees_dir.mkdir(parents=True, exist_ok=True)
+    worktree_path = worktrees_dir / safe_slug
+
+    if worktree_path.exists():
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(worktree_path)],
+            cwd=str(git_root),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+    subprocess.run(
+        ["git", "branch", "-D", branch_name],
+        cwd=str(git_root),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+
+    add_res = subprocess.run(
+        ["git", "worktree", "add", "-b", branch_name, str(worktree_path), base_branch],
+        cwd=str(git_root),
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    if add_res.returncode != 0:
+        err = (add_res.stderr or add_res.stdout or "worktree_add_failed").strip()
+        return {"success": False, "error": err}
+
+    # 若主倉庫有未追蹤的本地 .env，安全複製至沙盒供測試/本地腳本讀取
+    env_src = git_root / ".env"
+    env_dst = worktree_path / ".env"
+    if env_src.is_file() and not env_dst.exists():
+        try:
+            shutil.copy2(env_src, env_dst)
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "worktree_cwd": str(worktree_path),
+        "repo_cwd": str(git_root),
+        "branch_name": branch_name,
+        "base_branch": base_branch,
+    }
+
+
+def merge_and_cleanup_worktree(
+    worktree_cwd: str,
+    repo_cwd: str,
+    branch_name: str,
+    base_branch: Optional[str] = None,
+    commit_message: Optional[str] = None,
+) -> Dict[str, Any]:
+    """驗收通過後自動提交沙盒變更、Rebase 至主分支、快進合併並清理暫存 Worktree 與分支。"""
+    wt_path = Path(worktree_cwd).expanduser().resolve()
+    repo_path = Path(repo_cwd).expanduser().resolve()
+    target_base = (base_branch or _detect_default_git_branch(repo_path)).strip()
+
+    if not wt_path.is_dir() or not repo_path.is_dir():
+        return {"success": False, "error": "worktree_or_repo_missing"}
+
+    # 1. 若沙盒內仍有未提交的已通過驗收變更，自動建立提交（排除 .env 等敏感檔）
+    st_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(wt_path),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    if st_proc.returncode == 0 and (st_proc.stdout or "").strip():
+        subprocess.run(["git", "add", "-A"], cwd=str(wt_path), capture_output=True, timeout=10.0)
+        subprocess.run(["git", "reset", "HEAD", "--", ".env", ".env.*"], cwd=str(wt_path), capture_output=True, timeout=10.0)
+        staged_chk = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(wt_path), timeout=10.0)
+        if staged_chk.returncode != 0:
+            msg = (commit_message or f"feat(backlog): apply verified changes from {branch_name}").strip()
+            cm_proc = subprocess.run(
+                ["git", "commit", "-m", msg],
+                cwd=str(wt_path),
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+            )
+            if cm_proc.returncode != 0:
+                err = (cm_proc.stderr or cm_proc.stdout or "worktree_commit_failed").strip()
+                return {"success": False, "error": err, "conflict": False}
+
+    # 取得本次相對主分支的異動檔案清單供後置管線使用
+    diff_files_proc = subprocess.run(
+        ["git", "diff", "--name-only", f"{target_base}..HEAD"],
+        cwd=str(wt_path),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    changed_files = [ln.strip() for ln in (diff_files_proc.stdout or "").splitlines() if ln.strip()]
+
+    # 2. 執行 git rebase <base_branch>
+    rb_proc = subprocess.run(
+        ["git", "rebase", target_base],
+        cwd=str(wt_path),
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+    )
+    if rb_proc.returncode != 0:
+        conflict_detail = (rb_proc.stderr or rb_proc.stdout or "rebase conflict").strip()[:600]
+        subprocess.run(["git", "rebase", "--abort"], cwd=str(wt_path), capture_output=True, timeout=10.0)
+        return {
+            "success": False,
+            "conflict": True,
+            "error": f"rebase_conflict: {conflict_detail}",
+            "branch_name": branch_name,
+            "worktree_cwd": str(wt_path),
+            "changed_files": changed_files,
+        }
+
+    # 3. 切回主倉庫快進合併回主分支（若無任何新 commit 則直接清理）
+    rev_cnt = subprocess.run(
+        ["git", "rev-list", "--count", f"{target_base}..{branch_name}"],
+        cwd=str(repo_path),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    ahead = int((rev_cnt.stdout or "0").strip() or "0")
+    if ahead > 0:
+        merge_proc = subprocess.run(
+            ["git", "merge", "--ff-only", branch_name],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        if merge_proc.returncode != 0:
+            err = (merge_proc.stderr or merge_proc.stdout or "ff_merge_failed").strip()[:600]
+            return {
+                "success": False,
+                "conflict": True,
+                "error": f"merge_failed: {err}",
+                "branch_name": branch_name,
+                "worktree_cwd": str(wt_path),
+                "changed_files": changed_files,
+            }
+
+    # 4. 合併確認完成後立即移除 Worktree 與刪除暫存分支釋放空間
+    subprocess.run(
+        ["git", "worktree", "remove", "--force", str(wt_path)],
+        cwd=str(repo_path),
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    subprocess.run(
+        ["git", "branch", "-D", branch_name],
+        cwd=str(repo_path),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    return {
+        "success": True,
+        "merged_commits": ahead,
+        "base_branch": target_base,
+        "branch_name": branch_name,
+        "changed_files": changed_files,
+        "cleaned": not wt_path.exists(),
+    }
+
+
+def run_project_aware_post_pipeline(
+    repo_cwd: Optional[str],
+    changed_files: Optional[List[str]] = None,
+    branch_name: str = "main",
+) -> Dict[str, Any]:
+    """全自動專案能力感知後置管線：依目錄特徵與異動路徑自動執行 CI 追蹤、安全重載或 iOS 打包。"""
+    result: Dict[str, Any] = {
+        "ci_triggered": False,
+        "ci_skipped_reason": "",
+        "reload_scheduled": False,
+        "ios_build_triggered": False,
+        "actions": [],
+    }
+    if not repo_cwd or not Path(repo_cwd).is_dir():
+        result["ci_skipped_reason"] = "invalid_repo_cwd"
+        return result
+
+    root = Path(repo_cwd).expanduser().resolve()
+    files = [f.strip() for f in (changed_files or []) if f.strip()]
+    if not files:
+        try:
+            diff_out = subprocess.run(
+                ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            if diff_out.returncode == 0:
+                files = [ln.strip() for ln in (diff_out.stdout or "").splitlines() if ln.strip()]
+        except Exception:
+            files = []
+
+    # 1. CI 感知：僅偵測到 .github/workflows 且有遠端 origin 才推送並啟動遠端 CI 追蹤
+    workflows_dir = root / ".github" / "workflows"
+    has_workflows = workflows_dir.is_dir() and any(workflows_dir.iterdir())
+    remote_chk = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    has_origin = remote_chk.returncode == 0 and bool((remote_chk.stdout or "").strip())
+
+    if has_workflows and has_origin:
+        push_proc = subprocess.run(
+            ["git", "push", "origin", branch_name],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=45.0,
+        )
+        if push_proc.returncode == 0:
+            result["ci_triggered"] = True
+            result["actions"].append("git_push_and_ci_watch")
+            try:
+                from task_manager import TaskManager
+                tm = TaskManager()
+                tm.spawn_cmd(
+                    name=f"CI 監控 {root.name}",
+                    cmd=f"gh run watch --exit-status",
+                    cwd=str(root),
+                    ttl_minutes=30,
+                )
+            except Exception:
+                pass
+        else:
+            result["ci_skipped_reason"] = "git_push_failed"
+    else:
+        result["ci_skipped_reason"] = "no_github_workflows" if not has_workflows else "no_git_remote"
+
+    # 2. 常駐後端感知：異動包含非測試 .py 且具備 scripts/idle_safe_reload.py 才排程安全重載
+    has_runtime_py = any(f.endswith(".py") and not f.startswith("tests/") for f in files)
+    reload_script = root / "scripts" / "idle_safe_reload.py"
+    if has_runtime_py and reload_script.is_file():
+        try:
+            from task_manager import TaskManager
+            tm = TaskManager()
+            tm.spawn(
+                name=f"idle-safe-reload-{root.name}",
+                script="scripts/idle_safe_reload.py",
+                args=["--quiet", "8", "--interval", "2"],
+                ttl_minutes=15,
+            )
+            result["reload_scheduled"] = True
+            result["actions"].append("idle_safe_reload")
+        except Exception:
+            pass
+
+    # 3. iOS 打包感知：異動包含 ios/ 且具備打包腳本才執行本地驗證/打包
+    has_ios_change = any("ios/" in f or f.startswith("ios") for f in files)
+    ios_pkg = root / "package_ios.sh"
+    alt_pkg = root / "package_release.sh"
+    if has_ios_change and (ios_pkg.is_file() or alt_pkg.is_file()):
+        pkg_cmd = ["./package_ios.sh", "--local-only"] if ios_pkg.is_file() else ["./package_release.sh", "chore(ios): automated build verification"]
+        try:
+            pkg_proc = subprocess.run(
+                pkg_cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=300.0,
+            )
+            if pkg_proc.returncode == 0:
+                result["ios_build_triggered"] = True
+                result["actions"].append("ios_package")
+        except Exception:
+            pass
+
+    return result
+
+
 def spawn_herdr_agent(
     cwd: str,
     label: Optional[str] = None,
@@ -325,15 +666,27 @@ def spawn_herdr_agent(
     model: Optional[str] = None,
     thinking: Optional[str] = None,
     startup_timeout: float = 45.0,
+    use_worktree: bool = False,
+    worktree_slug: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """原子化於目標專案目錄開啟全新 Herdr 分頁並啟動互動式 Agent（預設 OMP）。"""
-    cwd_path = Path(cwd).expanduser().resolve()
-    if not cwd_path.is_dir():
-        return {"success": False, "error": f"cwd_not_found: {cwd_path}"}
+    """原子化於目標專案目錄（或隔離 Git Worktree）開啟全新 Herdr 分頁並啟動互動式 Agent（預設 OMP）。"""
+    orig_cwd_path = Path(cwd).expanduser().resolve()
+    if not orig_cwd_path.is_dir():
+        return {"success": False, "error": f"cwd_not_found: {orig_cwd_path}"}
 
-    project_slug = _sanitize_agent_label(cwd_path.name)
+    project_slug = _sanitize_agent_label(orig_cwd_path.name)
     suffix = time.strftime("%H%M%S")
     agent_name = _sanitize_agent_label(label) if label else f"{project_slug}-{kind}-{suffix}"
+
+    worktree_meta: Dict[str, Any] = {}
+    cwd_path = orig_cwd_path
+    if use_worktree:
+        wt_slug = _sanitize_agent_label(worktree_slug or label or agent_name)
+        wt_res = create_task_worktree(str(orig_cwd_path), wt_slug)
+        if wt_res.get("success"):
+            worktree_meta = wt_res
+            cwd_path = Path(wt_res["worktree_cwd"]).resolve()
+
     gateway_tag = build_herdr_gateway_tag(project_slug, agent_name)
     overlay_agent_dir = _prepare_herdr_gateway_tag_agent_dir(gateway_tag)
 
@@ -390,7 +743,7 @@ def spawn_herdr_agent(
     for attempt in range(2):
         start_res = run_herdr_cmd(start_cmd, timeout=startup_timeout + 15.0)
         if start_res.returncode == 0:
-            return {
+            out_dict: Dict[str, Any] = {
                 "success": True,
                 "agent": agent_name,
                 "pane_id": pane_id,
@@ -400,6 +753,12 @@ def spawn_herdr_agent(
                 "gateway_tag": gateway_tag,
                 "ephemeral": True,
             }
+            if worktree_meta:
+                out_dict["worktree_cwd"] = worktree_meta["worktree_cwd"]
+                out_dict["repo_cwd"] = worktree_meta["repo_cwd"]
+                out_dict["branch_name"] = worktree_meta["branch_name"]
+                out_dict["base_branch"] = worktree_meta["base_branch"]
+            return out_dict
         last_err = (start_res.stderr or start_res.stdout or f"Exit code {start_res.returncode}").strip()
         if attempt == 0:
             # 若 shell 提示或殘留字元干擾，先送 C-c 並短暫等待後重試一次
@@ -407,8 +766,10 @@ def spawn_herdr_agent(
             time.sleep(1.0)
 
     close_herdr_pane(pane_id)
+    if worktree_meta:
+        subprocess.run(["git", "worktree", "remove", "--force", worktree_meta["worktree_cwd"]], cwd=worktree_meta["repo_cwd"], capture_output=True, timeout=10.0)
+        subprocess.run(["git", "branch", "-D", worktree_meta["branch_name"]], cwd=worktree_meta["repo_cwd"], capture_output=True, timeout=10.0)
     return {"success": False, "error": f"agent_start_failed: {last_err}", "pane_id": pane_id}
-
 def clean_terminal_text(raw_text: str) -> str:
     """
     清理終端可視輸出：
@@ -1722,11 +2083,31 @@ def notify_completion(
 
 
 def collect_workspace_evidence(cwd: Optional[str]) -> str:
-    """在目標 Agent 工作目錄下收集 git status 與 git diff --stat 供品管驗收參考"""
+    """在目標 Agent 工作目錄下收集 git status、diff --stat、過濾鎖檔後的真實 git diff 與未追蹤新檔摘要。"""
     if not cwd or not Path(cwd).is_dir():
         return ""
     parts: List[str] = []
-    for label, git_args in [("git status", ["git", "status", "--short"]), ("git diff --stat", ["git", "diff", "--stat"])]:
+    basic_cmds = [
+        ("git status", ["git", "status", "--short"], 1200),
+        ("git diff --stat", ["git", "diff", "--stat"], 1200),
+        (
+            "git diff",
+            [
+                "git",
+                "diff",
+                "--no-color",
+                "--unified=3",
+                "--",
+                ".",
+                ":(exclude)*.lock",
+                ":(exclude)package-lock.json",
+                ":(exclude)uv.lock",
+                ":(exclude)*.pbxproj",
+            ],
+            4500,
+        ),
+    ]
+    for label, git_args, limit in basic_cmds:
         try:
             proc = subprocess.run(
                 git_args,
@@ -1735,14 +2116,148 @@ def collect_workspace_evidence(cwd: Optional[str]) -> str:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=10.0,
+                timeout=12.0,
             )
             out = (proc.stdout or "").strip()
             if proc.returncode == 0 and out:
-                parts.append(f"[{label}]\n{out[:1200]}")
+                parts.append(f"[{label}]\n{out[:limit]}")
         except Exception:
             pass
+
+    # 補充未追蹤新增檔案摘要（排除鎖檔與二進位檔）
+    try:
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8.0,
+        )
+        if untracked.returncode == 0 and (untracked.stdout or "").strip():
+            root = Path(cwd)
+            new_snippets: List[str] = []
+            for rel in untracked.stdout.splitlines()[:8]:
+                rel_clean = rel.strip()
+                if not rel_clean or rel_clean.endswith((".lock", ".pbxproj", ".png", ".jpg", ".ipa", ".db")):
+                    continue
+                fp = root / rel_clean
+                if fp.is_file() and fp.stat().st_size <= 64 * 1024:
+                    content = fp.read_text(encoding="utf-8", errors="replace")[:900]
+                    new_snippets.append(f"--- /dev/null\n+++ b/{rel_clean}\n{content}")
+            if new_snippets:
+                parts.append("[new files]\n" + "\n".join(new_snippets)[:2500])
+    except Exception:
+        pass
+
     return "\n\n".join(parts)
+
+
+def run_hard_gate(
+    cwd: Optional[str],
+    commands: List[str],
+    timeout: float = 300.0,
+) -> Dict[str, Any]:
+    """確定性驗收執行器（Hard Gate Runner）：於工人隔離工作目錄逐一執行 DoD 驗證指令。"""
+    clean_cmds = [c.strip() for c in (commands or []) if (c or "").strip()]
+    if not clean_cmds:
+        return {"passed": True, "executed": [], "failed_command": "", "output": ""}
+    if not cwd or not Path(cwd).is_dir():
+        return {
+            "passed": False,
+            "executed": [],
+            "failed_command": clean_cmds[0],
+            "output": f"工作目錄不存在，無法執行驗收指令：{cwd}",
+        }
+
+    executed: List[Dict[str, Any]] = []
+    for cmd in clean_cmds:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            executed.append({"command": cmd, "returncode": proc.returncode})
+            if proc.returncode != 0:
+                tail = combined[-1800:] if combined else f"exit code {proc.returncode}"
+                return {
+                    "passed": False,
+                    "executed": executed,
+                    "failed_command": cmd,
+                    "output": tail,
+                }
+        except subprocess.TimeoutExpired as te:
+            out_str = ((te.stdout or "") if isinstance(te.stdout, str) else "")[-1200:]
+            return {
+                "passed": False,
+                "executed": executed,
+                "failed_command": cmd,
+                "output": f"指令執行逾時（>{timeout}s）：{out_str}",
+            }
+        except Exception as exc:
+            return {
+                "passed": False,
+                "executed": executed,
+                "failed_command": cmd,
+                "output": f"執行異常：{exc}",
+            }
+
+    return {"passed": True, "executed": executed, "failed_command": "", "output": ""}
+
+
+def run_independent_diff_review(
+    task_prompt: str,
+    criteria_block: str,
+    git_evidence: str,
+) -> Dict[str, Any]:
+    """唯讀獨立 Diff Code Review：檢視真實程式碼差異的邏輯漏洞、邊界條件與硬編碼機敏風險。"""
+    ev = (git_evidence or "").strip()
+    if not ev:
+        return {"verdict": "PASS", "notes": ""}
+
+    # 確定性零機敏快速掃描（防止 Token / IP / 私鑰外洩進 Diff）
+    secret_patterns = [
+        r"sk-[A-Za-z0-9]{20,}",
+        r"AIza[0-9A-Za-z\-_]{25,}",
+        r"ghp_[A-Za-z0-9]{20,}",
+        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+    ]
+    for pat in secret_patterns:
+        if re.search(pat, ev):
+            return {
+                "verdict": "REJECT",
+                "notes": f"獨立 Diff 審查偵測到疑似硬編碼機敏憑證（符合規則 {pat}），請立即移除並改由環境變數讀取。",
+            }
+
+    review_prompt = (
+        "你是唯讀獨立 Code Reviewer。請針對以下真實 Git Diff 檢查是否存在明顯邏輯漏洞、未處理邊界條件或資安風險（無重大缺陷即判 PASS，勿吹毛求疵）：\n\n"
+        f"【任務目標】\n{task_prompt[:900]}\n\n"
+        f"【驗收標準】\n{criteria_block[:500]}\n\n"
+        f"【真實程式碼差異】\n{ev[:5000]}\n\n"
+        '嚴格以 JSON 回覆：{"verdict": "PASS" 或 "REJECT", "notes": "精簡審查意見（<=160字）"}'
+    )
+    try:
+        from common.stateless_llm import run_stateless_json
+        parsed = run_stateless_json(review_prompt, tier="fast", expect="object", timeout=REVIEW_TIMEOUT_SECONDS)
+        if isinstance(parsed, dict):
+            verdict = str(parsed.get("verdict", "PASS")).strip().upper()
+            if verdict not in {"PASS", "REJECT"}:
+                verdict = "PASS"
+            return {
+                "verdict": verdict,
+                "notes": str(parsed.get("notes") or "").strip(),
+            }
+    except Exception:
+        pass
+    return {"verdict": "PASS", "notes": ""}
 
 
 REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_REVIEW_TIMEOUT", "35.0"))
@@ -1759,7 +2274,6 @@ def _objective_review_precheck(worker_reply: str) -> Optional[str]:
     text = (worker_reply or "").strip()
     if not text:
         return None
-    # 若明確宣告 0 failed / 0 error / 全部通過，不誤判
     if re.search(r"(0\s+failed|0\s+error|全部通過|BUILD SUCCEEDED)", text, re.IGNORECASE):
         return None
     m = _OBJECTIVE_FAIL_RE.search(text)
@@ -1781,7 +2295,6 @@ def _review_via_main_brain(
 ) -> Optional[Dict[str, Any]]:
     """喚醒主對話大腦（透過 /api/internal/brain-event）進行有狀態品管驗收與打回決策。"""
     import urllib.request
-
     port, api_key = _get_assistant_endpoint_config()
     url = f"http://127.0.0.1:{port}/api/internal/brain-event"
     headers = {"Content-Type": "application/json"}
@@ -1791,7 +2304,6 @@ def _review_via_main_brain(
     payload = {
         "event_type": "herdr_review",
         "source": f"herdr:{agent}" if agent else "herdr:coordinator",
-        "title": display_title or agent or "Herdr 派工任務",
         "task_prompt": task_prompt,
         "criteria": criteria_block,
         "worker_output": worker_reply,
@@ -1836,12 +2348,15 @@ def review_worker_output(
     retries_used: int = 0,
     max_retries: int = 3,
     use_main_brain: bool = True,
+    cwd: Optional[str] = None,
+    verify_commands: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    三層品管驗收管線：
+    四層品管驗收管線：
     1. 客觀檢核優先（未修復 Traceback / BUILD FAILED / AssertionError / N failed 直接打回）
-    2. 有狀態主大腦驗收（透過 /api/internal/brain-event 喚醒主對話大腦審核，保留完整上下文）
-    3. 無狀態 `agy -p` 輕量快檢（主大腦離線或逾時時自動降級）
+    2. Hard Gate Runner（監工端親自執行 DoD 驗收指令，任一非零結束碼直接附錯誤日誌打回）
+    3. 獨立 Diff Code Review（檢視過濾鎖檔後的真實程式碼差異）
+    4. 有狀態主大腦驗收 / 無狀態輕量快檢
     回傳 {"verdict": "PASS"|"REJECT", "feedback": str, "summary": str}
     """
     worker_reply = (turn_data.get("latest_reply") or fallback_summary or "").strip()
@@ -1857,6 +2372,47 @@ def review_worker_output(
             "feedback": obj_err,
         }
 
+    # 2. Hard Gate Runner：從規格 / criteria 解析或使用傳入的確定性驗收指令親自執行
+    resolved_cmds = list(verify_commands) if verify_commands is not None else []
+    if not resolved_cmds:
+        try:
+            from backlog_store import extract_verify_commands_from_spec
+            resolved_cmds = extract_verify_commands_from_spec(f"{criteria or ''}\n\n{task_prompt}")
+        except Exception:
+            resolved_cmds = []
+
+    if resolved_cmds and cwd:
+        gate_res = run_hard_gate(cwd=cwd, commands=resolved_cmds)
+        if not gate_res.get("passed"):
+            failed_cmd = gate_res.get("failed_command") or resolved_cmds[0]
+            err_log = (gate_res.get("output") or "").strip()
+            return {
+                "verdict": "REJECT",
+                "summary": f"❌ Hard Gate 驗收失敗：`{failed_cmd}`",
+                "feedback": f"Hard Gate 驗收指令 `{failed_cmd}` 執行失敗（exit_code != 0）：\n{err_log}",
+            }
+
+    # 3. 獨立 Diff Code Review（當存在真實程式碼 Diff 時執行唯讀審查並併入審查證據）
+    diff_review_note = ""
+    if git_evidence and ("[git diff]" in git_evidence or "[new files]" in git_evidence):
+        diff_rev = run_independent_diff_review(
+            task_prompt=task_prompt,
+            criteria_block=criteria_block,
+            git_evidence=git_evidence,
+        )
+        if diff_rev.get("verdict") == "REJECT":
+            return {
+                "verdict": "REJECT",
+                "summary": worker_reply[:1200] or "獨立 Diff 審查未通過。",
+                "feedback": diff_rev.get("notes") or "獨立 Diff 審查發現邏輯或資安風險，請修正。",
+            }
+        if diff_rev.get("notes"):
+            diff_review_note = diff_rev["notes"]
+
+    enriched_evidence = git_evidence
+    if diff_review_note:
+        enriched_evidence = f"{git_evidence}\n\n[independent_diff_review]\n{diff_review_note}".strip()
+
     fallback_bullet_summary = _compact_bullet_fallback(worker_reply, max_chars=300) or "- 任務已完成。"
 
     if use_main_brain:
@@ -1867,7 +2423,7 @@ def review_worker_output(
             criteria_block=criteria_block,
             worker_reply=worker_reply,
             tool_calls=raw_tools,
-            git_evidence=git_evidence,
+            git_evidence=enriched_evidence,
             retries_used=retries_used,
             max_retries=max_retries,
         )
@@ -1882,7 +2438,7 @@ def review_worker_output(
         f"【驗收標準】\n{criteria_block[:600]}\n\n"
         f"【最近工具】\n{tool_list}\n\n"
         f"【工人回覆】\n{worker_reply[:2000]}\n\n"
-        + (f"【Git 異動】\n{git_evidence[:800]}\n\n" if git_evidence else "")
+        + (f"【Git 異動與 Diff 審查】\n{enriched_evidence[:1200]}\n\n" if enriched_evidence else "")
         + "嚴格以 JSON 回覆（無 markdown 圍欄），summary 必須為精簡繁體中文條列摘要（<= 280 字，嚴禁長段落與檔名）：\n"
         '{"verdict": "PASS" 或 "REJECT", '
         '"summary": "✅ 完成項目\n- 精簡重點 1（25字內）\n- 精簡重點 2（25字內）\n🧪 驗證結果\n- 驗證結論（25字內）", '
@@ -1909,7 +2465,6 @@ def review_worker_output(
         "summary": fallback_bullet_summary,
         "feedback": "",
     }
-
 def _build_herdr_bubble_title(display_title: str, task_prompt: str) -> str:
     """產出折疊氣泡標頭的精簡任務說明文字（統一使用乾淨短標題，並過濾前置規範模板）。"""
     title_clean = _clean_custom_display_title(display_title) or (display_title or "").strip()
@@ -2171,8 +2726,11 @@ def spawn_and_dispatch(
     auto_review: bool = True,
     startup_timeout: float = 45.0,
     task_title: Optional[str] = None,
+    use_worktree: bool = False,
+    worktree_slug: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """原子化在目標專案目錄建立全新 Herdr 分頁 + 啟動子代理（預設 OMP）並立即派發任務。"""
+    """原子化在目標專案目錄（或隔離 Git Worktree）建立全新 Herdr 分頁 + 啟動子代理並立即派發任務。"""
+    orig_cwd = str(Path(cwd).expanduser().resolve()) if Path(cwd).expanduser().exists() else cwd
     spawned = spawn_herdr_agent(
         cwd=cwd,
         label=label,
@@ -2180,6 +2738,8 @@ def spawn_and_dispatch(
         model=model,
         thinking=thinking,
         startup_timeout=startup_timeout,
+        use_worktree=use_worktree,
+        worktree_slug=worktree_slug,
     )
     if not spawned.get("success"):
         print(f"❌ 建立全新 Herdr Agent 失敗: {spawned.get('error')}", file=sys.stderr)
@@ -2188,7 +2748,7 @@ def spawn_and_dispatch(
     agent_name = spawned["agent"]
     pane_id = spawned["pane_id"]
     resolved_cwd = spawned["cwd"]
-    project_name = Path(resolved_cwd).name
+    project_name = Path(orig_cwd).name
     eff_name = name or f"{project_name} · {label or kind}"
 
     dispatch_kwargs: Dict[str, Any] = {
@@ -2213,12 +2773,18 @@ def spawn_and_dispatch(
     res = dispatch_task(**dispatch_kwargs)
     if not res.get("success"):
         close_herdr_pane(pane_id)
+        if spawned.get("worktree_cwd") and spawned.get("repo_cwd"):
+            subprocess.run(["git", "worktree", "remove", "--force", spawned["worktree_cwd"]], cwd=spawned["repo_cwd"], capture_output=True, timeout=10.0)
+            if spawned.get("branch_name"):
+                subprocess.run(["git", "branch", "-D", spawned["branch_name"]], cwd=spawned["repo_cwd"], capture_output=True, timeout=10.0)
     else:
         res["tab_id"] = spawned.get("tab_id", "")
         res["kind"] = kind
         res["spawned"] = True
+        for wt_key in ("worktree_cwd", "repo_cwd", "branch_name", "base_branch"):
+            if spawned.get(wt_key):
+                res[wt_key] = spawned[wt_key]
     return res
-
 
 def relay_answer(agent: str, answer: str) -> Dict[str, Any]:
     """回寫答案解鎖等待輸入的 Agent"""
@@ -2354,6 +2920,7 @@ def _finalize_watch_completion(
     terminal_tail = "\n".join(cleaned_term.splitlines()[-18:]).strip()
     ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
 
+    merge_conflict_alert = ""
     if auto_review and task_prompt:
         cwd = agent_info.get("cwd") or agent_info.get("foreground_cwd")
         git_evidence = collect_workspace_evidence(cwd)
@@ -2367,6 +2934,7 @@ def _finalize_watch_completion(
             display_title=display_title,
             retries_used=retries_used,
             max_retries=max_retries,
+            cwd=cwd,
         )
         verdict = review.get("verdict", "PASS")
         reviewed_summary = review.get("summary") or _compact_bullet_fallback(raw_summary, max_chars=300)
@@ -2408,9 +2976,32 @@ def _finalize_watch_completion(
             final_text = f"⚠️ 已達最大重修次數 ({max_retries} 次) 仍未完全通過驗收：\n{feedback}\n\n最後摘要：\n{reviewed_summary}"
         else:
             final_text = reviewed_summary
+            # 驗收通過後：若工人執行於 .worktrees/<slug> 沙盒，自動 rebase 合併並清理，再觸發專案能力感知後置管線
+            if cwd:
+                cwd_p = Path(cwd).expanduser().resolve()
+                if cwd_p.parent.name == ".worktrees" and cwd_p.is_dir():
+                    repo_root = str(cwd_p.parent.parent)
+                    br_proc = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(cwd_p), capture_output=True, text=True, timeout=5.0)
+                    br_name = (br_proc.stdout or "").strip() or f"feat/backlog-{cwd_p.name}"
+                    merge_res = merge_and_cleanup_worktree(
+                        worktree_cwd=str(cwd_p),
+                        repo_cwd=repo_root,
+                        branch_name=br_name,
+                        commit_message=f"feat(backlog): {display_title}",
+                    )
+                    if not merge_res.get("success"):
+                        merge_conflict_alert = str(merge_res.get("error") or "worktree rebase conflict")
+                        final_text = f"⚠️ 驗收通過但 Worktree 自動 Rebase 合併發生衝突，已保留分支 `{br_name}` 請主人介入：\n{merge_conflict_alert}\n\n{final_text}"
+                    else:
+                        run_project_aware_post_pipeline(
+                            repo_cwd=repo_root,
+                            changed_files=merge_res.get("changed_files") or [],
+                            branch_name=merge_res.get("base_branch") or "main",
+                        )
+                else:
+                    run_project_aware_post_pipeline(repo_cwd=str(cwd_p))
     else:
         final_text = _compact_bullet_fallback(raw_summary, max_chars=300) or raw_summary
-
     if task_prompt:
         _push_pending_action(
             agent=agent,

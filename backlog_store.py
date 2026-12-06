@@ -378,6 +378,63 @@ def build_dispatch_prompt(item: Dict[str, Any]) -> str:
     return "".join(lines)
 
 
+def extract_verify_commands_from_spec(text: str) -> List[str]:
+    """從定案規格（尤其是 ## 驗收標準 (DoD) 區塊）解析可執行驗證指令清單。"""
+    import re
+
+    raw = (text or "").strip()
+    if not raw:
+        return []
+
+    # 優先鎖定 ## 驗收標準 (DoD) 區塊；若無則掃描全文
+    dod_match = re.search(
+        r"(?im)^##+\s*驗收標準(?:\s*\(DoD\))?\s*\n([\s\S]*?)(?=^##+\s|\Z)",
+        raw,
+    )
+    target_section = dod_match.group(1) if dod_match else raw
+
+    allowed_prefixes = (
+        "pytest",
+        "uv run pytest",
+        "python3 -m pytest",
+        "python -m pytest",
+        "./package_ios.sh",
+        "./package_release.sh",
+        "npm test",
+        "pnpm test",
+        "cargo test",
+        "go test",
+        "swift test",
+        "ruff check",
+        "mypy",
+    )
+    blocked_tokens = (
+        "rm -rf",
+        "sudo ",
+        "git push",
+        "git reset --hard",
+        "launchctl",
+        "pkill",
+        "kill -9",
+    )
+
+    commands: List[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"`([^`\n]+)`", target_section):
+        cmd = match.group(1).strip()
+        if not cmd or cmd in seen:
+            continue
+        lower_cmd = cmd.lower()
+        if any(bad in lower_cmd for bad in blocked_tokens):
+            continue
+        # 允許帶環境變數前綴（如 PYTHONPATH=. uv run pytest）
+        stripped_env = re.sub(r"^(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)+", "", cmd).strip()
+        if any(stripped_env.lower().startswith(p) for p in allowed_prefixes):
+            seen.add(cmd)
+            commands.append(cmd)
+    return commands
+
+
 def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     cfg = dict(DEFAULT_AUTO_DISPATCH_CONFIG)
     for bool_key in ("enabled", "nightly_draft_enabled"):
