@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.12",
+          "buildVersion": "260",
+          "date": "2026-12-06T05:21:18Z",
+          "localizedDescription": "修正背景回報標籤換行並統一以對話編號精準引用",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.12/MacMiniAssistant.ipa",
+          "size": 6048508,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.11",
           "buildVersion": "258",
           "date": "2026-12-06T04:57:32Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "Backlog 頂部五階段膠囊篩選分頁",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.3/MacMiniAssistant.ipa",
           "size": 5652107,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.2",
-          "buildVersion": "243",
-          "date": "2026-12-05T03:18:26Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.2/MacMiniAssistant.ipa",
-          "size": 5652106,
           "minOSVersion": "17.0"
         }
       ]
