@@ -446,9 +446,6 @@ def _run_nightly_draft_cycle(
     if not cfg.get("nightly_draft_enabled", True):
         return {"triggered": False, "reason": "no_ready_items_and_nightly_draft_disabled", "reconciled": reconciled}
 
-    if not is_nightly_window(cfg, now=now):
-        return {"triggered": False, "reason": "no_ready_items_outside_nightly_window", "reconciled": reconciled}
-
     qs = quota_service or QuotaService()
     summary = qs.get_quota_summary(force_refresh=False)
     g_info = summary.get("gemini", {})

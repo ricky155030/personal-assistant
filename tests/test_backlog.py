@@ -417,7 +417,7 @@ def test_backlog_auto_dispatch_config_pin_and_circuit_breaker(tmp_path: Path):
     assert after_cb is not None
     assert after_cb["id"] == "legacy1"
 
-    # 先到者時間規則測試
+    # AND 邏輯時間規則測試：必須同時滿足「對話閒置 >= idle_minutes」且「任務冷卻 >= cooldown_minutes」
     tz = timezone(timedelta(hours=8))
     base_t = datetime(2026, 12, 5, 12, 0, 0, tzinfo=tz)
     cfg = store.update_auto_dispatch_config(
@@ -430,23 +430,25 @@ def test_backlog_auto_dispatch_config_pin_and_circuit_breaker(tmp_path: Path):
         },
         db_path=db_file,
     )
-    # 無新對話插入：45m 未滿 60m 冷卻 -> 不觸發；61m 滿 60m -> 觸發
+    # 無新對話紀錄：45m 未滿 60m 冷卻 -> 不觸發；61m 滿 60m -> 觸發
     assert store.evaluate_auto_dispatch_timing(cfg, now=base_t + timedelta(minutes=45))["ready"] is False
     assert store.evaluate_auto_dispatch_timing(cfg, now=base_t + timedelta(minutes=61))["ready"] is True
 
-    # 有新對話於完工後 5 分鐘插入：完工後 36 分鐘（對話已閒置 31m >= 30m，雖冷卻僅 36m < 60m）-> 先到者觸發！
+    # 有新對話於完工後 5 分鐘插入：完工後 36 分鐘（對話已閒置 31m >= 30m，但冷卻僅 36m < 60m）-> 仍需等待冷卻滿 60m！
     cfg_chat_early = dict(cfg, last_user_chat_at=(base_t + timedelta(minutes=5)).isoformat())
-    assert store.evaluate_auto_dispatch_timing(cfg_chat_early, now=base_t + timedelta(minutes=34))["ready"] is False
-    res_idle_first = store.evaluate_auto_dispatch_timing(cfg_chat_early, now=base_t + timedelta(minutes=36))
-    assert res_idle_first["ready"] is True
-    assert "idle_first" in res_idle_first["reason"]
+    res_wait_cd = store.evaluate_auto_dispatch_timing(cfg_chat_early, now=base_t + timedelta(minutes=36))
+    assert res_wait_cd["ready"] is False
+    assert "waiting_cooldown" in res_wait_cd["reason"]
+    res_both_ok_1 = store.evaluate_auto_dispatch_timing(cfg_chat_early, now=base_t + timedelta(minutes=61))
+    assert res_both_ok_1["ready"] is True
 
-    # 若對話於完工後 50 分鐘才插入：完工後 61 分鐘（對話僅閒置 11m < 30m，但冷卻已滿 61m >= 60m）-> 先到者觸發！
+    # 若對話於完工後 50 分鐘才插入（例如剛結束對話）：完工後 61 分鐘（冷卻已滿 61m >= 60m，但對話僅閒置 11m < 30m）-> 必須等對話閒置滿 30m！
     cfg_chat_late = dict(cfg, last_user_chat_at=(base_t + timedelta(minutes=50)).isoformat())
-    res_cd_first = store.evaluate_auto_dispatch_timing(cfg_chat_late, now=base_t + timedelta(minutes=61))
-    assert res_cd_first["ready"] is True
-    assert "cooldown_first" in res_cd_first["reason"]
-
+    res_wait_idle = store.evaluate_auto_dispatch_timing(cfg_chat_late, now=base_t + timedelta(minutes=61))
+    assert res_wait_idle["ready"] is False
+    assert "waiting_idle" in res_wait_idle["reason"]
+    res_both_ok_2 = store.evaluate_auto_dispatch_timing(cfg_chat_late, now=base_t + timedelta(minutes=81))
+    assert res_both_ok_2["ready"] is True
 
 def test_auto_backlog_dispatcher_cycle_and_api(tmp_path: Path):
     from scripts import auto_backlog_dispatcher as disp
@@ -627,6 +629,7 @@ def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
             db_path=db_file,
         )
 
+        # 取消夜間時段限制後，白天閒置且配額充裕時亦應觸發草擬循環
         r_day = disp.run_auto_dispatch_cycle(
             db_path=db_file,
             now=day_now,
@@ -634,9 +637,12 @@ def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
             draft_dispatcher_fn=fake_draft_dispatch,
             live_agents=[],
         )
-        assert r_day["triggered"] is False
-        assert r_day["reason"] == "no_ready_items_outside_nightly_window"
-
+        assert r_day["triggered"] is True
+        assert r_day["mode"] == "nightly_draft"
+        assert r_day["track"] == "track_a"
+        # 重置草擬狀態以接續測試同日夜間軌道 A
+        store.update_auto_dispatch_config({"active_draft_mode": "", "active_draft_item_id": "", "active_draft_agent": ""}, db_path=db_file)
+        draft_calls.clear()
         r_track_a = disp.run_auto_dispatch_cycle(
             db_path=db_file,
             now=night_now,

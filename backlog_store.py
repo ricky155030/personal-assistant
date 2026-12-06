@@ -583,42 +583,42 @@ def evaluate_auto_dispatch_timing(
     last_finish_dt = _parse_iso(cfg.get("last_auto_finish_at"))
     last_chat_dt = _parse_iso(cfg.get("last_user_chat_at"))
 
-    if last_finish_dt is None:
-        if last_chat_dt is None:
+    chat_elapsed_min = ((current - last_chat_dt).total_seconds() / 60.0) if last_chat_dt is not None else None
+    cooldown_elapsed_min = ((current - last_finish_dt).total_seconds() / 60.0) if last_finish_dt is not None else None
+
+    idle_ok = chat_elapsed_min is None or chat_elapsed_min >= idle_min
+    cooldown_ok = cooldown_elapsed_min is None or cooldown_elapsed_min >= cooldown_min
+
+    if idle_ok and cooldown_ok:
+        if last_finish_dt is None and last_chat_dt is None:
             return {"ready": True, "reason": "never_dispatched_and_no_recent_chat"}
-        chat_elapsed_min = (current - last_chat_dt).total_seconds() / 60.0
-        if chat_elapsed_min >= idle_min:
+        if last_finish_dt is None:
             return {"ready": True, "reason": f"idle_elapsed:{chat_elapsed_min:.1f}m>={idle_min}m"}
+        if last_chat_dt is None:
+            return {"ready": True, "reason": f"cooldown_elapsed:{cooldown_elapsed_min:.1f}m>={cooldown_min}m"}
+        return {
+            "ready": True,
+            "reason": f"idle_and_cooldown_ready:idle={chat_elapsed_min:.1f}m>={idle_min}m,cooldown={cooldown_elapsed_min:.1f}m>={cooldown_min}m",
+        }
+
+    rem_idle = (idle_min - chat_elapsed_min) if (chat_elapsed_min is not None and chat_elapsed_min < idle_min) else 0.0
+    rem_cooldown = (cooldown_min - cooldown_elapsed_min) if (cooldown_elapsed_min is not None and cooldown_elapsed_min < cooldown_min) else 0.0
+    if not idle_ok and not cooldown_ok:
+        return {
+            "ready": False,
+            "reason": f"waiting_idle_and_cooldown:idle={chat_elapsed_min:.1f}/{idle_min}m,cooldown={cooldown_elapsed_min:.1f}/{cooldown_min}m",
+            "remaining_minutes": round(max(rem_idle, rem_cooldown), 1),
+        }
+    if not idle_ok:
         return {
             "ready": False,
             "reason": f"waiting_idle:{chat_elapsed_min:.1f}m<{idle_min}m",
-            "remaining_minutes": round(idle_min - chat_elapsed_min, 1),
+            "remaining_minutes": round(rem_idle, 1),
         }
-
-    cooldown_elapsed_min = (current - last_finish_dt).total_seconds() / 60.0
-    has_chat_after_finish = last_chat_dt is not None and last_chat_dt > last_finish_dt
-
-    if not has_chat_after_finish:
-        if cooldown_elapsed_min >= cooldown_min:
-            return {"ready": True, "reason": f"cooldown_elapsed:{cooldown_elapsed_min:.1f}m>={cooldown_min}m"}
-        return {
-            "ready": False,
-            "reason": f"waiting_cooldown:{cooldown_elapsed_min:.1f}m<{cooldown_min}m",
-            "remaining_minutes": round(cooldown_min - cooldown_elapsed_min, 1),
-        }
-
-    chat_elapsed_min = (current - last_chat_dt).total_seconds() / 60.0
-    if cooldown_elapsed_min >= cooldown_min:
-        return {"ready": True, "reason": f"cooldown_first:{cooldown_elapsed_min:.1f}m>={cooldown_min}m"}
-    if chat_elapsed_min >= idle_min:
-        return {"ready": True, "reason": f"idle_first:{chat_elapsed_min:.1f}m>={idle_min}m"}
-
-    rem_cooldown = cooldown_min - cooldown_elapsed_min
-    rem_idle = idle_min - chat_elapsed_min
     return {
         "ready": False,
-        "reason": f"waiting_first_of_cooldown_or_idle:cooldown={cooldown_elapsed_min:.1f}/{cooldown_min}m,idle={chat_elapsed_min:.1f}/{idle_min}m",
-        "remaining_minutes": round(min(rem_cooldown, rem_idle), 1),
+        "reason": f"waiting_cooldown:{cooldown_elapsed_min:.1f}m<{cooldown_min}m",
+        "remaining_minutes": round(rem_cooldown, 1),
     }
 
 
