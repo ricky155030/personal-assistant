@@ -3640,8 +3640,7 @@ struct GeminiMessageRow: View {
                                 .font(.caption2)
                                 .foregroundColor(message.isUnread ? .cyan.opacity(0.9) : Color(white: 0.48))
                         }
-
-                    // 語音朗讀 / 停止按鈕（自由選字已收斂至長按選單，維持標題列乾淨單行）
+                    }
                     if !message.content.isEmpty {
                         Button(action: onTapSpeak) {
                             Image(systemName: isCurrentlySpeaking ? "stop.circle.fill" : "speaker.wave.2")

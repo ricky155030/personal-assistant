@@ -1308,14 +1308,15 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     isUnread: itemIsUnread
                 )
                 rebuilt.append(aMsg)
+                if itemIsUnread {
                     detectedUnreadCount += 1
                     if detectedFirstUnreadId == nil {
                         detectedFirstUnreadId = addedUserId ?? aMsg.id
                     }
                     if let tid = item.resolvedTurnId {
                         maxUnreadId = max(maxUnreadId ?? tid, tid)
+                    }
                 }
-            }
 
             if !item.timestamp.isEmpty {
                 latestTs = item.timestamp
