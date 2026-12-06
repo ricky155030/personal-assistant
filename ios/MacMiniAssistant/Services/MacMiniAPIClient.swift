@@ -529,6 +529,7 @@ public final class MacMiniAPIClient {
                             }
                             let turnId = (json["turn_id"] as? NSNumber)?.intValue
                             continuation.yield(.done(
+                                fullReply: fullReply,
                                 latency: latency,
                                 thinkingLevel: thinkingLevel,
                                 reportUrl: reportUrl,
