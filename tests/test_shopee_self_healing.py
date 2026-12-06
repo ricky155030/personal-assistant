@@ -421,7 +421,258 @@ def test_publish_retry_uses_cdp_dismiss_blocking_modals():
     assert "_dismiss_blocking_modals(draft_session)" in source
 
 
-def test_image_host_priority_prefers_imgur_and_uguu_over_pomf2():
+def test_image_host_priority_and_three_tier_fallback(monkeypatch, tmp_path):
     source = SHOPEE_TOOL_PATH.read_text(encoding="utf-8")
     assert "IMGUR_CLIENT_ID" in source
-    assert source.index("uguu.se/upload.php") < source.index("pomf2.lain.la/upload.php")
+    assert "uguu.se" not in source
+    assert "pomf2.lain.la" not in source
+    assert (
+        source.index("freeimage.host/api/1/upload")
+        < source.index("beeimg.com/api/upload/file/json/")
+        < source.index("tmpfiles.org/api/v1/upload")
+    )
+
+    import io
+
+    ns = _load_shopee_symbols(
+        "_is_valid_direct_image_url",
+        "_normalize_tmpfiles_direct_url",
+        "upload_image_to_public_url",
+    )
+    ns["io"] = io
+    ns["prepare_jpeg_bytes"] = lambda p: b"fake-jpeg-bytes"
+
+    assert ns["_normalize_tmpfiles_direct_url"]("https://tmpfiles.org/12345/item.jpg") == "https://tmpfiles.org/dl/12345/item.jpg"
+    assert ns["_is_valid_direct_image_url"]("https://iili.io/ox3XmuI.jpg") is True
+    assert ns["_is_valid_direct_image_url"]("https://beeimg.com/images/abc.jpg") is True
+    assert ns["_is_valid_direct_image_url"]("https://tmpfiles.org/dl/12345/item.jpg") is True
+    assert ns["_is_valid_direct_image_url"]("https://freeimage.host/i/not-direct") is False
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeRequests:
+        def __init__(self, behavior):
+            self.behavior = behavior
+            self.calls = []
+
+        def post(self, url, **kwargs):
+            self.calls.append(url)
+            return self.behavior(url, kwargs)
+
+    dummy_img = tmp_path / "sample.jpg"
+    dummy_img.write_bytes(b"123")
+    monkeypatch.delenv("IMGUR_CLIENT_ID", raising=False)
+
+    # 1. Freeimage succeeds first
+    req1 = _FakeRequests(
+        lambda u, kw: _Resp(200, {"image": {"url": "https://iili.io/first123.jpg"}})
+    )
+    ns["requests"] = req1
+    assert ns["upload_image_to_public_url"](str(dummy_img)) == "https://iili.io/first123.jpg"
+    assert req1.calls == ["https://freeimage.host/api/1/upload"]
+
+    # 2. Freeimage fails -> falls back to BeeIMG
+    def _freeimage_down(url, kw):
+        if "freeimage.host" in url:
+            raise RuntimeError("freeimage timeout")
+        return _Resp(200, {"files": {"url": "https://beeimg.com/images/fallback2.jpg"}})
+
+    req2 = _FakeRequests(_freeimage_down)
+    ns["requests"] = req2
+    assert ns["upload_image_to_public_url"](str(dummy_img)) == "https://beeimg.com/images/fallback2.jpg"
+    assert req2.calls == [
+        "https://freeimage.host/api/1/upload",
+        "https://beeimg.com/api/upload/file/json/",
+    ]
+
+    # 3. Freeimage returns non-direct URL & BeeIMG returns 500 -> falls back to Tmpfiles with /dl/ rewrite
+    def _both_fail(url, kw):
+        if "freeimage.host" in url:
+            return _Resp(200, {"image": {"url": "https://freeimage.host/i/html-page"}})
+        if "beeimg.com" in url:
+            return _Resp(500, {})
+        return _Resp(200, {"data": {"url": "https://tmpfiles.org/98765/product.jpg"}})
+
+    req3 = _FakeRequests(_both_fail)
+    ns["requests"] = req3
+    assert ns["upload_image_to_public_url"](str(dummy_img)) == "https://tmpfiles.org/dl/98765/product.jpg"
+    assert len(req3.calls) == 3
+
+
+def test_upload_excel_timeout_recovers_via_draft_autofill_and_publish(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    ns = _load_shopee_symbols("upload_excel_to_shopee", "_get_session_url")
+    ns["Path"] = Path
+
+    excel_file = tmp_path / "Shopee_Batch_Test.xlsx"
+    excel_file.write_bytes(b"PK\x03\x04dummy")
+
+    events = []
+
+    class _FakeSession:
+        def __init__(self, tid):
+            self.tid = tid
+            self.url = "about:blank"
+
+        def navigate(self, url, wait_sec=0.0):
+            self.url = url
+            events.append(("navigate", self.tid, url))
+
+        def wait_for_ready(self, timeout=10.0):
+            return True
+
+        def get_url(self):
+            return self.url
+
+    class _FakeClient:
+        def __init__(self):
+            self.counter = 0
+            self.closed = []
+
+        @contextmanager
+        def session_lock(self, name, timeout=60.0):
+            yield
+
+        def create_background_target(self, url, background=True):
+            self.counter += 1
+            return f"tid-{self.counter}"
+
+        @contextmanager
+        def connect_target(self, tid, timeout=30.0):
+            yield _FakeSession(tid)
+
+        def close_target(self, tid):
+            self.closed.append(tid)
+
+    fake_client = _FakeClient()
+    ns["ensure_chrome_assistant"] = lambda port=9223: fake_client
+    ns["_is_shopee_login_url"] = lambda u: False
+    ns["_is_shopee_verification_url"] = lambda u: False
+    ns["normalize_condition"] = lambda raw, title="", description="": "全新"
+    ns["_cdp_set_file_input"] = lambda s, p, selector="", timeout=15.0: events.append(("upload_file", p))
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_dismiss_blocking_modals"] = lambda s: 0
+    ns["_cleanup_shopee_cdp_targets"] = lambda: None
+    ns["_is_publish_succeeded"] = lambda s: True
+    ns["_match_live_product_row"] = lambda rows, expected_title="", expected_price=None, claimed_ids=None: "9988776655"
+
+    class _Btn:
+        def count(self):
+            return 1
+
+        def scroll_into_view_if_needed(self):
+            pass
+
+        def click(self):
+            events.append(("click_publish",))
+
+    ns["_locate_publish_button"] = lambda s: _Btn()
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "eds-table__body-row" in expr and "product-row" not in expr:
+            return [[excel_file.name, "處理中"]]
+        if "draft-product-list-table-row" in expr:
+            return [
+                {
+                    "title": "測試限量模型公仔",
+                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/55667788",
+                    "item_id": "55667788",
+                }
+            ]
+        if "hasFilledTitle && hasPublishBtn" in expr:
+            return True
+        if "product-row" in expr:
+            return [{"text": "測試限量模型公仔\nID: 9988776655\nNT$590"}]
+        return None
+
+    autofill_calls = []
+
+    def _fake_autofill(session, title, category_id=None, condition=None, product_description=""):
+        autofill_calls.append((title, category_id, condition))
+        return {"材質": "PVC"}, []
+
+    ns["_cdp_eval"] = _fake_eval
+    ns["auto_fill_unresolved_attributes"] = _fake_autofill
+    monkeypatch.setenv("SHOPEE_SHOP_ID", "123456")
+
+    res = ns["upload_excel_to_shopee"](
+        str(excel_file),
+        timeout_sec=0.05,
+        expected_title=["測試限量模型公仔"],
+        expected_meta=[{"title": "測試限量模型公仔", "category_id": "100636", "condition": "全新", "price": 590}],
+    )
+
+    assert res["status"] == "success"
+    assert res.get("recovered_from_timeout") is True
+    assert res["item_id"] == "9988776655"
+    assert res["live_url"] == "https://shopee.tw/product/123456/9988776655"
+    assert autofill_calls == [("測試限量模型公仔", "100636", "全新")]
+    assert ("navigate", "tid-2", "https://seller.shopee.tw/portal/product/list/unpublished/draft") in events
+    assert ("navigate", "tid-2", "https://seller.shopee.tw/portal/product/unpublished/55667788") in events
+    assert ("click_publish",) in events
+    assert fake_client.closed == ["tid-1", "tid-2"]
+
+
+def test_upload_excel_timeout_returns_uploaded_pending_when_draft_missing(tmp_path):
+    from contextlib import contextmanager
+
+    ns = _load_shopee_symbols("upload_excel_to_shopee", "_get_session_url")
+    ns["Path"] = Path
+
+    excel_file = tmp_path / "Shopee_Batch_Empty.xlsx"
+    excel_file.write_bytes(b"PK\x03\x04dummy")
+
+    class _FakeSession:
+        def __init__(self):
+            self.url = "about:blank"
+
+        def navigate(self, url, wait_sec=0.0):
+            self.url = url
+
+        def wait_for_ready(self, timeout=10.0):
+            return True
+
+        def get_url(self):
+            return self.url
+
+    class _FakeClient:
+        def __init__(self):
+            self.counter = 0
+            self.closed = []
+
+        @contextmanager
+        def session_lock(self, name, timeout=60.0):
+            yield
+
+        def create_background_target(self, url, background=True):
+            self.counter += 1
+            return f"tid-{self.counter}"
+
+        @contextmanager
+        def connect_target(self, tid, timeout=30.0):
+            yield _FakeSession()
+
+        def close_target(self, tid):
+            self.closed.append(tid)
+
+    fake_client = _FakeClient()
+    ns["ensure_chrome_assistant"] = lambda port=9223: fake_client
+    ns["_is_shopee_login_url"] = lambda u: False
+    ns["_is_shopee_verification_url"] = lambda u: False
+    ns["normalize_condition"] = lambda raw, title="", description="": "全新"
+    ns["_cdp_set_file_input"] = lambda s, p, selector="", timeout=15.0: None
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_cleanup_shopee_cdp_targets"] = lambda: None
+    ns["_cdp_eval"] = lambda s, expr, *a, **kw: []
+
+    res = ns["upload_excel_to_shopee"](str(excel_file), timeout_sec=0.05, expected_title=["不存在商品"])
+    assert res["status"] == "uploaded_pending"
+    assert "recovered_from_timeout" not in res
+    assert fake_client.closed == ["tid-1", "tid-2"]

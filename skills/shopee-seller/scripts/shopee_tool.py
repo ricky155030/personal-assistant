@@ -212,11 +212,36 @@ def prepare_jpeg_bytes(image_path: str, max_bytes: int = 1800 * 1024) -> bytes:
             os.remove(temp_jpg)
 
 
+def _is_valid_direct_image_url(url: str) -> bool:
+    """驗證回傳網址為有效公開 HTTP(S) 圖片直連。"""
+    s = str(url or "").strip()
+    if not (s.startswith("http://") or s.startswith("https://")):
+        return False
+    parsed = urllib.parse.urlparse(s)
+    if not parsed.netloc:
+        return False
+    path_lower = parsed.path.lower()
+    if path_lower.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return True
+    if "/dl/" in path_lower and parsed.netloc.endswith("tmpfiles.org"):
+        return True
+    return False
+
+
+def _normalize_tmpfiles_direct_url(page_url: str) -> str:
+    """將 tmpfiles.org 頁面網址轉換為 /dl/ 直連下載路徑。"""
+    s = str(page_url or "").strip()
+    parsed = urllib.parse.urlparse(s)
+    if parsed.netloc.endswith("tmpfiles.org") and parsed.path and not parsed.path.startswith("/dl/"):
+        return urllib.parse.urlunparse(parsed._replace(path=f"/dl{parsed.path}"))
+    return s
+
+
 def upload_image_to_public_url(image_path_or_url: str) -> str:
     """
     若傳入已經是 http/https URL 則直接回傳；
     若是本機檔案路徑，轉檔壓縮後上傳至臨時圖床取得直連 .jpg URL。
-    支援多圖床自動備援容錯：Imgur (若有 IMGUR_CLIENT_ID) -> uguu.se -> tmpfiles.org -> pomf2.lain.la。
+    支援多圖床自動備援容錯：Imgur (若有 IMGUR_CLIENT_ID) -> Freeimage.host -> BeeIMG -> Tmpfiles.org (/dl/)。
     """
     s = str(image_path_or_url).strip()
     if not s:
@@ -225,7 +250,7 @@ def upload_image_to_public_url(image_path_or_url: str) -> str:
         return s
 
     jpg_bytes = prepare_jpeg_bytes(s)
-    ua_headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+    ua_headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
 
     # 0. 若有設定 IMGUR_CLIENT_ID，優先使用 Imgur 官方匿名上傳（CDN 最穩定）
     imgur_cid = (os.getenv("IMGUR_CLIENT_ID") or "").strip()
@@ -239,30 +264,52 @@ def upload_image_to_public_url(image_path_or_url: str) -> str:
             )
             if r.status_code == 200:
                 res_json = r.json()
-                img_url = (res_json.get("data") or {}).get("link")
-                if img_url and str(img_url).startswith("https://"):
-                    return str(img_url).strip()
+                img_url = str((res_json.get("data") or {}).get("link") or "").strip()
+                if _is_valid_direct_image_url(img_url):
+                    return img_url
         except Exception as e:
             sys.stderr.write(f"[警告] Imgur 上傳失敗，嘗試備援圖床: {e}\n")
 
-    # 1. 優先使用 uguu.se (Pomf 結構，對蝦皮伺服器抓圖較友善，回傳直接 .jpg 圖檔連結)
+    # 1. 第一優先：Freeimage.host（回傳 iili.io 靜態直連 .jpg 網址）
     try:
         r = requests.post(
-            "https://uguu.se/upload.php",
-            files={"files[]": ("product.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            "https://freeimage.host/api/1/upload",
+            data={
+                "key": "6d207e02198a847aa98d0a2a901485a5",
+                "action": "upload",
+                "format": "json",
+            },
+            files={"source": ("product.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
             headers=ua_headers,
             timeout=15,
         )
         if r.status_code == 200:
             res_json = r.json()
-            if res_json.get("success") and res_json.get("files"):
-                img_url = res_json["files"][0].get("url")
-                if img_url and str(img_url).startswith("https://"):
-                    return str(img_url).strip()
+            img_obj = res_json.get("image") or {}
+            img_url = str(img_obj.get("url") or (img_obj.get("image") or {}).get("url") or "").strip()
+            if _is_valid_direct_image_url(img_url):
+                return img_url
     except Exception as e:
-        sys.stderr.write(f"[警告] uguu.se 上傳失敗，嘗試備援圖床: {e}\n")
+        sys.stderr.write(f"[警告] Freeimage.host 上傳失敗，嘗試備援圖床: {e}\n")
 
-    # 2. 備援圖床: tmpfiles.org (自動解析直連圖檔連結)
+    # 2. 第二備援：BeeIMG（免金鑰直接回傳 .jpg 網址）
+    try:
+        r = requests.post(
+            "https://beeimg.com/api/upload/file/json/",
+            files={"file": ("product.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
+            headers=ua_headers,
+            timeout=15,
+        )
+        if r.status_code == 200:
+            res_json = r.json()
+            files_obj = res_json.get("files") or {}
+            img_url = str(files_obj.get("url") or "").strip()
+            if _is_valid_direct_image_url(img_url):
+                return img_url
+    except Exception as e:
+        sys.stderr.write(f"[警告] BeeIMG 上傳失敗，嘗試備援圖床: {e}\n")
+
+    # 3. 第三備援：Tmpfiles.org（自動轉換為 /dl/ 直連下載路徑）
     try:
         r = requests.post(
             "https://tmpfiles.org/api/v1/upload",
@@ -272,34 +319,14 @@ def upload_image_to_public_url(image_path_or_url: str) -> str:
         )
         if r.status_code == 200:
             res_json = r.json()
-            page_url = (res_json.get("data") or {}).get("url")
-            if page_url and str(page_url).startswith("https://"):
-                r_page = requests.get(page_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-                m = re.search(r'id=[\"\']img_preview[\"\']\s+src=[\"\']([^\"\']+)[\"\']', r_page.text)
-                if m:
-                    return m.group(1).strip()
+            page_url = str((res_json.get("data") or {}).get("url") or "").strip()
+            direct_url = _normalize_tmpfiles_direct_url(page_url)
+            if _is_valid_direct_image_url(direct_url):
+                return direct_url
     except Exception as e:
-        sys.stderr.write(f"[警告] tmpfiles.org 上傳失敗，嘗試備援圖床: {e}\n")
-
-    # 3. 最後備援: pomf2.lain.la（偶爾會被蝦皮下載端擋住，故放最後）
-    try:
-        r = requests.post(
-            "https://pomf2.lain.la/upload.php",
-            files={"files[]": ("product.jpg", io.BytesIO(jpg_bytes), "image/jpeg")},
-            headers=ua_headers,
-            timeout=15,
-        )
-        if r.status_code == 200:
-            res_json = r.json()
-            if res_json.get("success") and res_json.get("files"):
-                img_url = res_json["files"][0].get("url")
-                if img_url and str(img_url).startswith("https://"):
-                    return str(img_url).strip()
-    except Exception as e:
-        sys.stderr.write(f"[警告] pomf2.lain.la 上傳失敗: {e}\n")
+        sys.stderr.write(f"[警告] Tmpfiles.org 上傳失敗: {e}\n")
 
     raise RuntimeError(f"所有圖床上傳皆失敗 ({image_path_or_url})")
-
 
 def upload_images_parallel(images: list, max_workers: int = 4) -> list:
     """
@@ -2078,10 +2105,10 @@ def _match_live_product_row(rows: list, expected_title: str, expected_price: Opt
     return None
 
 
-def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_title: Optional[Union[str, List[str]]] = None, expected_meta: Optional[List[dict]] = None) -> dict:
+def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_title: Optional[Union[str, List[str]]] = None, expected_meta: Optional[List[dict]] = None) -> dict:
     """
     透過 Chrome-Assistant (純原生 WebSocket CDP，複用 browser-relay) 自動將批次 Excel 上傳至蝦皮賣家中心，
-    並即時等待上傳狀態檢核、草稿頁必填屬性自愈、離開草稿頁硬門檻驗證與架上商品精準反查。
+    並即時等待上傳狀態檢核（逾時未見失敗時自動接續前往草稿箱偵測新草稿）、草稿頁必填屬性自愈、離開草稿頁硬門檻驗證與架上商品精準反查。
     expected_meta: [{title, category_id, condition, description, price}]
     """
     excel_p = Path(excel_path).expanduser().resolve()
@@ -2163,6 +2190,8 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_titl
                 target_name = excel_p.name
                 latest_record = None
                 success = False
+                failed = False
+                timed_out = False
 
                 while time.perf_counter() - start_t < timeout_sec:
                     time.sleep(0.6)
@@ -2184,13 +2213,19 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_titl
                             latest_record = rec
                             if any("成功" in col for col in rec):
                                 success = True
+                            elif any("失敗" in col for col in rec):
+                                failed = True
                             break
 
-                    if success or (latest_record and any("失敗" in col for col in latest_record)):
+                    if success or failed:
                         break
+                else:
+                    timed_out = True
+                    sys.stderr.write(f"[ShopeeImport] 批次匯入檢核輪詢達 {timeout_sec}s 逾時（紀錄={latest_record}），主動前往草稿箱偵測接續補填...\n")
 
             published_products = []
-            if success:
+            recovered_from_timeout = False
+            if success or (timed_out and not failed):
                 try:
                     draft_tid = cdp_client.create_background_target("about:blank", background=True)
                     with cdp_client.connect_target(draft_tid, timeout=30.0) as draft_session:
@@ -2445,12 +2480,20 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_titl
                 except Exception as e:
                     published_products.append({"error": str(e)})
 
+            if not success and timed_out and not failed:
+                valid_drafts = [p for p in published_products if isinstance(p, dict) and p.get("item_id")]
+                if valid_drafts:
+                    success = True
+                    recovered_from_timeout = True
+
             res = {
-                "status": "success" if success else ("failed" if latest_record and any("失敗" in col for col in latest_record) else "uploaded_pending"),
+                "status": "success" if success else ("failed" if failed else "uploaded_pending"),
                 "file": str(excel_p),
                 "record": latest_record,
-                "unpublished_url": "https://seller.shopee.tw/portal/product/list/unpublished/draft"
+                "unpublished_url": "https://seller.shopee.tw/portal/product/list/unpublished/draft",
             }
+            if recovered_from_timeout:
+                res["recovered_from_timeout"] = True
             res["products"] = published_products
             if published_products:
                 res["product"] = published_products[0]
@@ -2558,16 +2601,14 @@ def main():
     # 9. upload-batch (直接上傳現有 Excel)
     p_upb = subparsers.add_parser("upload-batch", help="將現有批次 Excel 檔案上傳至蝦皮賣家中心（需先在 Chrome-Assistant 登入）")
     p_upb.add_argument("excel_path", help="Excel 檔案路徑")
-    p_upb.add_argument("--timeout", type=int, default=40, help="等待上傳檢核超時秒數 (預設 40)")
+    p_upb.add_argument("--timeout", type=int, default=60, help="等待上傳檢核超時秒數 (預設 60)")
 
     # 10. upload-direct (一步到位：單次直接打包上傳並取得商品連結)
     p_upd = subparsers.add_parser("upload-direct", help="單次直接生成 Excel、自動上傳蝦皮賣家中心並擷取商品連結（一步到位，單對話即上傳）")
     p_upd.add_argument("payload", nargs="?", help="JSON 格式的單筆商品物件或包含 items 的陣列")
     p_upd.add_argument("--input-file", "-i", help="從 JSON 檔案讀取商品資料")
     p_upd.add_argument("--output", "-o", help="指定輸出 .xlsx 路徑")
-    p_upd.add_argument("--timeout", type=int, default=40, help="等待上傳檢核超時秒數 (預設 40)")
-
-    # 11. generate-batch (單次直接產出 Excel)
+    p_upd.add_argument("--timeout", type=int, default=60, help="等待上傳檢核超時秒數 (預設 60)")
     p_gen = subparsers.add_parser("generate-batch", help="單次直接生成全新批次的蝦皮上架 Excel 檔案")
     p_gen.add_argument("payload", nargs="?", help="JSON 格式的商品陣列或包含 items 的物件")
     p_gen.add_argument("--input-file", "-i", help="從 JSON 檔案讀取商品資料")

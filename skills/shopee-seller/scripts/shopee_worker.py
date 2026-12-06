@@ -171,7 +171,7 @@ def run_worker(payload_file: str, task_id: str):
             if it.get("title")
         ]
         print(f"\n[步驟 2/3] 透過 Chrome-Assistant 連線蝦皮賣家中心執行匯入與自動發布 ({len(items)} 件商品)...")
-        upload_res = shopee_tool.upload_excel_to_shopee(excel_path, timeout_sec=50, expected_title=all_titles, expected_meta=all_meta)
+        upload_res = shopee_tool.upload_excel_to_shopee(excel_path, timeout_sec=60, expected_title=all_titles, expected_meta=all_meta)
         print(f"✅ 上傳結果: {json.dumps(upload_res, ensure_ascii=False)}")
 
         if upload_res.get("status") == "failed":
@@ -272,7 +272,7 @@ def run_worker(payload_file: str, task_id: str):
                 f"ℹ️ **蝦皮批次上傳已完成匯入**\n\n"
                 f"* 📦 **商品名稱**：{item_title}\n"
                 f"* 📄 **批次檔案**：`{Path(excel_path).name}`\n"
-                f"* 🔗 **賣家中心草稿列表**：\nhttps://seller.shopee.tw/portal/product/list/unpublished/draft](https://seller.shopee.tw/portal/product/list/unpublished/draft)"
+                f"* 🔗 **賣家中心草稿列表**：\nhttps://seller.shopee.tw/portal/product/list/unpublished/draft"
                 f"{learned_note}"
             )
 
