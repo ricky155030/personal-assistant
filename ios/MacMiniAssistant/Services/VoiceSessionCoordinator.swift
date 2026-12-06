@@ -1317,8 +1317,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                         maxUnreadId = max(maxUnreadId ?? tid, tid)
                     }
                 }
-
-            if !item.timestamp.isEmpty {
+            }
                 latestTs = item.timestamp
             }
         }
