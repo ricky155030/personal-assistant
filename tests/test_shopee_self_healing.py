@@ -676,3 +676,164 @@ def test_upload_excel_timeout_returns_uploaded_pending_when_draft_missing(tmp_pa
     assert res["status"] == "uploaded_pending"
     assert "recovered_from_timeout" not in res
     assert fake_client.closed == ["tid-1", "tid-2"]
+
+
+def test_cdp_eval_invokes_no_arg_arrow_and_function_expressions():
+    ns = _load_shopee_symbols("_cdp_eval")
+    calls = []
+
+    class _FakeSess:
+        def call_function(self, fn_decl, *args, await_promise=True, timeout=15.0):
+            calls.append(("call_function", fn_decl, args, await_promise, timeout))
+            return {"ok": True}
+
+        def evaluate(self, expr, await_promise=True, timeout=15.0):
+            calls.append(("evaluate", expr, await_promise, timeout))
+            return 42
+
+    sess = _FakeSess()
+    assert ns["_cdp_eval"](sess, "() => ({ ok: true })", await_promise=False) == 42
+    assert ns["_cdp_eval"](sess, "async () => 123") == 42
+    assert ns["_cdp_eval"](sess, "function() { return 1; }") == 42
+    assert ns["_cdp_eval"](sess, "(x) => x + 1", 5) == {"ok": True}
+    assert ns["_cdp_eval"](sess, "window.location.href", await_promise=False) == 42
+
+    assert calls[0] == ("evaluate", "(() => ({ ok: true }))()", False, 15.0)
+    assert calls[1] == ("evaluate", "(async () => 123)()", True, 15.0)
+    assert calls[2] == ("evaluate", "(function() { return 1; })()", True, 15.0)
+    assert calls[3][0] == "call_function"
+    assert calls[4] == ("evaluate", "window.location.href", False, 15.0)
+
+
+def test_cdp_set_file_input_dispatches_input_and_change_events():
+    ns = _load_shopee_symbols("_cdp_set_file_input", "_cdp_eval")
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0, poll=0.25: True
+    sent = []
+    dispatched = []
+
+    class _FakeSess:
+        def send(self, method, params=None, timeout=10.0):
+            sent.append((method, params))
+            if method == "DOM.getDocument":
+                return {"root": {"nodeId": 1}}
+            if method == "DOM.querySelector":
+                return {"nodeId": 7}
+            return {}
+
+        def call_function(self, fn_decl, *args, await_promise=True, timeout=15.0):
+            dispatched.append((fn_decl, args))
+            return True
+
+    ns["_cdp_set_file_input"](_FakeSess(), "/tmp/batch.xlsx", selector='input[type="file"]')
+    assert ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/tmp/batch.xlsx"]}) in sent
+    assert len(dispatched) == 1
+    assert dispatched[0][1] == ('input[type="file"]',)  
+    assert "dispatchEvent(new Event('input'" in dispatched[0][0]
+    assert "dispatchEvent(new Event('change'" in dispatched[0][0]
+
+
+def test_upload_excel_waits_for_draft_spa_hydration_and_import_record(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    ns = _load_shopee_symbols("upload_excel_to_shopee", "_get_session_url")
+    ns["Path"] = Path
+
+    excel_file = tmp_path / "Shopee_Batch_Hydrate.xlsx"
+    excel_file.write_bytes(b"PK\x03\x04dummy")
+
+    class _FakeSession:
+        def __init__(self, tid):
+            self.tid = tid
+            self.url = "about:blank"
+
+        def navigate(self, url, wait_sec=0.0):
+            self.url = url
+
+        def wait_for_ready(self, timeout=10.0):
+            return True
+
+        def get_url(self):
+            return self.url
+
+    class _FakeClient:
+        def __init__(self):
+            self.counter = 0
+            self.closed = []
+
+        @contextmanager
+        def session_lock(self, name, timeout=60.0):
+            yield
+
+        def create_background_target(self, url, background=True):
+            self.counter += 1
+            return f"tid-{self.counter}"
+
+        @contextmanager
+        def connect_target(self, tid, timeout=30.0):
+            yield _FakeSession(tid)
+
+        def close_target(self, tid):
+            self.closed.append(tid)
+
+    fake_client = _FakeClient()
+    ns["ensure_chrome_assistant"] = lambda port=9223: fake_client
+    ns["_is_shopee_login_url"] = lambda u: False
+    ns["_is_shopee_verification_url"] = lambda u: False
+    ns["normalize_condition"] = lambda raw, title="", description="": "全新"
+    ns["_cdp_set_file_input"] = lambda s, p, selector="", timeout=15.0: None
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_dismiss_blocking_modals"] = lambda s: 0
+    ns["_cleanup_shopee_cdp_targets"] = lambda: None
+    ns["_is_publish_succeeded"] = lambda s: True
+    ns["_match_live_product_row"] = lambda rows, expected_title="", expected_price=None, claimed_ids=None: "7788990011"
+    ns["auto_fill_unresolved_attributes"] = lambda *a, **kw: ({}, [])
+
+    class _Btn:
+        def count(self):
+            return 1
+
+        def scroll_into_view_if_needed(self):
+            pass
+
+        def click(self):
+            pass
+
+    ns["_locate_publish_button"] = lambda s: _Btn()
+
+    state = {"import_polls": 0, "draft_polls": 0}
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "eds-table__body-row" in expr and "product-row" not in expr:
+            state["import_polls"] += 1
+            if state["import_polls"] < 2:
+                return []
+            return [[excel_file.name, "1/1", "上傳成功", f"2026/12/06 {excel_file.name} 1/1 上傳成功"]]
+        if "draft-product-list-table-row" in expr:
+            state["draft_polls"] += 1
+            if state["draft_polls"] < 3:
+                return []
+            return [
+                {
+                    "title": "【全新現貨】經典酒瓶環保購物袋",
+                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254373205](https://seller.shopee.tw/portal/product/unpublished/1254373205)",
+                    "item_id": "1254373205",
+                }
+            ]
+        if "目前沒有商品" in expr:
+            return False
+        if "hasFilledTitle && hasPublishBtn" in expr:
+            return True
+        if "product-row" in expr:
+            return [{"text": "【全新現貨】經典酒瓶環保購物袋\n商品 ID: 7788990011\nNT$200"}]
+        return None
+
+    ns["_cdp_eval"] = _fake_eval
+    monkeypatch.setenv("SHOPEE_SHOP_ID", "123456")
+
+    res = ns["upload_excel_to_shopee"](str(excel_file), timeout_sec=5.0, expected_title=["【全新現貨】經典酒瓶環保購物袋"], expected_meta=[{"title": "【全新現貨】經典酒瓶環保購物袋", "category_id": "100093", "condition": "全新", "price": 200}])
+
+    assert res["status"] == "success"
+    assert res["record"] is not None and any("上傳成功" in col for col in res["record"])
+    assert state["draft_polls"] == 3
+    assert res["item_id"] == "7788990011"
+    assert fake_client.closed == ["tid-1", "tid-2"]

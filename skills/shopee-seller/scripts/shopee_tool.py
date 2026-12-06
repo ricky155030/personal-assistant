@@ -911,10 +911,13 @@ def ask_agy_attribute_decision(field_name: str, options: list, product_title: st
 
 
 def _cdp_eval(session, expression: str, *args, await_promise: bool = True, timeout: float = 15.0):
-    """原生 CDPSession 統一求值封裝：支援無參數表達式或傳參箭頭函式。"""
+    """原生 CDPSession 統一求值封裝：支援無參數表達式、無參數箭頭函式/IIFE 與帶參數函式呼叫。"""
+    expr = (expression or "").strip()
     if args:
-        return session.call_function(expression, *args, await_promise=await_promise, timeout=timeout)
-    return session.evaluate(expression, await_promise=await_promise, timeout=timeout)
+        return session.call_function(expr, *args, await_promise=await_promise, timeout=timeout)
+    if re.match(r"^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>", expr) or re.match(r"^(?:async\s+)?function\b", expr):
+        expr = f"({expr})()"
+    return session.evaluate(expr, await_promise=await_promise, timeout=timeout)
 
 
 def _cdp_press_escape(session) -> None:
@@ -930,7 +933,7 @@ def _cdp_wait_for_selector(session, selector: str, timeout: float = 10.0, poll: 
 
 
 def _cdp_set_file_input(session, file_path: str, selector: str = 'input[type="file"]', timeout: float = 15.0) -> None:
-    """透過原生 CDP DOM.getDocument / DOM.querySelector / DOM.setFileInputFiles 設定檔案輸入框。"""
+    """透過原生 CDP DOM.getDocument / DOM.querySelector / DOM.setFileInputFiles 設定檔案輸入框並派發 input/change 事件。"""
     if not _cdp_wait_for_selector(session, selector, timeout=timeout):
         raise RuntimeError(f"找不到檔案上傳節點: {selector}")
     session.send("DOM.enable", timeout=5.0)
@@ -943,7 +946,22 @@ def _cdp_set_file_input(session, file_path: str, selector: str = 'input[type="fi
     if not node_id:
         raise RuntimeError(f"CDP DOM.querySelector 找不到節點: {selector}")
     session.send("DOM.setFileInputFiles", {"nodeId": node_id, "files": [str(file_path)]}, timeout=10.0)
-
+    try:
+        _cdp_eval(
+            session,
+            """(sel) => {
+                const inp = document.querySelector(sel);
+                if (!inp) return false;
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                inp.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+            }""",
+            selector,
+            await_promise=False,
+            timeout=4.0,
+        )
+    except Exception:
+        pass
 
 def _read_selector_value_cdp(session, label_text: str) -> str:
     """原生 CDP 讀取指定表單列目前下拉選單顯示文字（支援舊版 .eds-selector 與新版 .attribute-container / .product-attribute-item-*）。"""
@@ -2193,14 +2211,21 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                 failed = False
                 timed_out = False
 
+                poll_idx = 0
                 while time.perf_counter() - start_t < timeout_sec:
                     time.sleep(0.6)
+                    poll_idx += 1
                     try:
                         records = _cdp_eval(
                             upload_session,
                             """() => {
-                                const rows = Array.from(document.querySelectorAll('table tbody tr, .eds-table__body-row, .eds-table-body tr'));
-                                return rows.map(r => Array.from(r.querySelectorAll('td, .eds-table__cell')).map(c => c.innerText.trim()).filter(Boolean));
+                                const rows = Array.from(document.querySelectorAll('table tbody tr, .eds-table__body-row, .eds-table-body tr, tr'));
+                                return rows.map(r => {
+                                    const cells = Array.from(r.querySelectorAll('td, .eds-table__cell')).map(c => (c.innerText || '').trim()).filter(Boolean);
+                                    const rowTxt = (r.innerText || '').trim();
+                                    if (rowTxt && !cells.includes(rowTxt)) cells.push(rowTxt);
+                                    return cells;
+                                }).filter(arr => arr.length > 0);
                             }""",
                             await_promise=False,
                             timeout=6.0,
@@ -2209,16 +2234,37 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                         records = []
 
                     for rec in records:
-                        if any(target_name in col for col in rec):
+                        joined = " ".join(str(c) for c in rec)
+                        if target_name in joined or any(target_name in str(col) for col in rec):
                             latest_record = rec
-                            if any("成功" in col for col in rec):
+                            if "成功" in joined or any("成功" in str(col) for col in rec):
                                 success = True
-                            elif any("失敗" in col for col in rec):
+                            elif "失敗" in joined or any("失敗" in str(col) for col in rec):
                                 failed = True
                             break
 
                     if success or failed:
                         break
+
+                    # 逾 12 秒仍未見紀錄時，主動重整上傳紀錄區塊/重新切換頁籤促發列表刷新
+                    if poll_idx in (20, 45, 70):
+                        try:
+                            _cdp_eval(
+                                upload_session,
+                                """() => {
+                                    const btns = Array.from(document.querySelectorAll('button, [role="button"], [class*="refresh"], [aria-label*="重整"], [aria-label*="刷新"]'));
+                                    const refBtn = btns.find(b => /重整|刷新|Refresh/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+                                    if (refBtn) { refBtn.click(); return 'refresh'; }
+                                    const tabs = Array.from(document.querySelectorAll('[role="tab"], .eds-tabs__nav-tab, button, div, span'));
+                                    const upTab = tabs.find(el => (el.innerText || '').trim() === '上傳檔案');
+                                    if (upTab) { upTab.click(); return 'tab'; }
+                                    return false;
+                                }""",
+                                await_promise=False,
+                                timeout=4.0,
+                            )
+                        except Exception:
+                            pass
                 else:
                     timed_out = True
                     sys.stderr.write(f"[ShopeeImport] 批次匯入檢核輪詢達 {timeout_sec}s 逾時（紀錄={latest_record}），主動前往草稿箱偵測接續補填...\n")
@@ -2231,25 +2277,40 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                     with cdp_client.connect_target(draft_tid, timeout=30.0) as draft_session:
                         draft_session.navigate("https://seller.shopee.tw/portal/product/list/unpublished/draft", wait_sec=1.5)
                         draft_session.wait_for_ready(timeout=12.0)
-                        _cdp_wait_for_selector(draft_session, ".draft-product-list-table-row, .eds-table__row, tr", timeout=8.0)
+                        # 等待 SPA 商品連結實際渲染完成，避免僅掛載外框表格即提早結束
+                        _cdp_wait_for_selector(draft_session, "a[href*='/portal/product/unpublished/']", timeout=10.0)
 
                         extracted = []
-                        for _ in range(6):
+                        for _ in range(15):
                             time.sleep(0.8)
                             extracted = _cdp_eval(
                                 draft_session,
                                 """() => {
-                                    const rows = Array.from(document.querySelectorAll(".draft-product-list-table-row, .eds-table__row, tr"));
                                     const items = [];
+                                    const seen = new Set();
+                                    const rows = Array.from(document.querySelectorAll(".draft-product-list-table-row, .eds-table__row, tr"));
                                     for (const r of rows) {
                                         const linkEl = r.querySelector("a[href*='/portal/product/unpublished/'], a[href*='unpublished']");
                                         const titleEl = linkEl || r.querySelector(".product-name, [class*='title'], a");
-                                        if (linkEl && linkEl.href) {
+                                        if (linkEl && linkEl.href && !seen.has(linkEl.href)) {
+                                            seen.add(linkEl.href);
                                             items.push({
                                                 title: titleEl ? titleEl.innerText.trim() : "",
                                                 draft_url: linkEl.href,
                                                 item_id: linkEl.href.split("/").pop()
                                             });
+                                        }
+                                    }
+                                    if (!items.length) {
+                                        for (const a of Array.from(document.querySelectorAll("a[href*='/portal/product/unpublished/']"))) {
+                                            if (a.href && !seen.has(a.href)) {
+                                                seen.add(a.href);
+                                                items.push({
+                                                    title: (a.innerText || '').trim(),
+                                                    draft_url: a.href,
+                                                    item_id: a.href.split("/").pop()
+                                                });
+                                            }
                                         }
                                     }
                                     return items;
@@ -2259,7 +2320,18 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                             ) or []
                             if extracted:
                                 break
-
+                            is_empty_list = bool(_cdp_eval(
+                                draft_session,
+                                """() => {
+                                    const txt = (document.body.innerText || '');
+                                    const hasLink = Boolean(document.querySelector("a[href*='/portal/product/unpublished/']"));
+                                    return !hasLink && /尚未刊登\s*\(0\)|無商品|找不到商品|目前沒有商品/.test(txt);
+                                }""",
+                                await_promise=False,
+                                timeout=3.0,
+                            ))
+                            if is_empty_list:
+                                break
                         targets = []
                         if target_titles and extracted:
                             used_indices = set()
