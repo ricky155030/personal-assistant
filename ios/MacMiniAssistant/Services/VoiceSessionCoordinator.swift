@@ -1558,6 +1558,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     isUnread: itemIsUnread
                 )
                 addedUserId = uMsg.id
+                messages.append(uMsg)
                 changed = true
             }
             if !rText.isEmpty {
@@ -1572,6 +1573,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     isUnread: itemIsUnread
                 )
                 messages.append(aMsg)
+                changed = true
                 if itemIsUnread {
                     newlyDetectedUnreadCount += 1
                     if newlyDetectedFirstId == nil {
@@ -1579,9 +1581,9 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     }
                     if let tid = item.resolvedTurnId {
                         newlyDetectedMaxId = max(newlyDetectedMaxId ?? tid, tid)
+                    }
                 }
             }
-
             if !item.timestamp.isEmpty {
                 lastSyncedHistoryTimestamp = item.timestamp
             }
