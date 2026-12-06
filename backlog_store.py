@@ -770,15 +770,16 @@ def build_nightly_draft_prompt(
         return (
             f"請執行夜間 Backlog 規格草擬任務（軌道 A：消化既有 pending 提案）：\n"
             f"- 提案 ID：`{item.get('id')}`\n"
-            f"- 目標專案：`@{proj}`\n"
+            f"- 目前標記專案：`@{proj}`\n"
             f"- 提案標題：**{title}**\n"
             + (f"- 既有脈絡：{raw_ctx}\n" if raw_ctx else "")
             + (f"- 原始觸發：{src_q}\n" if src_q else "")
             + f"\n{read_only_guard}\n"
-            + "請先唯讀檢視目標專案相關檔案與架構（Grounding），將此提案補齊為完整結構化規格，"
+            + "請先唯讀檢視工作區各專案（如 `personal-assistant-prod`、`gemini-ai-gateway` 等）相關檔案與架構（Grounding），"
+            + "同時判斷此提案實際歸屬的目標專案（若目前為 `general` 或歸屬不精準，請依實際程式碼路徑修正為對應專案目錄名，如 `personal-assistant` 或 `gemini-ai-gateway`），將此提案補齊為完整結構化規格，"
             + f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
             + f"{spec_template}\n\n"
-            + 'JSON 格式：{"proposals": [{"item_id": "' + str(item.get("id", "")) + '", "project": "' + proj + '", "title": "精煉後標題", "context": "完整四要素 Markdown 規格"}]}'
+            + 'JSON 格式：{"proposals": [{"item_id": "' + str(item.get("id", "")) + '", "project": "實際歸屬專案目錄名（如 personal-assistant 或 gemini-ai-gateway）", "title": "精煉後標題", "context": "完整四要素 Markdown 規格"}]}'
         )
 
     projects_str = ", ".join(workspace_projects or ["personal-assistant-prod"])

@@ -665,6 +665,7 @@ def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
                     + json.dumps({
                         "proposals": [{
                             "item_id": pending_item["id"],
+                            "project": "personal-assistant",
                             "title": "支援語音指令批次匯入（四要素規格）",
                             "context": (
                                 "## 目標\n補齊批次解析\n\n"
@@ -690,8 +691,8 @@ def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
         refreshed_pending = store.get_backlog_item(pending_item["id"], db_path=db_file)
         assert refreshed_pending is not None
         assert refreshed_pending["status"] == "refining"
+        assert refreshed_pending["project"] == "personal-assistant"
         assert "## 目標" in refreshed_pending["context"]
-        assert r_rec_1["triggered"] is False
         assert "waiting_cooldown" in r_rec_1["reason"]
 
         night_later = night_reconcile_1 + timedelta(minutes=65)

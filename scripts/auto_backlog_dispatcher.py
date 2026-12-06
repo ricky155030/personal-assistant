@@ -283,10 +283,13 @@ def _reconcile_active_nightly_draft(
         if existing:
             prop = proposals[0] if proposals else {}
             refined_title = str(prop.get("title") or "").strip() or existing["title"]
+            raw_proj = str(prop.get("project") or "").strip()
+            refined_proj = raw_proj if raw_proj and raw_proj.lower() != "general" else (existing.get("project") or "general")
             refined_ctx = str(prop.get("context") or "").strip() or raw_output.strip() or existing.get("context", "")
             updated_item = update_backlog_item(
                 draft_item_id,
                 title=refined_title,
+                project=refined_proj,
                 context=refined_ctx,
                 status="refining",
                 db_path=db_path,
