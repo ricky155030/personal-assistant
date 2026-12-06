@@ -2,12 +2,11 @@
 """
 蝦皮賣家自動上架背景工作腳本 (Shopee Worker)
 由 TaskManager 以脫鉤獨立進程 (Detached Daemon) 啟動，職責：
-1. 讀取 payload JSON（包含 category_id, title, price, images 等）
-2. 執行平行圖床上傳與 Excel 批次檔生成
-3. 透過 Chrome-Assistant (Playwright CDP) 自動匯入賣家中心
-4. 跳轉未刊登草稿箱、核取「非限制級商品」並自動點擊「上架」
-5. 寫入任務結果快取至 data/shopee_tasks/<task_id>.json
-6. 主動調用 Telegram Bot API 發送推播通知給主人
+1. 前置登入探針（Pre-flight Gate）：第 1 秒透過純原生 WebSocket CDP 檢查登入狀態並自動帳密登入/等待 OTP
+2. 讀取 payload JSON（包含 category_id, title, price, images 等）並執行平行圖床上傳與 Excel 批次檔生成
+3. 透過 Chrome-Assistant (純原生 WebSocket CDP) 自動匯入賣家中心
+4. 跳轉未刊登草稿箱、自動巡檢補齊分類必填屬性與商品狀況並點擊「上架」
+5. 寫入任務結果快取至 data/shopee_tasks/<task_id>.json 並發送 Telegram 推播通知
 """
 
 import os
@@ -129,6 +128,11 @@ def run_worker(payload_file: str, task_id: str):
     start_time = time.perf_counter()
 
     try:
+        # 0. 前置登入探針（Pre-flight Gate）：第 1 秒先驗證賣家中心登入狀態，未登入則自動帳密登入並支援 OTP 接續
+        print("\n[步驟 0/3] 執行前置登入探針（Pre-flight Gate）...")
+        login_probe = shopee_tool.ensure_shopee_logged_in()
+        print(f"✅ 賣家中心登入狀態就緒: {login_probe.get('url', '')}")
+
         # 自動保障：若商品尚未配置官方白底宣傳照（cover_ 開頭），自動依標題檢索 1 張高清官方封面照置於 Slot 1
         for it in items:
             cur_images = it.get("images", [])
@@ -153,9 +157,19 @@ def run_worker(payload_file: str, task_id: str):
         excel_path = excel_res["output_file"]
         print(f"✅ 批次 Excel 已就緒: {excel_path}")
 
-        # 2. 透過 Chrome-Assistant CDP 匯入與發布（附上 title→category 對照，修復草稿頁分類斷鏈）
+        # 2. 透過 Chrome-Assistant CDP 匯入與發布（附上 title→category/price 對照，修復草稿頁分類斷鏈與撞號）
         all_titles = [it.get("title") for it in items if it.get("title")]
-        all_meta = [{"title": it.get("title"), "category_id": str(it.get("category_id", "")), "condition": it.get("condition", ""), "description": it.get("description", "")} for it in items if it.get("title")]
+        all_meta = [
+            {
+                "title": it.get("title"),
+                "category_id": str(it.get("category_id", "")),
+                "condition": it.get("condition", ""),
+                "description": it.get("description", ""),
+                "price": it.get("price"),
+            }
+            for it in items
+            if it.get("title")
+        ]
         print(f"\n[步驟 2/3] 透過 Chrome-Assistant 連線蝦皮賣家中心執行匯入與自動發布 ({len(items)} 件商品)...")
         upload_res = shopee_tool.upload_excel_to_shopee(excel_path, timeout_sec=50, expected_title=all_titles, expected_meta=all_meta)
         print(f"✅ 上傳結果: {json.dumps(upload_res, ensure_ascii=False)}")
@@ -193,8 +207,7 @@ def run_worker(payload_file: str, task_id: str):
         learned_note = ""
         if learned_rules:
             rules_str = "、".join([f"【{k} ➔ {v}】" for k, v in learned_rules.items()])
-            learned_note = f"\n\n───────────────\n🧠 **秘書備忘**：偵測到未知必填欄位，已由 agy 自動填答 {rules_str} 並固化至技能庫！"
-        # 卡住欄位明细：讓主人點草稿連結 30 秒手動補完，不用猜
+            learned_note = f"\n\n───────────────\n🧠 **秘書備忘**：偵測到未知必填欄位，已由系統自動填答 {rules_str} 並固化至技能庫！"
         stuck_note = ""
         _stuck = product_info.get("unresolved_fields") or []
         _ferrs = product_info.get("field_errors") or []
@@ -259,7 +272,7 @@ def run_worker(payload_file: str, task_id: str):
                 f"ℹ️ **蝦皮批次上傳已完成匯入**\n\n"
                 f"* 📦 **商品名稱**：{item_title}\n"
                 f"* 📄 **批次檔案**：`{Path(excel_path).name}`\n"
-                f"* 🔗 **賣家中心草稿列表**：\nhttps://seller.shopee.tw/portal/product/list/unpublished/draft"
+                f"* 🔗 **賣家中心草稿列表**：\nhttps://seller.shopee.tw/portal/product/list/unpublished/draft](https://seller.shopee.tw/portal/product/list/unpublished/draft)"
                 f"{learned_note}"
             )
 

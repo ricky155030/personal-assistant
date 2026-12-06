@@ -17,6 +17,7 @@ Shopee Seller Batch Excel Generator & Staging Tool (shopee-seller)
 """
 
 import argparse
+import base64
 import datetime
 import io
 import json
@@ -882,133 +883,295 @@ def ask_agy_attribute_decision(field_name: str, options: list, product_title: st
     return safe_default_option(clean_options)
 
 
-def _scope_row_for_label(draft_page, label_text: str):
-    """用 label 精確文字定位所屬表單容器，避免 has_text 子字串誤命中多列。"""
-    containers = draft_page.locator(".edit-row, .eds-form-item, .product-edit-form-item")
-    n = containers.count()
-    for i in range(n):
-        c = containers.nth(i)
-        try:
-            lab = c.locator("label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title").first
-            if lab.count() == 0:
-                continue
-            txt = (lab.inner_text() or "").replace("*", "").strip().split("\n")[0].strip()
-            if txt == label_text:
-                return c
-        except Exception:
-            continue
-    # 降級：子字串匹配
+def _cdp_eval(session, expression: str, *args, await_promise: bool = True, timeout: float = 15.0):
+    """原生 CDPSession 統一求值封裝：支援無參數表達式或傳參箭頭函式。"""
+    if args:
+        return session.call_function(expression, *args, await_promise=await_promise, timeout=timeout)
+    return session.evaluate(expression, await_promise=await_promise, timeout=timeout)
+
+
+def _cdp_press_escape(session) -> None:
     try:
-        fb = containers.filter(has_text=label_text)
-        if fb.count() > 0:
-            return fb.first
+        session.press_key("Escape")
     except Exception:
         pass
-    return None
 
-def _read_selector_value(row_loc) -> str:
+
+def _cdp_wait_for_selector(session, selector: str, timeout: float = 10.0, poll: float = 0.25) -> bool:
+    js = f"() => Boolean(document.querySelector({json.dumps(selector)}))"
+    return bool(session.wait_for_function(js, timeout=timeout, poll=poll))
+
+
+def _cdp_set_file_input(session, file_path: str, selector: str = 'input[type="file"]', timeout: float = 15.0) -> None:
+    """透過原生 CDP DOM.getDocument / DOM.querySelector / DOM.setFileInputFiles 設定檔案輸入框。"""
+    if not _cdp_wait_for_selector(session, selector, timeout=timeout):
+        raise RuntimeError(f"找不到檔案上傳節點: {selector}")
+    session.send("DOM.enable", timeout=5.0)
+    doc = session.send("DOM.getDocument", {"depth": -1, "pierce": True}, timeout=10.0)
+    root_id = (doc.get("root") or {}).get("nodeId")
+    if not root_id:
+        raise RuntimeError("CDP DOM.getDocument 未回傳有效 root nodeId")
+    q = session.send("DOM.querySelector", {"nodeId": root_id, "selector": selector}, timeout=8.0)
+    node_id = q.get("nodeId") or 0
+    if not node_id:
+        raise RuntimeError(f"CDP DOM.querySelector 找不到節點: {selector}")
+    session.send("DOM.setFileInputFiles", {"nodeId": node_id, "files": [str(file_path)]}, timeout=10.0)
+
+
+def _read_selector_value_cdp(session, label_text: str) -> str:
+    """原生 CDP 讀取指定表單列目前下拉選單顯示文字（支援舊版 .eds-selector 與新版 .attribute-container / .product-attribute-item-*）。"""
     try:
-        sel = row_loc.locator(".eds-selector").first
-        if sel.count() == 0:
-            return ""
-        return (sel.inner_text() or "").strip()
+        return str(_cdp_eval(
+            session,
+            """(targetLabel) => {
+                const containers = Array.from(document.querySelectorAll(
+                    '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                ));
+                const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
+                let row = containers.find(c => {
+                    const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"], [class*="label"]');
+                    return lab && norm(lab.innerText) === targetLabel;
+                });
+                if (!row) {
+                    row = containers.find(c => {
+                        const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                        return lab && norm(lab.innerText).includes(targetLabel);
+                    });
+                }
+                if (!row) return '';
+                const sel = row.querySelector('.eds-selector, .eds-select, [class*="selector"], [role="combobox"]');
+                if (sel) {
+                    const inp = sel.querySelector('input');
+                    if (inp && inp.value && inp.value.trim()) return inp.value.trim();
+                    return (sel.innerText || '').trim();
+                }
+                return '';
+            }""",
+            label_text,
+            await_promise=False,
+            timeout=6.0,
+        ) or "").strip()
     except Exception:
         return ""
 
-def _click_option_exact(draft_page, target_option: str) -> bool:
-    """精確文字優先、包含匹配降級的選項點擊。"""
+
+def _click_option_exact(draft_session, target_option: str) -> bool:
+    """原生 CDP 精確文字優先、包含匹配降級的下拉選項點擊（相容新版 popover / dropdown DOM）。"""
     try:
-        pop = draft_page.locator(".eds-popper:not([style*='display: none'])")
-        scope = pop if pop.count() > 0 else draft_page
-        opts = scope.locator(".eds-option, .eds-dropdown-menu-item, [role='option']")
-        if opts.count() == 0:
-            return False
-        for i in range(opts.count()):
-            try:
-                if (opts.nth(i).inner_text() or "").strip() == target_option:
-                    opts.nth(i).scroll_into_view_if_needed()
-                    opts.nth(i).click()
-                    return True
-            except Exception:
-                continue
-        fb = opts.filter(has_text=target_option)
-        if fb.count() > 0:
-            try:
-                fb.first.scroll_into_view_if_needed()
-                fb.first.click()
-                return True
-            except Exception:
-                pass
-    except Exception:
-        pass
-    try:
-        return bool(draft_page.evaluate("""(optText) => {
-            const container = document.querySelector('.eds-popper-container') || document.body;
-            const els = Array.from(container.querySelectorAll('.eds-option, .eds-dropdown-menu-item, li, div, span'));
-            let target = els.find(el => el.innerText && el.innerText.trim() === optText);
-            if (!target) target = els.find(el => el.innerText && el.innerText.trim().includes(optText));
-            if (target) { target.click(); return true; }
-            return false;
-        }""", target_option))
+        return bool(_cdp_eval(
+            draft_session,
+            """(optText) => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const poppers = Array.from(document.querySelectorAll(
+                    '.eds-popper, .eds-select-dropdown, .eds-dropdown-menu, [class*="attribute-dropdown"], [class*="popper"]'
+                )).filter(isVisible);
+                const scopes = poppers.length ? poppers : [document.querySelector('.eds-popper-container') || document.body];
+                const itemSel = '.eds-option, .eds-dropdown-menu-item, .eds-select-option, [role="option"], [class*="option-item"], li';
+                const all = [];
+                for (const sc of scopes) {
+                    for (const el of Array.from(sc.querySelectorAll(itemSel))) {
+                        if (isVisible(el)) all.push(el);
+                    }
+                }
+                let target = all.find(el => (el.innerText || '').trim() === optText);
+                if (!target) {
+                    target = all.find(el => {
+                        const t = (el.innerText || '').trim();
+                        return t && t.length < 60 && (t.includes(optText) || optText.includes(t));
+                    });
+                }
+                if (target) {
+                    target.scrollIntoView({ block: 'center', inline: 'nearest' });
+                    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                    target.click();
+                    return true;
+                }
+                return false;
+            }""",
+            target_option,
+            await_promise=False,
+            timeout=8.0,
+        ))
     except Exception:
         return False
 
-def _fill_radio_group(row_loc, target_option: str) -> bool:
-    """處理 radio/checkbox 型必填：按選項文字精確勾選。"""
+
+def _fill_radio_group_cdp(draft_session, label_text: str, target_option: str) -> bool:
+    """原生 CDP 處理 radio/checkbox 型必填：按表單列 label 與選項文字精確勾選。"""
     try:
-        labels = row_loc.locator("label")
-        for i in range(labels.count()):
-            lab = labels.nth(i)
-            try:
-                if (lab.inner_text() or "").strip() == target_option:
-                    box = lab.locator("input[type='radio'], input[type='checkbox']").first
-                    if box.count() > 0:
-                        if not box.is_checked():
-                            box.check(force=True)
-                    else:
-                        lab.click()
-                    return True
-            except Exception:
-                continue
-        # 降級：文字包含
-        for i in range(labels.count()):
-            try:
-                if target_option and target_option in (labels.nth(i).inner_text() or ""):
-                    labels.nth(i).click()
-                    return True
-            except Exception:
-                continue
+        return bool(_cdp_eval(
+            draft_session,
+            """(rowLabel, optText) => {
+                const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
+                const containers = Array.from(document.querySelectorAll(
+                    '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                ));
+                let row = containers.find(c => {
+                    const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                    return lab && norm(lab.innerText) === rowLabel;
+                });
+                if (!row) {
+                    row = containers.find(c => {
+                        const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                        return lab && norm(lab.innerText).includes(rowLabel);
+                    });
+                }
+                if (!row) return false;
+                const labels = Array.from(row.querySelectorAll('label, .eds-radio, .eds-checkbox, [role="radio"], [role="checkbox"]'));
+                let target = labels.find(l => (l.innerText || '').trim() === optText);
+                if (!target && optText) {
+                    target = labels.find(l => (l.innerText || '').trim().includes(optText));
+                }
+                if (!target) return false;
+                const inp = target.querySelector("input[type='radio'], input[type='checkbox']") || (target.tagName === 'INPUT' ? target : null);
+                if (inp) {
+                    if (!inp.checked) {
+                        inp.click();
+                    }
+                    if (!inp.checked) {
+                        inp.checked = true;
+                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    return true;
+                }
+                target.click();
+                return true;
+            }""",
+            label_text,
+            target_option,
+            await_promise=False,
+            timeout=8.0,
+        ))
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _locate_publish_button(draft_page):
-    """定位草稿頁底部可見的主『上架』按鈕，排除隱藏的『上架並綁定』outline 按鈕。"""
-    exact_re = re.compile(r"^\s*(儲存並)?上架\s*$")
-    primary_solid = draft_page.locator(
-        "button.eds-button--xl-large:not(.eds-button--outline):visible, "
-        "button.eds-button--primary:not(.eds-button--outline):visible"
-    )
-    exact_match = primary_solid.filter(has_text=exact_re)
-    if exact_match.count() > 0:
-        return exact_match.first
+    """
+    原生 CDP 定位草稿頁底部可見的主『上架』按鈕，排除隱藏的『上架並綁定』outline 按鈕。
+    同時支援直接對物件呼叫 .click()（若為 _PublishButtonHandle）或測試用 fake locator。
+    """
+    # 若為單元測試傳入之 fake locator（具備 .locator 方法），保留相容邏輯
+    if hasattr(draft_page, "locator") and not hasattr(draft_page, "evaluate"):
+        exact_re = re.compile(r"^\s*(儲存並)?上架\s*$")
+        primary_solid = draft_page.locator(
+            "button.eds-button--xl-large:not(.eds-button--outline):visible, "
+            "button.eds-button--primary:not(.eds-button--outline):visible"
+        )
+        exact_match = primary_solid.filter(has_text=exact_re)
+        if exact_match.count() > 0:
+            return exact_match.first
+        broad = primary_solid.filter(has_text="上架")
+        for idx in range(broad.count()):
+            cand = broad.nth(idx)
+            try:
+                txt = (cand.inner_text() or "").strip()
+                if "上架並綁定" not in txt:
+                    return cand
+            except Exception:
+                continue
+        fallback = draft_page.locator("button:visible").filter(has_text=exact_re)
+        if fallback.count() > 0:
+            return fallback.first
+        return None
 
-    # 降級：在可見實心主按鈕中排除「上架並綁定」
-    broad = primary_solid.filter(has_text="上架")
-    for idx in range(broad.count()):
-        cand = broad.nth(idx)
-        try:
-            txt = (cand.inner_text() or "").strip()
-            if "上架並綁定" not in txt:
-                return cand
-        except Exception:
-            continue
+    try:
+        info = _cdp_eval(
+            draft_page,
+            """() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const exactRe = /^\s*(儲存並)?上架\s*$/;
+                const buttons = Array.from(document.querySelectorAll('button')).filter(isVisible);
+                const primarySolid = buttons.filter(b => {
+                    const cls = b.className || '';
+                    return (cls.includes('eds-button--xl-large') || cls.includes('eds-button--primary')) && !cls.includes('eds-button--outline');
+                });
+                let picked = primarySolid.find(b => exactRe.test((b.innerText || '').trim()));
+                if (!picked) {
+                    picked = primarySolid.find(b => {
+                        const t = (b.innerText || '').trim();
+                        return t.includes('上架') && !t.includes('上架並綁定');
+                    });
+                }
+                if (!picked) {
+                    picked = buttons.find(b => exactRe.test((b.innerText || '').trim()));
+                }
+                if (!picked) return null;
+                return { text: (picked.innerText || '').trim() };
+            }""",
+            await_promise=False,
+            timeout=6.0,
+        )
+        if not info:
+            return None
 
-    fallback = draft_page.locator("button:visible").filter(has_text=exact_re)
-    if fallback.count() > 0:
-        return fallback.first
-    return None
+        class _CDPPublishButton:
+            def __init__(self, sess, label: str):
+                self._sess = sess
+                self._label = label
+
+            def count(self) -> int:
+                return 1
+
+            def inner_text(self) -> str:
+                return self._label
+
+            def scroll_into_view_if_needed(self) -> None:
+                return None
+
+            def click(self) -> None:
+                clicked = bool(_cdp_eval(
+                    self._sess,
+                    """() => {
+                        const isVisible = (el) => {
+                            if (!el) return false;
+                            const st = window.getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        };
+                        const exactRe = /^\s*(儲存並)?上架\s*$/;
+                        const buttons = Array.from(document.querySelectorAll('button')).filter(isVisible);
+                        const primarySolid = buttons.filter(b => {
+                            const cls = b.className || '';
+                            return (cls.includes('eds-button--xl-large') || cls.includes('eds-button--primary')) && !cls.includes('eds-button--outline');
+                        });
+                        let picked = primarySolid.find(b => exactRe.test((b.innerText || '').trim()));
+                        if (!picked) {
+                            picked = primarySolid.find(b => {
+                                const t = (b.innerText || '').trim();
+                                return t.includes('上架') && !t.includes('上架並綁定');
+                            });
+                        }
+                        if (!picked) {
+                            picked = buttons.find(b => exactRe.test((b.innerText || '').trim()));
+                        }
+                        if (!picked) return false;
+                        picked.scrollIntoView({ block: 'center', inline: 'nearest' });
+                        picked.click();
+                        return true;
+                    }""",
+                    await_promise=False,
+                    timeout=8.0,
+                ))
+                if not clicked:
+                    raise RuntimeError("找不到可點擊的『上架』主按鈕")
+
+        return _CDPPublishButton(draft_page, info.get("text", "上架"))
+    except Exception:
+        return None
 
 
 PUBLISH_SUCCESS_JS = """() => {
@@ -1021,112 +1184,178 @@ PUBLISH_SUCCESS_JS = """() => {
 }"""
 
 
+def _get_session_url(page_or_session) -> str:
+    if hasattr(page_or_session, "get_url") and callable(page_or_session.get_url):
+        return str(page_or_session.get_url() or "")
+    return str(getattr(page_or_session, "url", "") or "")
+
+
 def _is_publish_succeeded(draft_page) -> bool:
-    """以網址跳轉或『成功上架』可見提示判定上架成功。"""
+    """
+    草稿離開硬門檻：以網址已離開 /portal/product/unpublished/ 且進入架上商品列表/詳情頁，
+    或頁面無紅字欄位錯誤並出現『成功上架』可見提示判定上架成功。
+    """
     try:
-        current_url = draft_page.url or ""
-        if ("/portal/product/list" in current_url) or ("portal/product/" in current_url and "unpublished" not in current_url):
+        current_url = _get_session_url(draft_page)
+        if "/portal/product/list" in current_url and "unpublished" not in current_url:
             return True
-        return bool(draft_page.evaluate(PUBLISH_SUCCESS_JS))
+        if "/portal/product/" in current_url and "unpublished" not in current_url:
+            return True
+        has_toast = bool(_cdp_eval(draft_page, PUBLISH_SUCCESS_JS, await_promise=False, timeout=4.0))
+        if not has_toast:
+            return False
+        # 若仍在 unpublished 網址，檢查是否仍有 .eds-form-item__error 紅字錯誤
+        if "/portal/product/unpublished/" in current_url:
+            try:
+                has_err = bool(_cdp_eval(
+                    draft_page,
+                    r"""() => Array.from(document.querySelectorAll('.eds-form-item__error, .product-edit-form-item-error')).some(el => (el.innerText || '').trim().length > 0)""",
+                    await_promise=False,
+                    timeout=3.0,
+                ))
+                if has_err:
+                    return False
+            except Exception:
+                pass
+        return True
     except Exception:
         return False
 
 
 def _dismiss_blocking_modals(draft_page) -> int:
-    """關閉擋住上架的可見系統彈窗（如『請填入商品資訊』、『已綁定標準化商品』、『系統推薦優化』）。"""
-    clicked = 0
+    """原生 CDP 關閉擋住上架的可見系統彈窗（如『請填入商品資訊』、『已綁定標準化商品』、『系統推薦優化』）。"""
     try:
-        btns = draft_page.locator(".eds-modal button:visible, .eds-popover button:visible").filter(
-            has_text=re.compile(r"^\s*(確認|Confirm|確定|我知道了|下一步|完成)\s*$")
-        )
-        for idx in range(min(btns.count(), 4)):
-            try:
-                btns.nth(idx).click(timeout=2000)
-                clicked += 1
-                time.sleep(0.4)
-            except Exception:
-                continue
+        return int(_cdp_eval(
+            draft_page,
+            """() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const okRe = /^\s*(確認|Confirm|確定|我知道了|下一步|完成)\s*$/;
+                const btns = Array.from(document.querySelectorAll('.eds-modal button, .eds-popover button, [role="dialog"] button'))
+                    .filter(b => isVisible(b) && okRe.test((b.innerText || '').trim()));
+                let clicked = 0;
+                for (const b of btns.slice(0, 4)) {
+                    try { b.click(); clicked++; } catch (e) {}
+                }
+                return clicked;
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ) or 0)
     except Exception:
-        pass
-    return clicked
+        return 0
 
 
 def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id: Optional[str] = None, condition: Optional[str] = None, product_description: str = "") -> tuple:
     """
-    自動巡檢草稿頁所有未填/報錯的必填欄位（下拉、單選、文字輸入皆涵蓋）。
+    純原生 CDP 自動巡檢草稿頁所有未填/報錯的必填欄位（支援新版 .attribute-container / .product-attribute-item-* 與舊版 .eds-form-item / .edit-row）。
     回傳 (learned_rules, unresolved_fields)：
       learned_rules: {欄位名: 選取值}（僅「驗證已選上」才會固化寫檔）
       unresolved_fields: [{label, widget, options, error}]（給 task JSON + Telegram 顯示）
-    流程：dirty-flag 多輪直到穩定（上限 5 輪），每輪只處理仍未填的欄位，
-    規則庫命中→直接填；未命中→LLM 編號決策→驗證→固化。
-    商品新舊（商品狀況/新舊 radio）走 condition 強制分支：語意判定優先，
-    絕不經 LLM 臆測、絕不固化進 attribute_rules（同分類新舊混賣會污染）。
     """
     learned_rules: dict = {}
     unresolved: list = []
 
     # 1. 確保頁面元件已完全掛載 (SPA 渲染保護)
-    try:
-        draft_page.wait_for_selector(".eds-selector, .edit-row", timeout=12000)
-    except Exception:
-        pass
-    time.sleep(1.0)
+    _cdp_wait_for_selector(
+        draft_page,
+        ".eds-selector, .edit-row, .attribute-container, .product-attribute-item, [class*='product-attribute-item']",
+        timeout=12.0,
+    )
+    time.sleep(0.8)
 
     # 2. 重量防護：為空或 0 則補齊預設值，確保物流開關可正確展開
     try:
-        weight_input = draft_page.locator(".edit-row, .eds-form-item").filter(has_text="重量").locator("input").first
-        if weight_input.count() > 0:
-            val = (weight_input.input_value() or "").strip()
-            try:
-                is_zero = float(val or "0") == 0
-            except Exception:
-                is_zero = True
-            if not val or is_zero:
-                weight_input.fill("0.4")
-                time.sleep(0.5)
+        _cdp_eval(
+            draft_page,
+            """() => {
+                const rows = Array.from(document.querySelectorAll('.edit-row, .eds-form-item, .product-edit-form-item'));
+                const wRow = rows.find(r => (r.innerText || '').includes('重量'));
+                if (!wRow) return false;
+                const inp = wRow.querySelector('input');
+                if (!inp) return false;
+                const val = (inp.value || '').trim();
+                const num = parseFloat(val || '0');
+                if (!val || isNaN(num) || num === 0) {
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                    if (setter) setter.call(inp, '0.4'); else inp.value = '0.4';
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    return true;
+                }
+                return false;
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        )
+        time.sleep(0.3)
     except Exception:
         pass
 
     # 3. 物流防護：依主人白名單開啟超商/店到店，關閉黑貓/宅配通
     try:
-        allowed_shipping = ["7-ELEVEN", "全家", "萊爾富", "蝦皮店到店"]
-        forbidden_shipping = ["黑貓", "宅配通"]
-        shipping_rows = draft_page.locator("tr").filter(has_text="蝦皮支援物流")
-        s_count = shipping_rows.count()
-        for s_idx in range(s_count):
-            s_row = shipping_rows.nth(s_idx)
-            s_text = s_row.inner_text()
-            s_name = s_text.splitlines()[0]
-            sw = s_row.locator(".eds-switch").first
-            if sw.count() > 0:
-                cls = sw.get_attribute("class") or ""
-                is_open = "open" in cls
-                should_open = any(a in s_name for a in allowed_shipping) and not any(f in s_name for f in forbidden_shipping)
-                if should_open and not is_open:
-                    sw.click()
-                    time.sleep(0.3)
-                elif not should_open and is_open:
-                    sw.click()
-                    time.sleep(0.3)
+        _cdp_eval(
+            draft_page,
+            """() => {
+                const allowed = ['7-ELEVEN', '全家', '萊爾富', '蝦皮店到店'];
+                const forbidden = ['黑貓', '宅配通'];
+                const rows = Array.from(document.querySelectorAll('tr')).filter(r => (r.innerText || '').includes('蝦皮支援物流'));
+                let changed = 0;
+                for (const r of rows) {
+                    const name = ((r.innerText || '').split('\n')[0] || '').trim();
+                    const sw = r.querySelector('.eds-switch');
+                    if (!sw) continue;
+                    const isOpen = (sw.className || '').includes('open');
+                    const shouldOpen = allowed.some(a => name.includes(a)) && !forbidden.some(f => name.includes(f));
+                    if ((shouldOpen && !isOpen) || (!shouldOpen && isOpen)) {
+                        sw.click();
+                        changed++;
+                    }
+                }
+                return changed;
+            }""",
+            await_promise=False,
+            timeout=6.0,
+        )
+        time.sleep(0.4)
     except Exception:
         pass
 
-    # 4. 屬性多輪自愈巡檢（dirty-flag：有進展就再掃，直到穩定或 5 輪）
+    # 4. 屬性多輪自愈巡檢（涵蓋新版 .attribute-container / .product-attribute-item-* 與舊版 .eds-form-item / .edit-row）
     SCAN_JS = """() => {
-        const formItems = Array.from(document.querySelectorAll('.eds-form-item, .edit-row, .product-edit-form-item'));
+        const seenNodes = new Set();
+        const rawContainers = Array.from(document.querySelectorAll(
+            '.eds-form-item, .edit-row, .product-edit-form-item, .attribute-container .product-attribute-item, .attribute-container [class*="product-attribute-item"], .product-attribute-item'
+        ));
+        const formItems = [];
+        for (const el of rawContainers) {
+            if (!seenNodes.has(el)) {
+                seenNodes.add(el);
+                formItems.push(el);
+            }
+        }
         const list = [];
         for (const item of formItems) {
-            const labelEl = item.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title');
+            const labelEl = item.querySelector(
+                'label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="product-attribute-item-label"], [class*="attribute-item-label"]'
+            );
             const rawLabel = labelEl ? labelEl.innerText.trim() : '';
-            const hasAsterisk = rawLabel.includes('*') || item.classList.contains('is-required') || !!item.querySelector('.eds-form-item__required, .mandatory');
-            const labelText = rawLabel.replace(/\\*/g, '').trim().split('\\n')[0].trim();
+            const hasAsterisk = rawLabel.includes('*')
+                || item.classList.contains('is-required')
+                || !!item.querySelector('.eds-form-item__required, .mandatory, [class*="required"]');
+            const labelText = rawLabel.replace(/\*/g, '').trim().split('\n')[0].trim();
             if (!labelText) continue;
             const isCondition = /保存狀況|商品狀況|新舊/.test(labelText);
             const isDatePicker = !!item.querySelector('.eds-date-picker, .eds-date-picker-input');
-            const selectorEl = item.querySelector('.eds-selector');
+            const selectorEl = item.querySelector('.eds-selector, .eds-select, [class*="attribute-item"] [class*="selector"], [role="combobox"]');
             const radios = item.querySelectorAll("input[type='radio'], input[type='checkbox']");
             const textInput = item.querySelector("input[type='text'], input:not([type]), textarea");
-            const errEl = item.querySelector('.eds-form-item__error, .product-edit-form-item-error, .eds-form-item__explain');
+            const errEl = item.querySelector('.eds-form-item__error, .product-edit-form-item-error, .eds-form-item__explain, [class*="error"]');
             const errText = errEl ? errEl.innerText.trim().slice(0, 120) : '';
             const isError = item.classList.contains('is-error') || item.classList.contains('error') || (!!errEl && errText.length > 0);
             const mustCheck = hasAsterisk || isError || isCondition;
@@ -1135,7 +1364,8 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             let widget = '', value = '', filled = true;
             if (selectorEl && !isDatePicker) {
                 widget = 'selector';
-                value = selectorEl.innerText.trim().slice(0, 60);
+                const innerInp = selectorEl.querySelector('input');
+                value = ((innerInp && innerInp.value) ? innerInp.value : selectorEl.innerText).trim().slice(0, 60);
                 filled = !(value.includes('請選擇') || value === '');
             } else if (radios.length > 0) {
                 widget = 'radio';
@@ -1160,18 +1390,26 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
 
     OPTIONS_JS = """() => {
         const out = [];
-        const poppers = Array.from(document.querySelectorAll('.eds-popper:not([style*="display: none"])'));
+        const isVisible = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const poppers = Array.from(document.querySelectorAll(
+            '.eds-popper, .eds-select-dropdown, .eds-dropdown-menu, [class*="attribute-dropdown"], [class*="popper"]'
+        )).filter(isVisible);
         const scope = poppers.length ? poppers : [document.querySelector('.eds-popper-container') || document.body];
-        // virtual-scroll / lazy-load：把可滾容器捲到底再讀
         for (const sc of scope) {
             const roller = sc.querySelector('.eds-scrollbar__wrap, .eds-select-dropdown__wrap, [class*="scroll"]');
             if (roller) { roller.scrollTop = roller.scrollHeight; }
         }
         for (const sc of scope) {
-            const els = Array.from(sc.querySelectorAll('.eds-option, .eds-dropdown-menu-item, .eds-select-option, [role="option"]'));
+            const els = Array.from(sc.querySelectorAll('.eds-option, .eds-dropdown-menu-item, .eds-select-option, [role="option"], [class*="option-item"]'));
             for (const el of els) {
                 const t = el.innerText ? el.innerText.trim() : '';
-                if (t && t.length > 0 && t.length < 40 && !t.includes('\\n') && !['請選擇', '載入中...', 'AI 推薦選項', '自填選項'].includes(t)) {
+                if (t && t.length > 0 && t.length < 40 && !t.includes('\n') && !['請選擇', '載入中...', 'AI 推薦選項', '自填選項'].includes(t)) {
                     if (!out.includes(t)) out.push(t);
                 }
             }
@@ -1182,7 +1420,7 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
     for attempt in range(5):
         rules = load_attribute_rules(category_id=category_id)
         try:
-            fields = draft_page.evaluate(SCAN_JS) or []
+            fields = _cdp_eval(draft_page, SCAN_JS, await_promise=False, timeout=8.0) or []
         except Exception:
             fields = []
 
@@ -1195,12 +1433,7 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
         for f in fields:
             field_name = f.get("label", "")
             widget = f.get("widget", "")
-            err_text = f.get("error", "")
             if not field_name:
-                continue
-            row_loc = _scope_row_for_label(draft_page, field_name)
-            if row_loc is None:
-                still_open.append({**f, "note": "定位不到該列"})
                 continue
 
             # 商品新舊強制分支：語意判定優先，不查規則庫、不問 LLM、不固化
@@ -1208,36 +1441,49 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                 want = normalize_condition(condition or "", title=product_title, description=product_description)
                 sys.stderr.write(f"[Condition] 商品新舊欄位【{field_name}】強制指定➔【{want}】\n")
                 if widget == "radio":
-                    filled_ok = _fill_radio_group(row_loc, want)
+                    filled_ok = _fill_radio_group_cdp(draft_page, field_name, want)
                     time.sleep(0.4)
                     if filled_ok:
                         try:
-                            recheck = draft_page.evaluate(SCAN_JS) or []
+                            recheck = _cdp_eval(draft_page, SCAN_JS, await_promise=False, timeout=6.0) or []
                             filled_ok = not any(r.get("label") == field_name for r in recheck)
                         except Exception:
                             pass
-                elif widget == "selector":
-                    pass  # 下方共用 selector 流程會用 want 作為 target_option
-                    target_option = want
-                else:
-                    target_option = want
-                if widget == "radio":
                     if filled_ok:
                         made_progress = True
                     else:
                         still_open.append({**f, "note": f"商品新舊點選失敗（目標:{want}）"})
                     continue
+                target_option = want
+            else:
+                target_option = rules.get(field_name)
 
-            target_option = rules.get(field_name)
             is_new_learning = False
             filled_ok = False
 
             if widget == "radio":
-                # radio：規則命中直接勾；無規則 → LLM 從頁面選項文字決策
                 if not target_option:
                     try:
-                        seen = row_loc.locator("label").all_inner_texts()
-                        seen = [s.strip() for s in seen if s.strip() and len(s.strip()) < 40]
+                        seen = _cdp_eval(
+                            draft_page,
+                            """(rowLabel) => {
+                                const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
+                                const containers = Array.from(document.querySelectorAll(
+                                    '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                                ));
+                                const row = containers.find(c => {
+                                    const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                                    return lab && norm(lab.innerText) === rowLabel;
+                                });
+                                if (!row) return [];
+                                return Array.from(row.querySelectorAll('label, .eds-radio, .eds-checkbox'))
+                                    .map(el => (el.innerText || '').trim())
+                                    .filter(t => t && t.length < 40);
+                            }""",
+                            field_name,
+                            await_promise=False,
+                            timeout=6.0,
+                        ) or []
                     except Exception:
                         seen = []
                     if seen:
@@ -1245,59 +1491,100 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                         target_option = ask_agy_attribute_decision(field_name, seen, product_title)
                         is_new_learning = True
                 if target_option:
-                    filled_ok = _fill_radio_group(row_loc, target_option)
+                    filled_ok = _fill_radio_group_cdp(draft_page, field_name, target_option)
                     time.sleep(0.4)
-                    # 驗證：重掃該列是否仍未填
                     if filled_ok:
                         try:
-                            recheck = draft_page.evaluate(SCAN_JS) or []
+                            recheck = _cdp_eval(draft_page, SCAN_JS, await_promise=False, timeout=6.0) or []
                             filled_ok = not any(r.get("label") == field_name for r in recheck)
                         except Exception:
                             pass
             elif widget == "input":
-                # 文字輸入型：只填規則庫有的值，不臆測；無規則則留待人工
                 if target_option:
                     try:
-                        inp = row_loc.locator("input[type='text'], input:not([type]), textarea").first
-                        if inp.count() > 0:
-                            inp.fill(str(target_option))
-                            time.sleep(0.4)
-                            filled_ok = True
+                        filled_ok = bool(_cdp_eval(
+                            draft_page,
+                            """(rowLabel, val) => {
+                                const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
+                                const containers = Array.from(document.querySelectorAll(
+                                    '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                                ));
+                                const row = containers.find(c => {
+                                    const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                                    return lab && norm(lab.innerText) === rowLabel;
+                                });
+                                if (!row) return false;
+                                const inp = row.querySelector("input[type='text'], input:not([type]), textarea");
+                                if (!inp) return false;
+                                const proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                if (setter) setter.call(inp, String(val)); else inp.value = String(val);
+                                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                return true;
+                            }""",
+                            field_name,
+                            str(target_option),
+                            await_promise=False,
+                            timeout=6.0,
+                        ))
+                        time.sleep(0.3)
                     except Exception:
                         pass
                 if not filled_ok:
                     still_open.append({**f, "note": "文字輸入型無規則可填，需人工補"})
                     continue
-            else:  # selector 下拉
+            else:  # selector 下拉（支援舊版 .eds-selector 與新版 .attribute-container / .product-attribute-item-*）
                 try:
-                    sel_loc = row_loc.locator(".eds-selector").first
-                    if sel_loc.count() == 0:
-                        still_open.append({**f, "note": "找不到下拉元件"})
+                    opened = bool(_cdp_eval(
+                        draft_page,
+                        """(rowLabel) => {
+                            const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
+                            const containers = Array.from(document.querySelectorAll(
+                                '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                            ));
+                            let row = containers.find(c => {
+                                const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                                return lab && norm(lab.innerText) === rowLabel;
+                            });
+                            if (!row) {
+                                row = containers.find(c => {
+                                    const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                                    return lab && norm(lab.innerText).includes(rowLabel);
+                                });
+                            }
+                            if (!row) return false;
+                            const sel = row.querySelector('.eds-selector, .eds-select, [class*="selector"], [role="combobox"]');
+                            if (!sel) return false;
+                            sel.scrollIntoView({ block: 'center', inline: 'nearest' });
+                            sel.click();
+                            return true;
+                        }""",
+                        field_name,
+                        await_promise=False,
+                        timeout=6.0,
+                    ))
+                    if not opened:
+                        still_open.append({**f, "note": "找不到下拉元件或下拉點不開"})
                         continue
-                    sel_loc.scroll_into_view_if_needed()
-                    sel_loc.click()
                     time.sleep(0.6)
                 except Exception:
                     still_open.append({**f, "note": "下拉點不開"})
                     continue
 
                 try:
-                    options = draft_page.evaluate(OPTIONS_JS) or []
+                    options = _cdp_eval(draft_page, OPTIONS_JS, await_promise=False, timeout=6.0) or []
                 except Exception:
                     options = []
                 if not options:
-                    # lazy-load 再試一次：滾動後重讀
                     time.sleep(0.8)
                     try:
-                        options = draft_page.evaluate(OPTIONS_JS) or []
+                        options = _cdp_eval(draft_page, OPTIONS_JS, await_promise=False, timeout=6.0) or []
                     except Exception:
                         options = []
                 if not options:
                     still_open.append({**f, "note": "選項讀不到（可能 lazy-load），已跳過不硬點"})
-                    try:
-                        draft_page.keyboard.press("Escape")
-                    except Exception:
-                        pass
+                    _cdp_press_escape(draft_page)
                     continue
 
                 valid_target = False
@@ -1313,7 +1600,6 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                                 valid_target = True
                                 break
 
-                # 商品新舊 selector 若文字對不上：用包含匹配兜底，絕不丟給通用 LLM（會偏向選全新）
                 if (not valid_target or not target_option) and is_condition_field(field_name):
                     want = normalize_condition(condition or "", title=product_title, description=product_description)
                     for opt in options:
@@ -1322,7 +1608,6 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                             valid_target = True
                             break
                     if not valid_target:
-                        # 最後兜底：二手找含「二手/2手」選項，全新找含「全新/全新品」選項
                         for opt in options:
                             if want == "二手" and ("二手" in opt or "2手" in opt or "used" in opt.lower()):
                                 target_option = opt
@@ -1333,13 +1618,9 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                                 valid_target = True
                                 break
                 if not valid_target or not target_option:
-                    # 商品新舊走不到這裡（上方已兜底）；真走不到就留待人工，絕不 LLM 亂選全新
                     if is_condition_field(field_name):
                         still_open.append({**f, "note": f"商品新舊選項對不上（目標:{target_option or '無'}，候選:{options[:6]}），需人工確認"})
-                        try:
-                            draft_page.keyboard.press("Escape")
-                        except Exception:
-                            pass
+                        _cdp_press_escape(draft_page)
                         continue
                     sys.stderr.write(f"[SelfHealing] 未知必填【{field_name}】(分類: {category_id})，選項: {options}\n")
                     target_option = ask_agy_attribute_decision(field_name, options, product_title)
@@ -1347,10 +1628,9 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                     is_new_learning = True
 
                 clicked = _click_option_exact(draft_page, target_option)
-                time.sleep(0.6)
-                # 驗證閉環：重讀該下拉文字，確認真的選上（排除「新增選項」彈窗等假成功）
+                time.sleep(0.5)
                 if clicked:
-                    cur = _read_selector_value(row_loc)
+                    cur = _read_selector_value_cdp(draft_page, field_name)
                     filled_ok = bool(cur) and ("請選擇" not in cur) and (
                         cur == target_option or target_option in cur or cur in target_option)
                     if not filled_ok:
@@ -1358,7 +1638,6 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
 
             if filled_ok:
                 made_progress = True
-                # 商品新舊絕不固化：同分類新舊混賣，寫死會污染後續商品
                 if is_new_learning and target_option and not is_condition_field(field_name):
                     learned_rules[field_name] = target_option
                     save_attribute_rule(field_name, target_option, category_id=category_id)
@@ -1369,65 +1648,50 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
         if not unresolved:
             break
         if not made_progress:
-            # 本輪零進展：再掃無意義，直接收工保留證據
             break
 
-    # 點擊頁面空白處關閉任何殘留之下拉浮層
     try:
-        draft_page.locator(".route-portal-product, h2, .item-title-text").first.click()
-        time.sleep(0.3)
+        _cdp_eval(
+            draft_page,
+            """() => {
+                const hdr = document.querySelector('.route-portal-product, h2, .item-title-text');
+                if (hdr) hdr.click();
+                return true;
+            }""",
+            await_promise=False,
+            timeout=3.0,
+        )
+        time.sleep(0.25)
     except Exception:
         pass
 
     return learned_rules, unresolved
 
+def _load_browser_relay_module():
+    """動態載入 browser-relay 的 ChromeAssistantClient 與 CDPSession，不依賴 Playwright。"""
+    import importlib.util
+    br_script = PROJECT_ROOT / "skills" / "browser-relay" / "scripts" / "browser_relay.py"
+    if not br_script.exists():
+        br_script = Path(__file__).resolve().parents[2] / "browser-relay" / "scripts" / "browser_relay.py"
+    mod_name = "browser_relay_cdp"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, str(br_script))
+    if not spec or not spec.loader:
+        raise ImportError(f"無法載入 browser_relay 模組: {br_script}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
-def ensure_chrome_assistant(port: int = 9223, timeout: float = 10.0) -> None:
-    """確保 Chrome-Assistant 正在運行，若未啟動或 CDP 無回應則自動修復重啟"""
-    import urllib.request
-    import subprocess
-    cdp_url = f"http://127.0.0.1:{port}"
-    profile_dir = Path.home() / "Library" / "Application Support" / "Google" / "Chrome-Assistant"
-    chrome_bin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
-    def is_healthy():
-        try:
-            req = urllib.request.Request(f"{cdp_url}/json/version")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                return resp.status == 200
-        except Exception:
-            return False
-
-    if is_healthy():
-        return
-
-    # 若 port 卡住或未啟動，強制清理舊行程以防 socket 殭屍
-    subprocess.run(["pkill", "-9", "-f", "Chrome-Assistant"], capture_output=True)
-    time.sleep(0.5)
-
-    cmd = [
-        chrome_bin,
-        f"--user-data-dir={profile_dir}",
-        f"--remote-debugging-port={port}",
-        "--disable-blink-features=AutomationControlled",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-features=Translate,AutoDeElevate",
-        "--window-size=1280,900"
-    ]
-    subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True
-    )
-
-    start_t = time.perf_counter()
-    while time.perf_counter() - start_t < timeout:
-        if is_healthy():
-            return
-        time.sleep(0.4)
-    raise TimeoutError(f"Chrome-Assistant 啟動超時 ({timeout}s)，未能於 {cdp_url} 回應。")
+def ensure_chrome_assistant(port: int = 9223, timeout: float = 12.0):
+    """確保 Chrome-Assistant 正在運行，複用 browser-relay 純原生 CDP 客戶端啟動（--use-mock-keychain + 背景無搶焦點）。"""
+    br = _load_browser_relay_module()
+    profile_dir = br.get_default_profile_dir() if port == 9223 else str(Path.home() / "Library" / "Application Support" / "Google" / f"Chrome-Assistant-{port}")
+    client = br.ChromeAssistantClient(port=port, profile_dir=profile_dir)
+    client.ensure_chrome(headless=False, foreground=False, timeout=timeout)
+    return client
 
 
 def _is_shopee_login_url(url: str) -> bool:
@@ -1443,26 +1707,136 @@ def _is_shopee_verification_url(url: str) -> bool:
 
 
 def _notify_shopee_otp_required(cur_url: str) -> None:
-    """透過 TaskManager 零耦合通道發送蝦皮等待 OTP 驗證通知。"""
+    """透過 TaskManager 零耦合通道發送蝦皮等待 OTP 驗證通知（同步推播 Telegram 與 iOS）。"""
     try:
         from task_manager import send_task_alert
         send_task_alert(
             title="🔐 蝦皮需要登入驗證",
-            message="偵測到蝦皮 OTP 或安全驗證，請於 Chrome-Assistant 完成輸入，系統將自動等待最多 3 分鐘並接續上架。",
+            message="偵測到蝦皮簡訊 OTP 或風控滑塊驗證，請於 Chrome-Assistant 完成驗證，系統將保留背景分頁自動等待最多 3 分鐘並接續上架。",
             channels="ios,telegram",
         )
     except Exception as e:
         print(f"[handle_shopee_login] 發送 OTP 提醒失敗: {e}", file=sys.stderr)
 
 
+def _cdp_dismiss_login_modals(session) -> int:
+    """原生 CDP 關閉登入頁語系選擇或公告遮罩（如 #modal / [role=dialog]），必要時發送 Escape。"""
+    dismissed = 0
+    try:
+        res = _cdp_eval(
+            session,
+            """() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                let clicked = 0;
+                const okRe = /^\s*(繁體中文|確認|確定|我知道了|關閉|Close|OK)\s*$/i;
+                const modalBtns = Array.from(document.querySelectorAll('#modal button, [role="dialog"] button, .shopee-modal button'))
+                    .filter(b => isVisible(b) && okRe.test((b.innerText || '').trim()));
+                for (const b of modalBtns.slice(0, 3)) {
+                    try { b.click(); clicked++; } catch (e) {}
+                }
+                const closeBtn = document.querySelector('#modal [aria-label*="close" i], #modal [class*="close" i], [role="dialog"] [aria-label*="close" i]');
+                if (closeBtn && isVisible(closeBtn)) {
+                    try { closeBtn.click(); clicked++; } catch (e) {}
+                }
+                const hasModal = Array.from(document.querySelectorAll('#modal > *, [role="dialog"]')).some(isVisible);
+                return { clicked, hasModal };
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ) or {}
+        dismissed += int(res.get("clicked", 0) or 0)
+        if res.get("hasModal"):
+            _cdp_press_escape(session)
+            time.sleep(0.25)
+    except Exception:
+        pass
+    return dismissed
+
+
+def _cdp_fill_login_credentials(session, username: str, password: str) -> dict:
+    """原生 CDP 對齊新版蝦皮登入頁 DOM 填入帳號密碼並送出登入按鈕（React 受控欄位相容）。"""
+    return _cdp_eval(
+        session,
+        """(userVal, passVal) => {
+            const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+            const setNativeValue = (el, val) => {
+                el.focus();
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(el, val);
+                else el.value = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+            };
+            const userSelectors = [
+                'input[name="loginKey"]',
+                'input[autocomplete="username"]',
+                'input[placeholder*="電話號碼"]',
+                'input[placeholder*="使用者名稱"]',
+                'input[placeholder*="Email"]',
+                'input[type="text"]'
+            ];
+            const passSelectors = [
+                'input[name="password"]',
+                'input[autocomplete="current-password"]',
+                'input[placeholder*="密碼"]',
+                'input[type="password"]'
+            ];
+            let uInp = null;
+            for (const s of userSelectors) {
+                const cand = Array.from(document.querySelectorAll(s)).find(isVisible);
+                if (cand) { uInp = cand; break; }
+            }
+            let pInp = null;
+            for (const s of passSelectors) {
+                const cand = Array.from(document.querySelectorAll(s)).find(isVisible);
+                if (cand) { pInp = cand; break; }
+            }
+            if (!uInp || !pInp) {
+                return { ok: false, reason: 'missing_inputs', hasUser: !!uInp, hasPass: !!pInp };
+            }
+            setNativeValue(uInp, userVal);
+            setNativeValue(pInp, passVal);
+            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+            const loginBtn = btns.find(b => /^\s*登入\s*$/.test((b.innerText || '').trim()))
+                || btns.find(b => (b.innerText || '').includes('登入') && !(b.innerText || '').includes('QR') && !(b.innerText || '').includes('簡訊'));
+            if (!loginBtn) {
+                return { ok: false, reason: 'missing_login_button' };
+            }
+            loginBtn.click();
+            return { ok: true };
+        }""",
+        username,
+        password,
+        await_promise=False,
+        timeout=8.0,
+    ) or {"ok": False, "reason": "eval_empty"}
+
+
 def handle_shopee_login(
-    page,
+    session,
     timeout: float = 15.0,
     otp_wait_timeout: float = 180.0,
     on_otp_required=None,
 ) -> bool:
-    """若頁面處於蝦皮賣家登入或驗證頁，自動登入並支援等待手動 OTP 驗證後接續。"""
-    import os
+    """
+    原生 CDPSession 蝦皮賣家自動登入與 OTP 接續閉環：
+    1. 關閉語系/公告遮罩
+    2. 自動填入 .env 之 SHOPEE_USERNAME / SHOPEE_PASSWORD 並送出
+    3. 若觸發簡訊 OTP 或風控驗證，通知 Telegram/iOS 並保留背景分頁等待（最長 3 分鐘），通過後自動接續
+    """
     try:
         from dotenv import load_dotenv
         load_dotenv()
@@ -1472,7 +1846,7 @@ def handle_shopee_login(
     def _wait_for_otp_clear(cur_url: str) -> bool:
         if otp_wait_timeout <= 0:
             return False
-        print(f"[handle_shopee_login] 偵測到需人工驗證 ({cur_url})，等待最多 {int(otp_wait_timeout)} 秒...")
+        print(f"[handle_shopee_login] 偵測到需人工驗證 ({cur_url})，保留背景分頁等待最多 {int(otp_wait_timeout)} 秒...")
         notifier = on_otp_required or _notify_shopee_otp_required
         try:
             notifier(cur_url)
@@ -1481,155 +1855,240 @@ def handle_shopee_login(
         otp_deadline = time.perf_counter() + otp_wait_timeout
         while time.perf_counter() < otp_deadline:
             time.sleep(2.0)
-            now_url = page.url
-            if not _is_shopee_login_url(now_url) and not _is_shopee_verification_url(now_url):
+            now_url = _get_session_url(session)
+            if now_url and not _is_shopee_login_url(now_url) and not _is_shopee_verification_url(now_url):
                 print("[handle_shopee_login] ✅ 偵測到驗證完成，自動接續上架流程！")
                 return True
         print("[handle_shopee_login] ❌ 等待 OTP 驗證逾時")
         return False
 
-    if _is_shopee_verification_url(page.url):
-        return _wait_for_otp_clear(page.url)
+    cur_url = _get_session_url(session)
+    if _is_shopee_verification_url(cur_url):
+        return _wait_for_otp_clear(cur_url)
 
-    username = os.getenv("SHOPEE_USERNAME")
-    password = os.getenv("SHOPEE_PASSWORD")
+    username = (os.getenv("SHOPEE_USERNAME") or "").strip()
+    password = (os.getenv("SHOPEE_PASSWORD") or "").strip()
     if not username or not password:
         print("[handle_shopee_login] 缺少 SHOPEE_USERNAME 或 SHOPEE_PASSWORD")
         return False
-    def _dismiss_login_modals() -> int:
-        """關閉登入頁可能出現的語言選擇或公告遮罩（如 #modal / [role=dialog]）。"""
-        dismissed = 0
-        try:
-            # 1. 優先精準點擊 #modal 內的按鈕（如「繁體中文」、「確認」、「關閉」）
-            modal_btns = page.locator('#modal button, [role="dialog"] button').filter(
-                has_text=re.compile(r"^\s*(繁體中文|確認|確定|我知道了|關閉|Close|OK)\s*$", re.I)
-            )
-            if modal_btns.count() > 0:
-                for idx in range(min(modal_btns.count(), 3)):
-                    try:
-                        b = modal_btns.nth(idx)
-                        if b.is_visible():
-                            b.click(timeout=3000)
-                            dismissed += 1
-                            time.sleep(0.5)
-                            break
-                    except Exception:
-                        continue
-            # 2. 若仍有可見 #modal 遮罩，嘗試點擊關閉圖示或按 Escape
-            modal_children = page.locator('#modal > *')
-            if modal_children.count() > 0:
-                close_btn = page.locator('#modal [aria-label*="close" i], #modal [class*="close" i], #modal button:has-text("×")').first
-                if close_btn.count() > 0:
-                    try:
-                        close_btn.click(timeout=2000)
-                        dismissed += 1
-                        time.sleep(0.4)
-                    except Exception:
-                        pass
-                if page.locator('#modal > *').count() > 0:
-                    try:
-                        page.keyboard.press("Escape")
-                        time.sleep(0.3)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        return dismissed
 
     try:
-        _dismiss_login_modals()
+        _cdp_dismiss_login_modals(session)
+        time.sleep(0.3)
+        fill_res = _cdp_fill_login_credentials(session, username, password)
+        if not fill_res.get("ok"):
+            # 若因晚跳出的語系遮罩擋住，解除遮罩後重試一次
+            _cdp_dismiss_login_modals(session)
+            time.sleep(0.4)
+            fill_res = _cdp_fill_login_credentials(session, username, password)
+        if not fill_res.get("ok"):
+            print(f"[handle_shopee_login] 登入表單填入/點擊失敗: {fill_res}")
+            return False
 
-        user_input = page.locator('input[name="loginKey"], input[placeholder*="Email"], input[type="text"]').first
-        pwd_input = page.locator('input[name="password"], input[placeholder*="密碼"], input[type="password"]').first
-        if user_input.count() > 0 and pwd_input.count() > 0:
-            user_input.fill(username)
-            pwd_input.fill(password)
-            time.sleep(0.5)
-            _dismiss_login_modals()
-            btn = page.locator('button').filter(has_text="登入").first
-            if btn.count() > 0:
-                try:
-                    btn.click(timeout=8000)
-                except Exception:
-                    # 若點擊當下才跳出 #modal 遮罩，解除後重試一次
-                    _dismiss_login_modals()
-                    btn.click(timeout=10000)
-                # 等待跳離登入頁（最多 timeout 秒）
-                deadline = time.perf_counter() + timeout
-                while time.perf_counter() < deadline:
-                    time.sleep(0.8)
-                    now_url = page.url
-                    if _is_shopee_verification_url(now_url):
-                        return _wait_for_otp_clear(now_url)
-                    if not _is_shopee_login_url(now_url):
-                        return True
-                    # 若頁面明確顯示帳密錯誤，立即失敗不空等 3 分鐘
-                    try:
-                        err_loc = page.locator(".error-message, .shopee-authen-error, [role='alert']").first
-                        if err_loc.count() > 0 and err_loc.is_visible():
-                            err_txt = (err_loc.inner_text() or "").strip()
-                            if err_txt and any(k in err_txt for k in ("錯誤", "不正確", "error", "incorrect", "invalid")):
-                                print(f"[handle_shopee_login] 登入被拒: {err_txt}")
-                                return False
-                    except Exception:
-                        pass
-                # 超出初始等待仍停在登入/驗證頁（可能是頁內 OTP 彈窗），進入 OTP 等待
-                return _wait_for_otp_clear(page.url)
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            time.sleep(0.8)
+            now_url = _get_session_url(session)
+            if _is_shopee_verification_url(now_url):
+                return _wait_for_otp_clear(now_url)
+            if now_url and not _is_shopee_login_url(now_url):
+                return True
+            # 檢查頁內 OTP / 滑塊彈窗或明確帳密錯誤提示
+            try:
+                probe = _cdp_eval(
+                    session,
+                    """() => {
+                        const isVisible = (el) => {
+                            if (!el) return false;
+                            const st = window.getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        };
+                        const errEl = Array.from(document.querySelectorAll('.error-message, .shopee-authen-error, [role="alert"]')).find(isVisible);
+                        const errTxt = errEl ? (errEl.innerText || '').trim() : '';
+                        const bodyTxt = document.body ? (document.body.innerText || '') : '';
+                        const hasInlineOtp = /驗證碼|簡訊驗證|請輸入驗證碼|滑動拼圖|安全驗證/.test(bodyTxt);
+                        return { errTxt, hasInlineOtp };
+                    }""",
+                    await_promise=False,
+                    timeout=3.0,
+                ) or {}
+                err_txt = probe.get("errTxt", "")
+                if err_txt and any(k in err_txt for k in ("錯誤", "不正確", "error", "incorrect", "invalid")):
+                    print(f"[handle_shopee_login] 登入被拒: {err_txt}")
+                    return False
+                if probe.get("hasInlineOtp"):
+                    return _wait_for_otp_clear(_get_session_url(session))
+            except Exception:
+                pass
+        return _wait_for_otp_clear(_get_session_url(session))
     except Exception as e:
         print(f"[handle_shopee_login] 自動登入嘗試失敗: {e}")
     return False
 
 
-def _screenshot_evidence(draft_page, task_tag: str, item_id: str) -> Optional[str]:
-    """失敗時存檔截圖，回傳路徑（供 task JSON + 除錯）。"""
+def ensure_shopee_logged_in(port: int = 9223, timeout: float = 15.0, otp_wait_timeout: float = 180.0, on_otp_required=None) -> dict:
+    """
+    前置登入探針（Pre-flight Gate）：
+    在執行圖床上傳與 Excel 生成前，先透過原生 CDP 背景分頁探測蝦皮賣家中心登入狀態；
+    若未登入則自動關閉遮罩並填入 .env 帳密登入，觸發 OTP 時發送 Telegram 提醒並等待接續。
+    """
+    client = ensure_chrome_assistant(port=port)
+    with client.session_lock("shopee-preflight-login", timeout=60.0):
+        tid = client.create_background_target("about:blank", background=True)
+        try:
+            with client.connect_target(tid, timeout=25.0) as session:
+                session.navigate("https://seller.shopee.tw/portal/product-mass/import/upload", wait_sec=2.0)
+                session.wait_for_ready(timeout=12.0)
+                cur_url = _get_session_url(session)
+                if _is_shopee_login_url(cur_url) or _is_shopee_verification_url(cur_url):
+                    ok = handle_shopee_login(
+                        session,
+                        timeout=timeout,
+                        otp_wait_timeout=otp_wait_timeout,
+                        on_otp_required=on_otp_required,
+                    )
+                    if not ok:
+                        raise RuntimeError(f"蝦皮賣家中心未登入且自動登入/OTP 驗證未完成，目前頁面: {_get_session_url(session)}")
+                    session.navigate("https://seller.shopee.tw/portal/product-mass/import/upload", wait_sec=2.0)
+                    session.wait_for_ready(timeout=12.0)
+                    after_url = _get_session_url(session)
+                    if _is_shopee_login_url(after_url) or _is_shopee_verification_url(after_url):
+                        raise RuntimeError(f"蝦皮賣家登入後仍被導回登入/驗證頁: {after_url}")
+                return {"ok": True, "url": _get_session_url(session)}
+        finally:
+            client.close_target(tid)
+
+
+def _screenshot_evidence(draft_session, task_tag: str, item_id: str) -> Optional[str]:
+    """原生 CDP Page.captureScreenshot 失敗存檔截圖，回傳路徑（供 task JSON + 除錯）。"""
     try:
         from pathlib import Path as _P
         log_dir = _P(__file__).resolve().parent.parent.parent.parent / "data" / "task_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         shot = log_dir / f"{task_tag}_{item_id}.png"
-        draft_page.screenshot(path=str(shot), full_page=False)
+        res = draft_session.send("Page.captureScreenshot", {"format": "png"}, timeout=10.0)
+        b64_data = res.get("data")
+        if not b64_data:
+            return None
+        shot.write_bytes(base64.b64decode(b64_data))
         sys.stderr.write(f"[Evidence] 失敗截圖已存: {shot}\n")
         return str(shot)
     except Exception as e:
         sys.stderr.write(f"[Evidence] 截圖失敗: {e}\n")
         return None
 
-def _collect_field_errors(draft_page) -> list:
-    """抓取每個欄位旁的紅字錯誤，Publish 被擋時知道是『哪幾個』欄位。"""
+
+def _collect_field_errors(draft_session) -> list:
+    """原生 CDP 抓取每個欄位旁的紅字錯誤，Publish 被擋時知道是『哪幾個』欄位。"""
     try:
-        return draft_page.evaluate("""() => {
-            const out = [];
-            const items = Array.from(document.querySelectorAll('.eds-form-item, .edit-row, .product-edit-form-item'));
-            for (const item of items) {
-                const errEl = item.querySelector('.eds-form-item__error, .product-edit-form-item-error, .eds-form-item__explain');
-                if (!errEl || !errEl.innerText.trim()) continue;
-                const labelEl = item.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title');
-                const label = labelEl ? labelEl.innerText.trim().replace(/\\*/g, '').split('\\n')[0].trim() : '(未知欄位)';
-                out.push({label, error: errEl.innerText.trim().slice(0, 150)});
-            }
-            const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
-            if (tip && tip.innerText.trim()) out.push({label: "(頁面提示)", error: tip.innerText.trim().slice(0, 200)});
-            return out;
-        }""") or []
+        return _cdp_eval(
+            draft_session,
+            """() => {
+                const out = [];
+                const items = Array.from(document.querySelectorAll(
+                    '.eds-form-item, .edit-row, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                ));
+                for (const item of items) {
+                    const errEl = item.querySelector('.eds-form-item__error, .product-edit-form-item-error, .eds-form-item__explain, [class*="error"]');
+                    if (!errEl || !errEl.innerText.trim()) continue;
+                    const labelEl = item.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                    const label = labelEl ? labelEl.innerText.trim().replace(/\*/g, '').split('\n')[0].trim() : '(未知欄位)';
+                    out.push({label, error: errEl.innerText.trim().slice(0, 150)});
+                }
+                const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
+                if (tip && tip.innerText.trim()) out.push({label: "(頁面提示)", error: tip.innerText.trim().slice(0, 200)});
+                return out;
+            }""",
+            await_promise=False,
+            timeout=6.0,
+        ) or []
     except Exception:
         return []
 
+
+def _match_live_product_row(rows: list, expected_title: str, expected_price: Optional[Union[int, float]] = None, claimed_ids: Optional[set] = None) -> Optional[str]:
+    """
+    架上商品清單精準反查與 item_id 防撞鎖：
+    - 優先以正規化完整品名比對（或 >=75% 核心關鍵字命中 + 價格核對）
+    - 排除已被同批次其他商品領用的 claimed_ids，杜絕同品牌商品撞號誤認
+    """
+    used = claimed_ids if claimed_ids is not None else set()
+    norm_full = re.sub(r'[\s【】\[\]（）()_—\-]+', '', str(expected_title or '')).lower()
+    generic_words = {
+        '全新現貨', '現貨', '全新', '正版', '日本', '熱賣', '免運',
+        '萬代', 'BANDAI', 'TAKARA', 'TOMY', 'SEGA', 'FuRyu', 'T-ARTS',
+        '扭蛋', '盒玩', '公仔', '吊飾', '附蛋紙', '附蛋殼'
+    }
+    clean_words = [
+        w for w in re.sub(r'[【】\[\]（）()_—\-\s]+', ' ', str(expected_title or '')).split()
+        if len(w) >= 2 and w not in generic_words
+    ]
+    expected_price_int = None
+    if expected_price is not None:
+        try:
+            val = int(float(expected_price))
+            if val > 0:
+                expected_price_int = val
+        except Exception:
+            pass
+
+    # 第一輪：完整品名精準命中（搭配價格防撞）
+    for r in rows:
+        text = str(r.get("text", "") or "")
+        if "商品診斷" in text and "成效" in text:
+            continue
+        m = re.search(r"商品 ID[:：\s]+(\d+)", text)
+        if not m:
+            continue
+        cand_id = m.group(1)
+        if cand_id in used:
+            continue
+        row_norm = re.sub(r'[\s【】\[\]（）()_—\-]+', '', text).lower()
+        if norm_full and norm_full in row_norm:
+            if expected_price_int is not None:
+                price_tokens = [int(p.replace(",", "")) for p in re.findall(r"(?:NT\$|\$)\s*([\d,]+)", text)]
+                if price_tokens and expected_price_int not in price_tokens:
+                    continue
+            return cand_id
+
+    # 第二輪：高覆蓋率關鍵字 + 價格雙重核對
+    for r in rows:
+        text = str(r.get("text", "") or "")
+        if "商品診斷" in text and "成效" in text:
+            continue
+        m = re.search(r"商品 ID[:：\s]+(\d+)", text)
+        if not m:
+            continue
+        cand_id = m.group(1)
+        if cand_id in used:
+            continue
+        if not clean_words:
+            continue
+        hits = sum(1 for kw in clean_words[:6] if kw in text)
+        need = min(len(clean_words[:6]), max(2, int((len(clean_words[:6]) * 0.75) + 0.999)))
+        if hits < need:
+            continue
+        if expected_price_int is not None:
+            price_tokens = [int(p.replace(",", "")) for p in re.findall(r"(?:NT\$|\$)\s*([\d,]+)", text)]
+            if price_tokens and expected_price_int not in price_tokens:
+                continue
+        return cand_id
+    return None
+
+
 def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_title: Optional[Union[str, List[str]]] = None, expected_meta: Optional[List[dict]] = None) -> dict:
     """
-    透過 Chrome-Assistant (Playwright CDP) 自動將批次 Excel 檔案上傳至蝦皮賣家中心，
-    並即時等待上傳狀態檢核與逐一自動發布。
-    expected_meta: [{title, category_id, condition, description}]，用於把分類 ID 與
-    新舊狀態帶進草稿頁的屬性自愈（修復斷鏈）。condition 由主對話 LLM 依主人
-    prompt+照片語意判定（沒二手訊號即全新），草稿頁只強制執行不再臆測。
+    透過 Chrome-Assistant (純原生 WebSocket CDP，複用 browser-relay) 自動將批次 Excel 上傳至蝦皮賣家中心，
+    並即時等待上傳狀態檢核、草稿頁必填屬性自愈、離開草稿頁硬門檻驗證與架上商品精準反查。
+    expected_meta: [{title, category_id, condition, description, price}]
     """
-    from playwright.sync_api import sync_playwright
-
     excel_p = Path(excel_path).expanduser().resolve()
     if not excel_p.exists():
         raise FileNotFoundError(f"找不到要上傳的 Excel 檔案: {excel_p}")
 
-    cdp_url = "http://127.0.0.1:9223"
-    ensure_chrome_assistant(port=9223)
+    cdp_client = ensure_chrome_assistant(port=9223)
 
     target_titles: List[str] = []
     if isinstance(expected_title, list):
@@ -1637,11 +2096,10 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_titl
     elif expected_title:
         target_titles = [str(expected_title)]
 
-    # 分類 ID 對照表（title 前 12 字正規化 key）：草稿列表頁 DOM 沒有 category，必須從 payload 回查
-    # condition/description 同理回查：主 LLM 的語意判定經 expected_meta 帶進草稿頁自愈
     cat_map: dict = {}
     cond_map: dict = {}
     desc_map: dict = {}
+    price_map: dict = {}
     for m in (expected_meta or []):
         try:
             t = str(m.get("title", "")).strip()
@@ -1657,353 +2115,363 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 40, expected_titl
                 if _desc:
                     desc_map[t] = _desc
                     desc_map[t[:12]] = _desc
+                if m.get("price") is not None:
+                    price_map[t] = m.get("price")
+                    price_map[t[:12]] = m.get("price")
         except Exception:
             continue
 
-    from browser_relay import ChromeAssistantClient
-    cdp_client = ChromeAssistantClient(port=9223)
-
-    with cdp_client.session_lock("shopee-uploader", timeout=60.0), sync_playwright() as p:
+    with cdp_client.session_lock("shopee-uploader", timeout=60.0):
+        upload_tid = cdp_client.create_background_target("about:blank", background=True)
+        draft_tid: Optional[str] = None
         try:
-            browser = p.chromium.connect_over_cdp(cdp_url)
-        except Exception as e:
-            ensure_chrome_assistant(port=9223)
-            browser = p.chromium.connect_over_cdp(cdp_url)
+            with cdp_client.connect_target(upload_tid, timeout=30.0) as upload_session:
+                upload_session.navigate("https://seller.shopee.tw/portal/product-mass/import/upload", wait_sec=2.0)
+                upload_session.wait_for_ready(timeout=15.0)
 
-        context = browser.contexts[0]
-        # 一律建立全新獨立的分頁執行上傳，避免沿用背景陳舊/休眠分頁導致 DOM 找不到 input[type="file"]
-        upload_page = context.new_page()
-        upload_page.goto("https://seller.shopee.tw/portal/product-mass/import/upload", wait_until="domcontentloaded", timeout=30000)
-        upload_page.wait_for_timeout(2000)
+                cur_url = _get_session_url(upload_session)
+                if _is_shopee_login_url(cur_url) or _is_shopee_verification_url(cur_url):
+                    logged_in = handle_shopee_login(upload_session)
+                    if not logged_in:
+                        raise RuntimeError(f"蝦皮賣家中心未登入且驗證未完成（帳密錯誤、未設定或 OTP 等待逾時），目前頁面: {_get_session_url(upload_session)}")
+                    upload_session.navigate("https://seller.shopee.tw/portal/product-mass/import/upload", wait_sec=2.0)
+                    upload_session.wait_for_ready(timeout=15.0)
+                    after_url = _get_session_url(upload_session)
+                    if _is_shopee_login_url(after_url) or _is_shopee_verification_url(after_url):
+                        raise RuntimeError(f"蝦皮賣家登入後仍被導回登入/驗證頁，請於 Chrome-Assistant 手動完成登入驗證: {after_url}")
 
-        # 精確比對路徑是否為登入或驗證頁（避免 URL query 帶有 is_from_login=true 造成誤判）
-        if _is_shopee_login_url(upload_page.url) or _is_shopee_verification_url(upload_page.url):
-            logged_in = handle_shopee_login(upload_page)
-            if not logged_in:
-                cur_url = upload_page.url
-                raise RuntimeError(f"蝦皮賣家中心未登入且驗證未完成（帳密錯誤、未設定或 OTP 等待逾時），目前頁面: {cur_url}")
-            upload_page.goto("https://seller.shopee.tw/portal/product-mass/import/upload", wait_until="domcontentloaded", timeout=30000)
-            upload_page.wait_for_timeout(2000)
-            if _is_shopee_login_url(upload_page.url) or _is_shopee_verification_url(upload_page.url):
-                raise RuntimeError(f"蝦皮賣家登入後仍被導回登入/驗證頁，請於 Chrome-Assistant 手動完成登入驗證: {upload_page.url}")
-
-        # 確保處於「上傳檔案」頁籤
-        upload_tab = upload_page.get_by_text("上傳檔案", exact=True)
-        if upload_tab.count() > 0:
-            try:
-                upload_tab.first.click()
-                upload_page.wait_for_timeout(1000)
-            except Exception:
-                pass
-
-        file_input = upload_page.locator('input[type="file"]').first
-        file_input.wait_for(state="attached", timeout=15000)
-        file_input.set_input_files(str(excel_p))
-
-        start_t = time.perf_counter()
-        target_name = excel_p.name
-        latest_record = None
-        success = False
-
-        while time.perf_counter() - start_t < timeout_sec:
-            time.sleep(0.6)
-            try:
-                records = upload_page.evaluate("""() => {
-                    const rows = Array.from(document.querySelectorAll('table tbody tr, .eds-table__body-row, .eds-table-body tr'));
-                    return rows.map(r => Array.from(r.querySelectorAll('td, .eds-table__cell')).map(c => c.innerText.trim()).filter(Boolean));
-                }""")
-            except Exception:
-                records = []
-
-            for rec in records:
-                if any(target_name in col for col in rec):
-                    latest_record = rec
-                    if any("成功" in col for col in rec):
-                        success = True
-                    break
-
-            if success or (latest_record and any("失敗" in col for col in latest_record)):
-                break
-
-        published_products = []
-        if success:
-            try:
-                draft_page = None
-                for pg in context.pages:
-                    if "list/unpublished" in pg.url:
-                        draft_page = pg
-                        break
-                if not draft_page:
-                    draft_page = context.new_page()
-                    draft_page.goto("https://seller.shopee.tw/portal/product/list/unpublished/draft", wait_until="commit")
-                else:
-                    draft_page.goto("https://seller.shopee.tw/portal/product/list/unpublished/draft", wait_until="commit")
-
-                # 等待草稿清單載入並擷取最新建立之商品
+                # 確保處於「上傳檔案」頁籤
                 try:
-                    draft_page.wait_for_selector(".draft-product-list-table-row, .eds-table__row, tr", timeout=8000)
+                    _cdp_eval(
+                        upload_session,
+                        """() => {
+                            const cands = Array.from(document.querySelectorAll('[role="tab"], .eds-tabs__nav-tab, button, div, span'));
+                            const tab = cands.find(el => (el.innerText || '').trim() === '上傳檔案');
+                            if (tab) { tab.click(); return true; }
+                            return false;
+                        }""",
+                        await_promise=False,
+                        timeout=4.0,
+                    )
+                    time.sleep(0.8)
                 except Exception:
                     pass
 
-                extracted = []
-                for _ in range(6):
-                    time.sleep(0.8)
-                    extracted = draft_page.evaluate("""() => {
-                        const rows = Array.from(document.querySelectorAll(".draft-product-list-table-row, .eds-table__row, tr"));
-                        const items = [];
-                        for (const r of rows) {
-                            const linkEl = r.querySelector("a[href*='/portal/product/unpublished/'], a[href*='unpublished']");
-                            const titleEl = linkEl || r.querySelector(".product-name, [class*='title'], a");
-                            if (linkEl && linkEl.href) {
-                                items.push({
-                                    title: titleEl ? titleEl.innerText.trim() : "",
-                                    draft_url: linkEl.href,
-                                    item_id: linkEl.href.split("/").pop()
-                                });
-                            }
-                        }
-                        return items;
-                    }""")
-                    if extracted:
+                _cdp_set_file_input(upload_session, str(excel_p), selector='input[type="file"]', timeout=15.0)
+
+                start_t = time.perf_counter()
+                target_name = excel_p.name
+                latest_record = None
+                success = False
+
+                while time.perf_counter() - start_t < timeout_sec:
+                    time.sleep(0.6)
+                    try:
+                        records = _cdp_eval(
+                            upload_session,
+                            """() => {
+                                const rows = Array.from(document.querySelectorAll('table tbody tr, .eds-table__body-row, .eds-table-body tr'));
+                                return rows.map(r => Array.from(r.querySelectorAll('td, .eds-table__cell')).map(c => c.innerText.trim()).filter(Boolean));
+                            }""",
+                            await_promise=False,
+                            timeout=6.0,
+                        ) or []
+                    except Exception:
+                        records = []
+
+                    for rec in records:
+                        if any(target_name in col for col in rec):
+                            latest_record = rec
+                            if any("成功" in col for col in rec):
+                                success = True
+                            break
+
+                    if success or (latest_record and any("失敗" in col for col in latest_record)):
                         break
 
-                targets = []
-                if target_titles and extracted:
-                    used_indices = set()
-                    for tt in target_titles:
-                        clean_words = [w for w in tt[:20].replace('【', ' ').replace('】', ' ').split() if len(w) >= 2]
-                        matched_idx = None
-                        for idx, it in enumerate(extracted):
-                            if idx not in used_indices and any(kw in it.get("title", "") for kw in clean_words):
-                                matched_idx = idx
-                                break
-                        if matched_idx is not None:
-                            used_indices.add(matched_idx)
-                            targets.append(extracted[matched_idx])
-                    if not targets:
-                        targets = extracted[:len(target_titles)]
-                elif extracted:
-                    targets = [extracted[0]]
+            published_products = []
+            if success:
+                try:
+                    draft_tid = cdp_client.create_background_target("about:blank", background=True)
+                    with cdp_client.connect_target(draft_tid, timeout=30.0) as draft_session:
+                        draft_session.navigate("https://seller.shopee.tw/portal/product/list/unpublished/draft", wait_sec=1.5)
+                        draft_session.wait_for_ready(timeout=12.0)
+                        _cdp_wait_for_selector(draft_session, ".draft-product-list-table-row, .eds-table__row, tr", timeout=8.0)
 
-                for prod in targets:
-                    product_info = dict(prod)
-                    shop_id = (os.getenv("SHOPEE_SHOP_ID") or "").strip()
-                    item_id = product_info["item_id"]
-                    product_info["shop_id"] = shop_id or None
-                    # 未設定 SHOPEE_SHOP_ID 時不產生假網址；等匹配到架上商品 ID 後改指向賣家中心商品頁
-                    product_info["live_url"] = None
-                    product_info["draft_url"] = f"https://seller.shopee.tw/portal/product/unpublished/{item_id}"
-                    product_info["product_url"] = product_info["draft_url"]
-
-                    try:
-                        draft_page.goto(product_info["draft_url"], wait_until="load")
-                        
-                        for _ in range(25):
-                            is_ready = draft_page.evaluate("""() => {
-                                const text = document.body.innerText || '';
-                                if (text.includes('讀取中...')) return false;
-                                const inputs = Array.from(document.querySelectorAll('input, textarea'));
-                                const hasFilledTitle = inputs.some(i => i.value && i.value.length >= 5 && (i.placeholder.includes('品牌名稱') || i.className.includes('eds-input') || i.name.includes('name')));
-                                const hasPublishBtn = Array.from(document.querySelectorAll('button')).some(b => b.innerText.trim() === '上架');
-                                return Boolean(hasFilledTitle && hasPublishBtn);
-                            }""")
-                            if is_ready:
-                                break
+                        extracted = []
+                        for _ in range(6):
                             time.sleep(0.8)
-                        else:
-                            time.sleep(2.0)
+                            extracted = _cdp_eval(
+                                draft_session,
+                                """() => {
+                                    const rows = Array.from(document.querySelectorAll(".draft-product-list-table-row, .eds-table__row, tr"));
+                                    const items = [];
+                                    for (const r of rows) {
+                                        const linkEl = r.querySelector("a[href*='/portal/product/unpublished/'], a[href*='unpublished']");
+                                        const titleEl = linkEl || r.querySelector(".product-name, [class*='title'], a");
+                                        if (linkEl && linkEl.href) {
+                                            items.push({
+                                                title: titleEl ? titleEl.innerText.trim() : "",
+                                                draft_url: linkEl.href,
+                                                item_id: linkEl.href.split("/").pop()
+                                            });
+                                        }
+                                    }
+                                    return items;
+                                }""",
+                                await_promise=False,
+                                timeout=6.0,
+                            ) or []
+                            if extracted:
+                                break
 
-                        item_title = product_info.get("title", "")
-                        # 分類 ID 回查：草稿頁 DOM 沒有 category，先用完整標題、再用前 12 字對 expected_meta
-                        cat_id = product_info.get("category_id") or cat_map.get(item_title) or cat_map.get(item_title[:12])
-                        if cat_id:
-                            product_info["category_id"] = cat_id
-                        # 新舊狀態回查：主 LLM 語意判定（沒二手訊號即全新），缺席則 normalize 從標題/描述推斷
-                        item_cond = product_info.get("condition") or cond_map.get(item_title) or cond_map.get(item_title[:12])
-                        item_desc = product_info.get("description", "") or desc_map.get(item_title) or desc_map.get(item_title[:12]) or ""
-                        learned_rules, unresolved = auto_fill_unresolved_attributes(draft_page, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc)
-                        if learned_rules:
-                            product_info["learned_rules"] = learned_rules
-                        if unresolved:
-                            product_info["unresolved_fields"] = unresolved
-
-                        time.sleep(1.5)
-                        _dismiss_blocking_modals(draft_page)
-
-                        publish_btn = _locate_publish_button(draft_page)
-                        if publish_btn is not None and publish_btn.count() > 0:
-                            publish_btn.scroll_into_view_if_needed()
-                            publish_btn.click()
-                            for _ in range(18):
-                                time.sleep(0.8)
-                                current_url = draft_page.url
-                                if ("/portal/product/list" in current_url) or ("portal/product/" in current_url and "unpublished" not in current_url):
-                                    product_info["is_published"] = True
-                                    product_info["status"] = "published"
-                                    break
-                                confirm_btn = draft_page.locator(".eds-modal button.eds-button--primary, .eds-modal__footer button").filter(has_text=re.compile(r"確認|Confirm|確定|我知道了"))
-                                if confirm_btn.count() > 0:
-                                    try:
-                                        if confirm_btn.first.is_visible():
-                                            confirm_btn.first.click()
-                                    except Exception:
-                                        pass
-                                if _is_publish_succeeded(draft_page):
-                                    product_info["is_published"] = True
-                                    product_info["status"] = "published"
-                                    break
-                            else:
-                                # 上架被擋：再自愈一輪（處理第一輪填完才長出來的連動欄位），重試一次
-                                second_learned, second_open = auto_fill_unresolved_attributes(draft_page, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc)
-                                if second_learned:
-                                    learned_rules.update(second_learned)
-                                    product_info["learned_rules"] = learned_rules
-                                if second_open:
-                                    product_info["unresolved_fields"] = second_open
-                                # 無論是否學到新規則都重試：首次點擊常因圖片處理中 / 系統彈窗被吞掉
-                                for _retry in range(2):
-                                    if product_info.get("is_published"):
+                        targets = []
+                        if target_titles and extracted:
+                            used_indices = set()
+                            for tt in target_titles:
+                                clean_words = [w for w in tt[:20].replace('【', ' ').replace('】', ' ').split() if len(w) >= 2]
+                                matched_idx = None
+                                for idx, it in enumerate(extracted):
+                                    if idx not in used_indices and any(kw in it.get("title", "") for kw in clean_words):
+                                        matched_idx = idx
                                         break
-                                    _dismiss_blocking_modals(draft_page)
+                                if matched_idx is not None:
+                                    used_indices.add(matched_idx)
+                                    targets.append(extracted[matched_idx])
+                            if not targets:
+                                targets = extracted[:len(target_titles)]
+                        elif extracted:
+                            targets = [extracted[0]]
+
+                        for prod in targets:
+                            product_info = dict(prod)
+                            shop_id = (os.getenv("SHOPEE_SHOP_ID") or "").strip()
+                            item_id = product_info["item_id"]
+                            product_info["shop_id"] = shop_id or None
+                            product_info["live_url"] = None
+                            product_info["draft_url"] = f"https://seller.shopee.tw/portal/product/unpublished/{item_id}"
+                            product_info["product_url"] = product_info["draft_url"]
+
+                            try:
+                                draft_session.navigate(product_info["draft_url"], wait_sec=1.5)
+                                draft_session.wait_for_ready(timeout=15.0)
+
+                                for _ in range(25):
+                                    is_ready = bool(_cdp_eval(
+                                        draft_session,
+                                        """() => {
+                                            const text = document.body.innerText || '';
+                                            if (text.includes('讀取中...')) return false;
+                                            const inputs = Array.from(document.querySelectorAll('input, textarea'));
+                                            const hasFilledTitle = inputs.some(i => i.value && i.value.length >= 5 && (i.placeholder.includes('品牌名稱') || i.className.includes('eds-input') || i.name.includes('name')));
+                                            const hasPublishBtn = Array.from(document.querySelectorAll('button')).some(b => b.innerText.trim() === '上架');
+                                            return Boolean(hasFilledTitle && hasPublishBtn);
+                                        }""",
+                                        await_promise=False,
+                                        timeout=4.0,
+                                    ))
+                                    if is_ready:
+                                        break
+                                    time.sleep(0.8)
+                                else:
                                     time.sleep(2.0)
-                                    retry_btn = _locate_publish_button(draft_page)
-                                    if retry_btn is None or retry_btn.count() == 0:
-                                        break
-                                    try:
-                                        retry_btn.scroll_into_view_if_needed()
-                                        retry_btn.click()
-                                    except Exception as click_err:
-                                        sys.stderr.write(f"[Publish] 第 {_retry + 2} 次點擊上架失敗: {click_err}\n")
-                                        continue
-                                    sys.stderr.write(f"[Publish] 首次上架未生效，第 {_retry + 2} 次重試點擊\n")
-                                    for _ in range(15):
+
+                                item_title = product_info.get("title", "")
+                                cat_id = product_info.get("category_id") or cat_map.get(item_title) or cat_map.get(item_title[:12])
+                                if cat_id:
+                                    product_info["category_id"] = cat_id
+                                item_cond = product_info.get("condition") or cond_map.get(item_title) or cond_map.get(item_title[:12])
+                                item_desc = product_info.get("description", "") or desc_map.get(item_title) or desc_map.get(item_title[:12]) or ""
+                                if product_info.get("price") is None:
+                                    product_info["price"] = price_map.get(item_title) or price_map.get(item_title[:12])
+
+                                learned_rules, unresolved = auto_fill_unresolved_attributes(
+                                    draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc
+                                )
+                                if learned_rules:
+                                    product_info["learned_rules"] = learned_rules
+                                if unresolved:
+                                    product_info["unresolved_fields"] = unresolved
+
+                                time.sleep(1.2)
+                                _dismiss_blocking_modals(draft_session)
+
+                                publish_btn = _locate_publish_button(draft_session)
+                                if publish_btn is not None and publish_btn.count() > 0:
+                                    publish_btn.scroll_into_view_if_needed()
+                                    publish_btn.click()
+                                    for _ in range(18):
                                         time.sleep(0.8)
-                                        if _is_publish_succeeded(draft_page):
+                                        _dismiss_blocking_modals(draft_session)
+                                        if _is_publish_succeeded(draft_session):
                                             product_info["is_published"] = True
                                             product_info["status"] = "published"
                                             break
-                                        _dismiss_blocking_modals(draft_page)
-
-                                if not product_info.get("is_published"):
-                                    field_errs = _collect_field_errors(draft_page)
-                                    if field_errs:
-                                        product_info["field_errors"] = field_errs
-                                        product_info["pending_reason"] = "；".join(
-                                            f"【{e.get('label')}】{e.get('error')}" for e in field_errs[:5]
-                                        )
-                                        if second_open:
-                                            labels = "、".join(f"【{f.get('label')}】" for f in second_open[:5])
-                                            product_info["pending_reason"] += f"（未填欄位：{labels}）"
                                     else:
-                                        err_tip = draft_page.evaluate("""() => {
-                                            const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
-                                            return tip ? tip.innerText.trim() : null;
-                                        }""")
-                                        product_info["pending_reason"] = err_tip
-                                    shot = _screenshot_evidence(draft_page, excel_p.stem, str(item_id))
-                                    if shot:
-                                        product_info["evidence_screenshot"] = shot
-                                    product_info["is_published"] = False
+                                        # 上架被擋：再自愈一輪（處理第一輪填完才長出來的連動欄位），重試一次
+                                        second_learned, second_open = auto_fill_unresolved_attributes(
+                                            draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc
+                                        )
+                                        if second_learned:
+                                            learned_rules.update(second_learned)
+                                            product_info["learned_rules"] = learned_rules
+                                        if second_open:
+                                            product_info["unresolved_fields"] = second_open
+                                        for _retry in range(2):
+                                            if product_info.get("is_published"):
+                                                break
+                                            _dismiss_blocking_modals(draft_session)
+                                            time.sleep(1.8)
+                                            retry_btn = _locate_publish_button(draft_session)
+                                            if retry_btn is None or retry_btn.count() == 0:
+                                                break
+                                            try:
+                                                retry_btn.scroll_into_view_if_needed()
+                                                retry_btn.click()
+                                            except Exception as click_err:
+                                                sys.stderr.write(f"[Publish] 第 {_retry + 2} 次點擊上架失敗: {click_err}\n")
+                                                continue
+                                            sys.stderr.write(f"[Publish] 首次上架未生效，第 {_retry + 2} 次重試點擊\n")
+                                            for _ in range(15):
+                                                time.sleep(0.8)
+                                                if _is_publish_succeeded(draft_session):
+                                                    product_info["is_published"] = True
+                                                    product_info["status"] = "published"
+                                                    break
+                                                _dismiss_blocking_modals(draft_session)
 
-                        if product_info.get("is_published") and learned_rules:
-                            sys.stderr.write(f"[SelfHealing] 技能庫已自主演進！新增規則已固化至分類 {cat_id or '_global'}: {learned_rules}\n")
-                    except Exception as pub_err:
-                        product_info["auto_publish_error"] = str(pub_err)
+                                        if not product_info.get("is_published"):
+                                            field_errs = _collect_field_errors(draft_session)
+                                            if field_errs:
+                                                product_info["field_errors"] = field_errs
+                                                product_info["pending_reason"] = "；".join(
+                                                    f"【{e.get('label')}】{e.get('error')}" for e in field_errs[:5]
+                                                )
+                                                if second_open:
+                                                    labels = "、".join(f"【{f.get('label')}】" for f in second_open[:5])
+                                                    product_info["pending_reason"] += f"（未填欄位：{labels}）"
+                                            else:
+                                                err_tip = _cdp_eval(
+                                                    draft_session,
+                                                    """() => {
+                                                        const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
+                                                        return tip ? tip.innerText.trim() : null;
+                                                    }""",
+                                                    await_promise=False,
+                                                    timeout=4.0,
+                                                )
+                                                product_info["pending_reason"] = err_tip
+                                            shot = _screenshot_evidence(draft_session, excel_p.stem, str(item_id))
+                                            if shot:
+                                                product_info["evidence_screenshot"] = shot
+                                            product_info["is_published"] = False
 
-                    published_products.append(product_info)
+                                if product_info.get("is_published") and learned_rules:
+                                    sys.stderr.write(f"[SelfHealing] 技能庫已自主演進！新增規則已固化至分類 {cat_id or '_global'}: {learned_rules}\n")
+                            except Exception as pub_err:
+                                product_info["auto_publish_error"] = str(pub_err)
 
-                for product_info in published_products:
-                    check_title = product_info.get("title", "")
-                    if not check_title:
-                        continue
-                    GENERIC_WORDS = {
-                        '全新現貨', '現貨', '全新', '正版', '日本', '熱賣', '免運',
-                        '萬代', 'BANDAI', 'TAKARA', 'TOMY', 'SEGA', 'FuRyu', 'T-ARTS',
-                        '扭蛋', '盒玩', '公仔', '吊飾', '附蛋紙', '附蛋殼'
-                    }
-                    clean_words = [w for w in re.sub(r'[【】\[\]（）()_—\-\s]+', ' ', check_title).split() if len(w) >= 2 and w not in GENERIC_WORDS]
-                    distinct_words = [w for w in clean_words if len(w) >= 3]
-                    search_kw = distinct_words[0] if distinct_words else (clean_words[0] if clean_words else "")
-                    
-                    search_urls = [
-                        f"https://seller.shopee.tw/portal/product/list/live/all?operationSortBy=ctime_desc&searchKey={urllib.parse.quote(search_kw)}" if search_kw else None,
-                        "https://seller.shopee.tw/portal/product/list/live/all?operationSortBy=ctime_desc"
-                    ]
-                    search_urls = [u for u in search_urls if u]
+                            published_products.append(product_info)
 
-                    matched_live_id = None
-                    for surl in search_urls:
-                        if matched_live_id:
-                            break
-                        for _ in range(3):
-                            time.sleep(1.0)
-                            try:
-                                draft_page.goto(surl, wait_until="load")
-                                time.sleep(1.2)
-                                live_id = draft_page.evaluate("""(keywords) => {
-                                    const rows = Array.from(document.querySelectorAll('tbody tr, .product-item, .eds-table__body-row, .shopee-table-row, [class*="product-row"]'));
-                                    for (const r of rows) {
-                                        const text = r.innerText || '';
-                                        if (text.includes('商品診斷') && text.includes('成效')) continue;
-                                        let hits = 0;
-                                        for (const kw of keywords) {
-                                            if (text.includes(kw)) hits++;
-                                        }
-                                        // 嚴格匹配：至少命中 60% 關鍵字（且至少 2 個），避免同品牌/同字首的其他商品被誤認
-                                        const need = Math.min(keywords.length, Math.max(2, Math.ceil(keywords.length * 0.6)));
-                                        if (keywords.length > 0 && hits >= need) {
-                                            const m = text.match(/商品 ID[:：\\s]+(\\d+)/);
-                                            if (m) return m[1];
-                                        }
-                                    }
-                                    return null;
-                                }""", clean_words[:5])
-                                if live_id:
-                                    matched_live_id = live_id
+                        # 架上商品精準反查與 item_id 防撞鎖
+                        claimed_live_ids: set = set()
+                        for product_info in published_products:
+                            if not product_info.get("is_published"):
+                                continue
+                            check_title = product_info.get("title", "")
+                            if not check_title:
+                                continue
+                            expected_price = product_info.get("price") or price_map.get(check_title) or price_map.get(check_title[:12])
+                            GENERIC_WORDS = {
+                                '全新現貨', '現貨', '全新', '正版', '日本', '熱賣', '免運',
+                                '萬代', 'BANDAI', 'TAKARA', 'TOMY', 'SEGA', 'FuRyu', 'T-ARTS',
+                                '扭蛋', '盒玩', '公仔', '吊飾', '附蛋紙', '附蛋殼'
+                            }
+                            clean_words = [w for w in re.sub(r'[【】\[\]（）()_—\-\s]+', ' ', check_title).split() if len(w) >= 2 and w not in GENERIC_WORDS]
+                            distinct_words = [w for w in clean_words if len(w) >= 3]
+                            search_kw = distinct_words[0] if distinct_words else (clean_words[0] if clean_words else "")
+
+                            search_urls = [
+                                f"https://seller.shopee.tw/portal/product/list/live/all?operationSortBy=ctime_desc&searchKey={urllib.parse.quote(search_kw)}" if search_kw else None,
+                                "https://seller.shopee.tw/portal/product/list/live/all?operationSortBy=ctime_desc"
+                            ]
+                            search_urls = [u for u in search_urls if u]
+
+                            matched_live_id = None
+                            for surl in search_urls:
+                                if matched_live_id:
                                     break
-                            except Exception:
-                                pass
+                                for _ in range(3):
+                                    time.sleep(1.0)
+                                    try:
+                                        draft_session.navigate(surl, wait_sec=1.2)
+                                        draft_session.wait_for_ready(timeout=10.0)
+                                        live_rows = _cdp_eval(
+                                            draft_session,
+                                            """() => {
+                                                const rows = Array.from(document.querySelectorAll('tbody tr, .product-item, .eds-table__body-row, .shopee-table-row, [class*="product-row"]'));
+                                                return rows.map(r => ({ text: r.innerText || '' }));
+                                            }""",
+                                            await_promise=False,
+                                            timeout=6.0,
+                                        ) or []
+                                        live_id = _match_live_product_row(
+                                            live_rows,
+                                            expected_title=check_title,
+                                            expected_price=expected_price,
+                                            claimed_ids=claimed_live_ids,
+                                        )
+                                        if live_id:
+                                            matched_live_id = live_id
+                                            claimed_live_ids.add(live_id)
+                                            break
+                                    except Exception:
+                                        pass
 
-                    if matched_live_id:
-                        product_info["item_id"] = matched_live_id
-                        product_info["live_url"] = (
-                            f"https://shopee.tw/product/{shop_id}/{matched_live_id}" if shop_id
-                            else f"https://seller.shopee.tw/portal/product/{matched_live_id}"
-                        )
-                        product_info["is_published"] = True
-                        product_info["status"] = "published"
-                        product_info["pending_reason"] = None
-                    else:
-                        # 嚴格防呆門檻：未在架上清單匹配到商品，絕不能認定為已上架，必須扣在草稿狀態，避免 Telegram 誤報
-                        product_info["is_published"] = False
-                        product_info["status"] = "draft_pending"
-                        if not product_info.get("pending_reason"):
-                            product_info["pending_reason"] = "商品尚未在架上商品清單出現，可能仍在草稿審核或待手動處理"
-            except Exception as e:
-                published_products.append({"error": str(e)})
+                            if matched_live_id:
+                                product_info["item_id"] = matched_live_id
+                                product_info["live_url"] = (
+                                    f"https://shopee.tw/product/{shop_id}/{matched_live_id}" if shop_id
+                                    else f"https://seller.shopee.tw/portal/product/{matched_live_id}"
+                                )
+                                product_info["is_published"] = True
+                                product_info["status"] = "published"
+                                product_info["pending_reason"] = None
+                            else:
+                                product_info["is_published"] = False
+                                product_info["status"] = "draft_pending"
+                                if not product_info.get("pending_reason"):
+                                    product_info["pending_reason"] = "商品尚未在架上商品清單出現，可能仍在草稿審核或待手動處理"
+                except Exception as e:
+                    published_products.append({"error": str(e)})
 
-        res = {
-            "status": "success" if success else ("failed" if latest_record and any("失敗" in col for col in latest_record) else "uploaded_pending"),
-            "file": str(excel_p),
-            "record": latest_record,
-            "unpublished_url": "https://seller.shopee.tw/portal/product/list/unpublished/draft"
-        }
-        res["products"] = published_products
-        if published_products:
-            res["product"] = published_products[0]
-            first_p = published_products[0]
-            if "draft_url" in first_p:
-                res["product_url"] = first_p.get("draft_url")
-                res["draft_url"] = first_p.get("draft_url")
-                res["item_id"] = first_p.get("item_id")
-                res["live_url"] = first_p.get("live_url")
-        try:
-            upload_page.close()
-        except Exception:
-            pass
+            res = {
+                "status": "success" if success else ("failed" if latest_record and any("失敗" in col for col in latest_record) else "uploaded_pending"),
+                "file": str(excel_p),
+                "record": latest_record,
+                "unpublished_url": "https://seller.shopee.tw/portal/product/list/unpublished/draft"
+            }
+            res["products"] = published_products
+            if published_products:
+                res["product"] = published_products[0]
+                first_p = published_products[0]
+                if "draft_url" in first_p:
+                    res["product_url"] = first_p.get("draft_url")
+                    res["draft_url"] = first_p.get("draft_url")
+                    res["item_id"] = first_p.get("item_id")
+                    res["live_url"] = first_p.get("live_url")
+        finally:
+            try:
+                cdp_client.close_target(upload_tid)
+            except Exception:
+                pass
+            if draft_tid:
+                try:
+                    cdp_client.close_target(draft_tid)
+                except Exception:
+                    pass
 
-    # 上架作業結束後，確保留 1 個空白頁保活視窗，並強制關閉所有蝦皮分頁與殘留之 shared_worker (如 chateasy/worker.js)，避免背景孤兒行程狂吃 CPU
-    _cleanup_shopee_cdp_targets(cdp_url)
+    _cleanup_shopee_cdp_targets()
     return res
 
 
