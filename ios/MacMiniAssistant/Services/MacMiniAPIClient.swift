@@ -526,9 +526,9 @@ public final class MacMiniAPIClient {
                             if let metaObj = json["metadata"] as? [String: Any],
                                let metaData = try? JSONSerialization.data(withJSONObject: metaObj) {
                                 parsedMeta = try? JSONDecoder().decode(TurnMetadata.self, from: metaData)
+                            }
                             let turnId = (json["turn_id"] as? NSNumber)?.intValue
                             continuation.yield(.done(
-                                fullReply: fullReply,
                                 latency: latency,
                                 thinkingLevel: thinkingLevel,
                                 reportUrl: reportUrl,

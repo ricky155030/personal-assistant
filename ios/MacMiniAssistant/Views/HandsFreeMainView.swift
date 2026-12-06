@@ -3538,9 +3538,9 @@ struct GeminiMessageRow: View {
                             .foregroundColor(Color(white: 0.48))
                     }
                     .padding(.trailing, 4)
+                }
             }
             .fullScreenCover(item: $previewPhoto) { item in
-                FullScreenPhotoViewer(photos: item.photos, initialIndex: item.initialIndex)
             }
         } else {
             // 助理回覆：左側 Gemini 四色星芒標頭 + 乾淨無框全寬文字與工具膠囊

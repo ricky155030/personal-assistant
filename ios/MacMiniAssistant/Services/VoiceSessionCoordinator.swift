@@ -1284,8 +1284,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     attachedFileNames: finalFileNames,
                     serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
+                )
                 addedUserId = uMsg.id
-                rebuilt.append(uMsg)
             }
 
             if !rText.isEmpty {
@@ -1306,8 +1306,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     source: item.source ?? oldAst?.source,
                     serverTurnId: item.resolvedTurnId,
                     isUnread: itemIsUnread
+                )
                 rebuilt.append(aMsg)
-                if itemIsUnread {
                     detectedUnreadCount += 1
                     if detectedFirstUnreadId == nil {
                         detectedFirstUnreadId = addedUserId ?? aMsg.id
