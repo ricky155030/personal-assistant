@@ -332,7 +332,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         get { serverTurnId }
         set { serverTurnId = newValue }
     }
-    public var isSystemNotice: Bool = false
+    public var isUnread: Bool = false
     public var systemNoticeIcon: String? = nil
     public var isSystemNoticeLoading: Bool = false
 
