@@ -1318,10 +1318,10 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     }
                 }
             }
+            if !item.timestamp.isEmpty {
                 latestTs = item.timestamp
             }
         }
-        // 保留目前正在進行中的本地串流對話，或從伺服器接回 activeTurn
         if activeStreamTask != nil,
            let streamingIdx = existingSnapshot.lastIndex(where: { $0.role == .assistant && $0.status == .streaming }) {
             let startIdx = (streamingIdx > 0 && existingSnapshot[streamingIdx - 1].role == .user) ? (streamingIdx - 1) : streamingIdx
