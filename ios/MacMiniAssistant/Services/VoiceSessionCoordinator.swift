@@ -1286,8 +1286,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     isUnread: itemIsUnread
                 )
                 addedUserId = uMsg.id
+                rebuilt.append(uMsg)
             }
-
             if !rText.isEmpty {
                 let normR = normalizeForDedup(rText)
                 let oldAst = existingSnapshot.last(where: { $0.role == .assistant && normalizeForDedup($0.content) == normR })
