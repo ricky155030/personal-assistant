@@ -432,8 +432,9 @@ public final class VoiceSessionCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.checkServerHealth()
-                Task {
-                    await self.syncRemoteHistory()
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    await self.syncRemoteHistory(waitForLock: true)
                     await self.refreshVoiceVocabulary()
                 }
                 if self.voiceInputMode != .none, case .listening = self.state {
@@ -781,13 +782,55 @@ public final class VoiceSessionCoordinator: ObservableObject {
         isCompactingContext || isRestartingBrain
     }
 
-    /// 畫面已切回待命狀態時，自動清理殘留的串流收尾任務，避免藍色送出鍵被靜默鎖死
+    /// 啟動新回合前主動清理舊遠端追蹤與殘留進行中佔位氣泡，防止舊輪次持續干擾輪詢與渲染
+    private func cleanupStaleRemoteTurnBeforeNewTurn() {
+        let hasStaleRemote = (activeRemoteTurnId != nil) || (activeRemoteAssistantMessageId != nil)
+        let hasResidualStreaming = messages.contains { $0.role == .assistant && ($0.status == .streaming || $0.status == .sending) }
+        guard hasStaleRemote || hasResidualStreaming || activeStreamTask != nil else { return }
+
+        activeStreamTask?.cancel()
+        activeStreamTask = nil
+        stopThinkingPulseTask()
+        speakingMessageId = nil
+        currentStreamingText = ""
+        currentToolStatus = nil
+
+        var changed = false
+        var emptyIndices: [Int] = []
+        for idx in messages.indices where messages[idx].role == .assistant && (messages[idx].status == .streaming || messages[idx].status == .sending) {
+            let trimmed = messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                emptyIndices.append(idx)
+            } else {
+                messages[idx].status = .completed
+                messages[idx].timestamp = Date()
+            }
+            changed = true
+        }
+        for idx in emptyIndices.reversed() {
+            messages.remove(at: idx)
+        }
+
+        let hadRemoteTurn = (activeRemoteTurnId != nil)
+        activeRemoteTurnId = nil
+        activeRemoteAssistantMessageId = nil
+
+        if changed {
+            syncCurrentSessionToHistory()
+        }
+
+        if hadRemoteTurn {
+            let lvl = effectiveLevel
+            Task {
+                await self.apiClient.cancelVoiceChat(level: lvl)
+            }
+        }
+    }
+
+    /// 畫面已切回待命狀態時，自動清理殘留的串流收尾任務與舊遠端追蹤，避免藍色送出鍵被靜默鎖死
     private func ensureReadyForNewTurn() -> Bool {
         guard !isProcessingOrSpeaking && !isBrainMaintenanceBusy else { return false }
-        if let staleTask = activeStreamTask {
-            staleTask.cancel()
-            activeStreamTask = nil
-        }
+        cleanupStaleRemoteTurnBeforeNewTurn()
         return true
     }
 
@@ -885,6 +928,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
             syncCurrentSessionToHistory()
         }
 
+        activeRemoteTurnId = nil
+        activeRemoteAssistantMessageId = nil
         currentToolStatus = nil
         currentStreamingText = ""
         errorMessage = nil
@@ -983,6 +1028,11 @@ public final class VoiceSessionCoordinator: ObservableObject {
         preEncodedBase64: [String]? = nil
     ) {
         guard !imagesData.isEmpty else { return }
+        guard !isBrainMaintenanceBusy else { return }
+        if isProcessingOrSpeaking {
+            cancelCurrentTurn()
+        }
+        cleanupStaleRemoteTurnBeforeNewTurn()
         let fullQuery: String
         if let extra = extraVoiceNote?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
             fullQuery = "\(prompt)\n\n（主人補充語音：\(extra)）"
@@ -1133,6 +1183,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
         pendingImageData = nil
         pendingImagesData.removeAll()
         liveTranscript = ""
+        activeRemoteTurnId = nil
+        activeRemoteAssistantMessageId = nil
         currentStreamingText = ""
         currentToolStatus = nil
         errorMessage = nil
@@ -1337,19 +1389,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 latestTs = item.timestamp
             }
         }
-        if activeStreamTask != nil,
-           let streamingIdx = existingSnapshot.lastIndex(where: { $0.role == .assistant && $0.status == .streaming }) {
-            let startIdx = (streamingIdx > 0 && existingSnapshot[streamingIdx - 1].role == .user) ? (streamingIdx - 1) : streamingIdx
-            for msg in existingSnapshot[startIdx...] {
-                if msg.role == .user {
-                    let normU = normalizeForDedup(msg.content)
-                    if rebuilt.suffix(4).contains(where: { $0.role == .user && normalizeForDedup($0.content) == normU }) {
-                        continue
-                    }
-                }
-                rebuilt.append(msg)
-            }
-        } else if let active = activeTurn {
+        // 以伺服器為準強制對齊：僅當後端 activeTurn 仍在執行時才保留進行中氣泡；若 activeTurn 為空則收尾並清空遠端追蹤
+        if let active = activeTurn {
             let parsedDate = parseServerTimestamp(active.timestamp)
             let normActiveQ = normalizeForDedup(active.query)
             let hasRecentSameUser = !normActiveQ.isEmpty && rebuilt.suffix(6).contains(where: {
@@ -1366,17 +1407,43 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     attachedImagesData: oldUser?.attachedImagesData
                 ))
             }
-            let astMsg = ChatMessage(
-                role: .assistant,
-                content: active.reply,
-                timestamp: parsedDate,
-                status: .streaming,
-                toolHistory: active.tools,
-                thoughtProcess: active.thought
-            )
-            rebuilt.append(astMsg)
-            activeRemoteTurnId = active.turn_id
-            activeRemoteAssistantMessageId = astMsg.id
+            if activeStreamTask != nil,
+               let streamingIdx = existingSnapshot.lastIndex(where: { $0.role == .assistant && ($0.status == .streaming || $0.status == .sending) }) {
+                var merged = existingSnapshot[streamingIdx]
+                if !active.reply.isEmpty {
+                    merged.content = active.reply
+                }
+                if !active.thought.isEmpty {
+                    merged.thoughtProcess = active.thought
+                }
+                if !active.tools.isEmpty {
+                    merged.toolHistory = active.tools
+                }
+                merged.status = .streaming
+                rebuilt.append(merged)
+                activeRemoteTurnId = active.turn_id
+                activeRemoteAssistantMessageId = merged.id
+            } else {
+                let astMsg = ChatMessage(
+                    role: .assistant,
+                    content: active.reply,
+                    timestamp: parsedDate,
+                    status: .streaming,
+                    toolHistory: active.tools,
+                    thoughtProcess: active.thought
+                )
+                rebuilt.append(astMsg)
+                activeRemoteTurnId = active.turn_id
+                activeRemoteAssistantMessageId = astMsg.id
+            }
+        } else {
+            activeStreamTask?.cancel()
+            activeStreamTask = nil
+            activeRemoteTurnId = nil
+            activeRemoteAssistantMessageId = nil
+            if case .thinkingAndStreaming = state {
+                state = (voiceInputMode == .liveContinuous) ? .listening(isSpeaking: false, currentDb: currentDb) : .idle
+            }
         }
 
         messages = rebuilt
@@ -1465,7 +1532,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
         }
     }
 
-    public func syncRemoteHistory(limit: Int = 40) async {
+    public func syncRemoteHistory(limit: Int = 40, waitForLock: Bool = false) async {
         // 初次升級至伺服器為準架構（或補充背景回報來源標記）時，自動以 Mac mini 最新紀錄重建乾淨時間軸
         if !UserDefaults.standard.bool(forKey: "macmini_timeline_v2_rebuilt") ||
            !UserDefaults.standard.bool(forKey: "macmini_timeline_v3_source_backfill") ||
@@ -1477,6 +1544,11 @@ public final class VoiceSessionCoordinator: ObservableObject {
             return
         }
 
+        if waitForLock {
+            for _ in 0..<20 where isSyncingHistory {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
         guard !isSyncingHistory else { return }
         isSyncingHistory = true
         defer { isSyncingHistory = false }
@@ -1486,21 +1558,121 @@ public final class VoiceSessionCoordinator: ObservableObject {
         var newlyDetectedUnreadCount = 0
         var newlyDetectedFirstId: UUID? = nil
         var newlyDetectedMaxId: Int? = nil
-        // 若遠端進行中任務已結束（activeTurn == nil 或換了新 turn），先清理舊的進行中佔位狀態避免卡在轉圈
-        if let prevAstId = activeRemoteAssistantMessageId,
-           (activeTurn == nil || activeTurn?.turn_id != activeRemoteTurnId) {
-            if let idx = messages.firstIndex(where: { $0.id == prevAstId }) {
-                if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && items.isEmpty {
+
+        // 1. 以伺服器資料庫已寫入的最終回覆為準，強制對齊本地進行中（.streaming / .sending）氣泡
+        for item in items {
+            let parsedDate = parseServerTimestamp(item.timestamp)
+            let qText = item.query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rText = item.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rText.isEmpty else { continue }
+            let normQ = normalizeForDedup(qText)
+            let normR = normalizeForDedup(rText)
+
+            if let tid = item.resolvedTurnId,
+               let byTurnIdx = messages.lastIndex(where: { $0.role == .assistant && $0.serverTurnId == tid }) {
+                if messages[byTurnIdx].status == .streaming || messages[byTurnIdx].status == .sending || messages[byTurnIdx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages[byTurnIdx].content = rText
+                    messages[byTurnIdx].timestamp = parsedDate
+                    messages[byTurnIdx].status = .completed
+                    messages[byTurnIdx].metadata = item.metadata ?? messages[byTurnIdx].metadata
+                    messages[byTurnIdx].source = item.source ?? messages[byTurnIdx].source
+                    if let qr = item.quick_replies, !qr.isEmpty {
+                        messages[byTurnIdx].quickReplies = qr
+                    }
+                    changed = true
+                }
+                continue
+            }
+
+            if !normQ.isEmpty,
+               let qIdx = messages.suffix(20).lastIndex(where: {
+                   $0.role == .user && normalizeForDedup($0.content) == normQ
+               }),
+               qIdx + 1 < messages.endIndex,
+               messages[qIdx + 1].role == .assistant,
+               (messages[qIdx + 1].status == .streaming || messages[qIdx + 1].status == .sending || messages[qIdx + 1].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                messages[qIdx + 1].content = rText
+                messages[qIdx + 1].timestamp = parsedDate
+                messages[qIdx + 1].status = .completed
+                messages[qIdx + 1].serverTurnId = item.resolvedTurnId ?? messages[qIdx + 1].serverTurnId
+                messages[qIdx + 1].metadata = item.metadata ?? messages[qIdx + 1].metadata
+                messages[qIdx + 1].source = item.source ?? messages[qIdx + 1].source
+                if let qr = item.quick_replies, !qr.isEmpty {
+                    messages[qIdx + 1].quickReplies = qr
+                }
+                changed = true
+                continue
+            }
+
+            if let trackedId = activeRemoteAssistantMessageId,
+               let trackedIdx = messages.firstIndex(where: { $0.id == trackedId }),
+               (messages[trackedIdx].status == .streaming || messages[trackedIdx].status == .sending),
+               (activeTurn == nil || activeTurn?.turn_id != activeRemoteTurnId) {
+                messages[trackedIdx].content = rText
+                messages[trackedIdx].timestamp = parsedDate
+                messages[trackedIdx].status = .completed
+                messages[trackedIdx].serverTurnId = item.resolvedTurnId ?? messages[trackedIdx].serverTurnId
+                messages[trackedIdx].metadata = item.metadata ?? messages[trackedIdx].metadata
+                messages[trackedIdx].source = item.source ?? messages[trackedIdx].source
+                if let qr = item.quick_replies, !qr.isEmpty {
+                    messages[trackedIdx].quickReplies = qr
+                }
+                changed = true
+                continue
+            }
+
+            if let sameReplyIdx = messages.lastIndex(where: {
+                $0.role == .assistant && normalizeForDedup($0.content) == normR
+            }), (messages[sameReplyIdx].status == .streaming || messages[sameReplyIdx].status == .sending) {
+                messages[sameReplyIdx].timestamp = parsedDate
+                messages[sameReplyIdx].status = .completed
+                messages[sameReplyIdx].serverTurnId = item.resolvedTurnId ?? messages[sameReplyIdx].serverTurnId
+                messages[sameReplyIdx].metadata = item.metadata ?? messages[sameReplyIdx].metadata
+                messages[sameReplyIdx].source = item.source ?? messages[sameReplyIdx].source
+                changed = true
+            }
+        }
+
+        // 2. 若遠端進行中任務已結束（activeTurn == nil 或已切換至新 turn_id），強制收尾殘留佔位氣泡並清空遠端追蹤 ID
+        let isRemoteTurnFinishedOrSwitched = (activeTurn == nil) || (activeRemoteTurnId != nil && activeTurn?.turn_id != activeRemoteTurnId)
+        if isRemoteTurnFinishedOrSwitched {
+            if let prevAstId = activeRemoteAssistantMessageId,
+               let idx = messages.firstIndex(where: { $0.id == prevAstId }),
+               (messages[idx].status == .streaming || messages[idx].status == .sending) {
+                if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     messages.remove(at: idx)
                 } else {
-                    if messages[idx].status == .streaming || messages[idx].status == .sending {
-                        messages[idx].timestamp = Date()
-                    }
+                    messages[idx].timestamp = Date()
                     messages[idx].status = .completed
                 }
+                changed = true
             }
-            activeRemoteTurnId = nil
-            activeRemoteAssistantMessageId = nil
+            if activeTurn == nil {
+                if let staleTask = activeStreamTask {
+                    staleTask.cancel()
+                    activeStreamTask = nil
+                }
+                var emptyIndices: [Int] = []
+                for idx in messages.indices where messages[idx].role == .assistant && (messages[idx].status == .streaming || messages[idx].status == .sending) {
+                    if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        emptyIndices.append(idx)
+                    } else {
+                        messages[idx].timestamp = Date()
+                        messages[idx].status = .completed
+                    }
+                    changed = true
+                }
+                for idx in emptyIndices.reversed() {
+                    messages.remove(at: idx)
+                }
+                if case .thinkingAndStreaming = state {
+                    state = (voiceInputMode == .liveContinuous) ? .listening(isSpeaking: false, currentDb: currentDb) : .idle
+                }
+            }
+            if activeRemoteTurnId != nil || activeRemoteAssistantMessageId != nil {
+                activeRemoteTurnId = nil
+                activeRemoteAssistantMessageId = nil
+            }
         }
 
         for item in items {
@@ -1525,7 +1697,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     messages[existingIdx].source = src
                     changed = true
                 }
-                if messages[existingIdx].status == .streaming {
+                if messages[existingIdx].status == .streaming || messages[existingIdx].status == .sending {
                     messages[existingIdx].timestamp = parsedDate
                     messages[existingIdx].status = .completed
                     changed = true
@@ -1543,7 +1715,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                }),
                qIdx + 1 < messages.endIndex,
                messages[qIdx + 1].role == .assistant {
-                if messages[qIdx + 1].status == .streaming || messages[qIdx + 1].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if messages[qIdx + 1].status == .streaming || messages[qIdx + 1].status == .sending || messages[qIdx + 1].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     messages[qIdx + 1].content = rText
                     messages[qIdx + 1].timestamp = parsedDate
                     messages[qIdx + 1].status = .completed
@@ -1556,7 +1728,6 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 }
                 continue
             }
-
             // 僅追加真正來自其他裝置/頻道（或本地遺漏）的新對話輪次
             let itemIsUnread = (item.is_unread == true) && !rText.isEmpty
             var addedUserId: UUID? = nil

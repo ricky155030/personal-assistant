@@ -106,3 +106,25 @@ def test_history_api_unread_and_mark_read(tmp_path):
         settings.DATA_DIR = orig_data_dir
         settings.HISTORY_DB_PATH = orig_db_path
         settings.HISTORY_LOG_PATH = orig_log_path
+
+
+def test_ios_coordinator_server_reconciliation_and_turn_cleanup_contract():
+    """驗證 iOS VoiceSessionCoordinator 以伺服器為準強制對齊氣泡狀態與新回合前清理舊追蹤契約。"""
+    swift_path = Path(ROOT_DIR) / "ios" / "MacMiniAssistant" / "Services" / "VoiceSessionCoordinator.swift"
+    src = swift_path.read_text(encoding="utf-8")
+
+    # 1. 回前景通知必須等待同步鎖後強制執行 syncRemoteHistory
+    assert "willEnterForegroundNotification" in src
+    assert "syncRemoteHistory(waitForLock: true)" in src
+
+    # 2. 啟動新回合前必須主動清理舊遠端追蹤與殘留進行中氣泡
+    assert "cleanupStaleRemoteTurnBeforeNewTurn()" in src
+    assert src.count("cleanupStaleRemoteTurnBeforeNewTurn()") >= 3  # 定義 + ensureReadyForNewTurn + sendVisionRequest
+    assert "func sendTextMessage() {\n        guard ensureReadyForNewTurn() else { return }" in src
+    assert "private func processTranscript(_ text: String) {\n        guard ensureReadyForNewTurn() else { return }" in src
+
+    # 3. rebuildTimelineFromServer 與 syncRemoteHistory 必須以伺服器為準收尾並清空追蹤 ID
+    assert "isRemoteTurnFinishedOrSwitched" in src
+    assert src.count("activeRemoteTurnId = nil") >= 5
+    assert src.count("activeRemoteAssistantMessageId = nil") >= 5
+    assert "messages[byTurnIdx].status = .completed" in src
