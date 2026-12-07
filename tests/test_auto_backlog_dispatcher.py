@@ -1,0 +1,322 @@
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import backlog_store as store
+import scripts.auto_backlog_dispatcher as disp
+
+
+class FakeQuota:
+    def __init__(self, rem_5h: float = 90.0, rem_7d: float = 90.0):
+        self._5h = rem_5h
+        self._7d = rem_7d
+
+    def get_quota_summary(self, force_refresh: bool = False):
+        return {
+            "gemini": {
+                "rolling_5h": {"remaining_pct": self._5h},
+                "weekly_7d": {"remaining_pct": self._7d},
+            }
+        }
+
+
+VALID_FOUR_SECTION_SPEC = (
+    "## 目標\n"
+    "解決夜間規格草擬結案時僅讀取最後一句純文字確認語導致規格遺失的問題（模組：`backlog_store.py`、`scripts/auto_backlog_dispatcher.py`）。\n\n"
+    "## 已定案決策（草擬建議）\n"
+    "1. 優先讀取 `data/draft_outputs/<item_id>.json` 實體產物檔。\n"
+    "2. 若實體檔缺失則由後往前反向搜尋所有 assistant_outputs 回合並強制校驗四要素結構。\n\n"
+    "## 排除範圍 (Out of Scope)\n"
+    "- 不調整夜間排程時段與每日新增上限。\n\n"
+    "## 驗收標準 (DoD)\n"
+    "1. **程式與靜態驗證**：執行 `PYTHONPATH=. uv run pytest` 全量測試通過。\n"
+    "2. **實機／端點驗證**：模擬 track_a 草擬結案對帳並確認狀態駐留 refining。\n"
+    "3. **乾淨交付與資安**：通過零機敏掃描並僅原子提交相關檔案。"
+)
+
+
+def test_validate_draft_proposal_context():
+    ok, reason = store.validate_draft_proposal_context(VALID_FOUR_SECTION_SPEC)
+    assert ok is True
+    assert reason == "ok"
+
+    ok_empty, reason_empty = store.validate_draft_proposal_context("")
+    assert ok_empty is False
+    assert reason_empty == "empty_context"
+
+    missing_dod = (
+        "## 目標\n說明目標\n\n"
+        "## 已定案決策\n1. 決策\n\n"
+        "## 排除範圍\n- 排除"
+    )
+    ok_missing, reason_missing = store.validate_draft_proposal_context(missing_dod)
+    assert ok_missing is False
+    assert reason_missing == "missing_section:驗收標準"
+
+    empty_section = (
+        "## 目標\n說明目標\n\n"
+        "## 已定案決策\n\n"
+        "## 排除範圍\n- 排除\n\n"
+        "## 驗收標準\n1. 測試"
+    )
+    ok_sec, reason_sec = store.validate_draft_proposal_context(empty_section)
+    assert ok_sec is False
+    assert reason_sec == "empty_section:已定案決策"
+
+
+def test_nightly_draft_artifact_file_priority_over_closing_reply(tmp_path: Path):
+    db_file = tmp_path / "backlog.db"
+    item = store.add_backlog_item(
+        title="修復夜間草擬結案解析",
+        project="general",
+        context="原始一句話需求脈絡",
+        source_query="夜間草擬測試",
+        db_path=db_file,
+    )
+    night_now = datetime(2026, 12, 7, 2, 0, tzinfo=timezone(timedelta(hours=8)))
+    store.update_auto_dispatch_config(
+        {
+            "enabled": True,
+            "nightly_draft_enabled": True,
+            "last_user_chat_at": (night_now - timedelta(minutes=60)).isoformat(),
+        },
+        db_path=db_file,
+    )
+
+    captured_prompts = []
+
+    def fake_draft_dispatch(track, prompt, cwd, pending_item):
+        captured_prompts.append((track, prompt, pending_item["id"]))
+        return {"success": True, "agent": "draft-artifact-agent"}
+
+    with patch.object(disp.settings, "DATA_DIR", tmp_path), patch.object(disp.settings, "BASE_DIR", tmp_path):
+        res_dispatch = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_now,
+            quota_service=FakeQuota(90.0, 90.0),
+            draft_dispatcher_fn=fake_draft_dispatch,
+            live_agents=[],
+        )
+        assert res_dispatch["triggered"] is True
+        assert res_dispatch["track"] == "track_a"
+        expected_artifact = tmp_path / "draft_outputs" / f"{item['id']}.json"
+        assert str(expected_artifact.resolve()) in captured_prompts[0][1]
+
+        expected_artifact.parent.mkdir(parents=True, exist_ok=True)
+        expected_artifact.write_text(
+            json.dumps(
+                {
+                    "proposals": [
+                        {
+                            "item_id": item["id"],
+                            "project": "personal-assistant",
+                            "title": "修復夜間草擬結案解析：實體 JSON 產物檔優先",
+                            "context": VALID_FOUR_SECTION_SPEC,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / "herdr_history.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "agent": "draft-artifact-agent",
+                        "status": "archived",
+                        "summary": "已完成夜間規格草擬並寫入指定 JSON 檔，請審閱。",
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        with patch(
+            "scripts.herdr_coordinator.read_session_turns",
+            return_value={
+                "assistant_outputs": ["已完成夜間規格草擬並寫入指定 JSON 檔，請審閱。"],
+                "latest_reply": "已完成夜間規格草擬並寫入指定 JSON 檔，請審閱。",
+            },
+        ):
+            rec = disp.reconcile_active_auto_dispatch(
+                db_path=db_file,
+                live_agents=[],
+                now=night_now + timedelta(minutes=5),
+            )
+
+        assert rec["state"] == "draft_completed"
+        assert rec["source"] == "artifact_file"
+        assert not expected_artifact.exists()
+
+        updated = store.get_backlog_item(item["id"], db_path=db_file)
+        assert updated is not None
+        assert updated["status"] == "refining"
+        assert updated["project"] == "personal-assistant"
+        assert updated["title"] == "修復夜間草擬結案解析：實體 JSON 產物檔優先"
+        assert "## 驗收標準 (DoD)" in updated["context"]
+
+
+def test_nightly_draft_reverse_search_turns_when_artifact_missing(tmp_path: Path):
+    db_file = tmp_path / "backlog.db"
+    item = store.add_backlog_item(
+        title="補強多回合草擬回溯解析",
+        project="personal-assistant",
+        context="初始脈絡",
+        db_path=db_file,
+    )
+    missing_artifact = tmp_path / "draft_outputs" / f"{item['id']}.json"
+    night_now = datetime(2026, 12, 7, 3, 0, tzinfo=timezone(timedelta(hours=8)))
+    store.update_auto_dispatch_config(
+        {
+            "active_draft_mode": "track_a",
+            "active_draft_item_id": item["id"],
+            "active_draft_agent": "draft-reverse-agent",
+            "active_draft_output_path": str(missing_artifact),
+        },
+        db_path=db_file,
+    )
+
+    historical_json_turn = (
+        "以下為完整規格：\n```json\n"
+        + json.dumps(
+            {
+                "proposals": [
+                    {
+                        "item_id": item["id"],
+                        "project": "personal-assistant",
+                        "title": "補強多回合草擬回溯解析（歷史回合恢復）",
+                        "context": VALID_FOUR_SECTION_SPEC,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "\n```"
+    )
+    final_ack_turn = "任務已全部完成，無需修改任何程式碼。"
+
+    with patch.object(disp.settings, "DATA_DIR", tmp_path), patch.object(disp.settings, "BASE_DIR", tmp_path):
+        (tmp_path / "herdr_history.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "agent": "draft-reverse-agent",
+                        "status": "archived",
+                        "summary": final_ack_turn,
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        with patch(
+            "scripts.herdr_coordinator.read_session_turns",
+            return_value={
+                "assistant_outputs": [
+                    "正在唯讀盤點相關模組...",
+                    historical_json_turn,
+                    final_ack_turn,
+                ],
+                "latest_reply": final_ack_turn,
+            },
+        ):
+            rec = disp.reconcile_active_auto_dispatch(
+                db_path=db_file,
+                live_agents=[],
+                now=night_now,
+            )
+
+    assert rec["state"] == "draft_completed"
+    assert rec["source"] == "session_turns_reverse"
+    updated = store.get_backlog_item(item["id"], db_path=db_file)
+    assert updated is not None
+    assert updated["status"] == "refining"
+    assert updated["title"] == "補強多回合草擬回溯解析（歷史回合恢復）"
+    assert updated["context"] == VALID_FOUR_SECTION_SPEC
+
+
+def test_nightly_draft_preserves_existing_context_on_invalid_or_incomplete_spec(tmp_path: Path):
+    db_file = tmp_path / "backlog.db"
+    original_context = "原始重要討論脈絡，絕對不可被結案確認語覆寫"
+    item = store.add_backlog_item(
+        title="防止純文字覆寫既有規格",
+        project="personal-assistant",
+        context=original_context,
+        db_path=db_file,
+    )
+    bad_artifact = tmp_path / "draft_outputs" / f"{item['id']}.json"
+    bad_artifact.parent.mkdir(parents=True, exist_ok=True)
+    bad_artifact.write_text(
+        json.dumps(
+            {
+                "proposals": [
+                    {
+                        "item_id": item["id"],
+                        "project": "personal-assistant",
+                        "title": "不完整規格標題",
+                        "context": "## 目標\n只有目標\n\n## 已定案決策\n1. 決策\n\n## 排除範圍\n- 排除",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    night_now = datetime(2026, 12, 7, 4, 0, tzinfo=timezone(timedelta(hours=8)))
+    store.update_auto_dispatch_config(
+        {
+            "active_draft_mode": "track_a",
+            "active_draft_item_id": item["id"],
+            "active_draft_agent": "draft-broken-agent",
+            "active_draft_output_path": str(bad_artifact),
+        },
+        db_path=db_file,
+    )
+
+    notices = []
+    with patch.object(disp.settings, "DATA_DIR", tmp_path), patch.object(disp.settings, "BASE_DIR", tmp_path), patch.object(
+        disp, "_send_telegram_notice", side_effect=lambda msg: notices.append(msg) or True
+    ):
+        (tmp_path / "herdr_history.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "agent": "draft-broken-agent",
+                        "status": "archived",
+                        "summary": "已結案完成。",
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        with patch(
+            "scripts.herdr_coordinator.read_session_turns",
+            return_value={"assistant_outputs": ["已結案完成。"], "latest_reply": "已結案完成。"},
+        ):
+            rec = disp.reconcile_active_auto_dispatch(
+                db_path=db_file,
+                live_agents=[],
+                now=night_now,
+            )
+
+    assert rec["state"] == "draft_parse_failed"
+    assert "missing_section:驗收標準" in rec["reason"]
+    assert not bad_artifact.exists()
+    assert len(notices) == 1
+    assert "防覆寫保護" in notices[0]
+
+    preserved = store.get_backlog_item(item["id"], db_path=db_file)
+    assert preserved is not None
+    assert preserved["status"] == "pending"
+    assert preserved["title"] == "防止純文字覆寫既有規格"
+    assert preserved["context"] == original_context

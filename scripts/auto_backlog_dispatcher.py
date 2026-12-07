@@ -45,6 +45,7 @@ from backlog_store import (
     select_next_pending_draft_item,
     update_auto_dispatch_config,
     update_backlog_item,
+    validate_draft_proposal_context,
 )
 from config import settings
 from quota_service import QuotaService
@@ -154,11 +155,22 @@ def _list_workspace_project_names() -> List[str]:
     return names or [settings.BASE_DIR.name]
 
 
-def _extract_draft_proposals_from_text(raw_text: str) -> List[Dict[str, Any]]:
+def _parse_proposals_payload(raw_json: str) -> Optional[List[Dict[str, Any]]]:
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("proposals"), list):
+        return [p for p in parsed["proposals"] if isinstance(p, dict)]
+    return None
+
+
+def _extract_draft_proposals_from_text(raw_text: str) -> Optional[List[Dict[str, Any]]]:
     import re
+
     text = (raw_text or "").strip()
     if not text:
-        return []
+        return None
     candidates: List[str] = []
     for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE):
         candidates.append(m.group(1))
@@ -166,51 +178,115 @@ def _extract_draft_proposals_from_text(raw_text: str) -> List[Dict[str, Any]]:
     brace_end = text.rfind("}")
     if brace_start != -1 and brace_end > brace_start:
         candidates.append(text[brace_start : brace_end + 1])
-    for raw_json in candidates:
+    for raw_json in reversed(candidates):
+        parsed = _parse_proposals_payload(raw_json)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _resolve_draft_artifact_path(output_path_str: str) -> Optional[Path]:
+    raw = (output_path_str or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    if candidate.exists():
+        return candidate
+    return settings.BASE_DIR / candidate
+
+
+def _read_draft_proposals_from_artifact_file(output_path_str: str) -> tuple[Optional[List[Dict[str, Any]]], str]:
+    artifact_path = _resolve_draft_artifact_path(output_path_str)
+    if artifact_path is None or not artifact_path.exists():
+        return None, "artifact_missing"
+    try:
+        raw_text = artifact_path.read_text(encoding="utf-8")
+    except Exception as ex:
         try:
-            parsed = json.loads(raw_json)
-            if isinstance(parsed, dict) and isinstance(parsed.get("proposals"), list):
-                return [p for p in parsed["proposals"] if isinstance(p, dict)]
+            artifact_path.unlink(missing_ok=True)
         except Exception:
-            continue
-    return []
+            pass
+        return None, f"artifact_read_error:{ex}"
+
+    try:
+        artifact_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    parsed = _parse_proposals_payload(raw_text.strip())
+    if parsed is None:
+        parsed = _extract_draft_proposals_from_text(raw_text)
+    if parsed is None:
+        return None, "artifact_invalid_json"
+    return parsed, "artifact_file"
 
 
-def _read_draft_agent_full_output(
+def _extract_draft_proposals_from_turns_reverse(
     agent_name: str,
     pending_actions: List[Dict[str, Any]],
     history_actions: List[Dict[str, Any]],
-) -> str:
-    for act in pending_actions:
+) -> tuple[Optional[List[Dict[str, Any]]], str]:
+    try:
+        from scripts.herdr_coordinator import read_session_turns
+
+        turns = read_session_turns(agent_name)
+        outputs = [str(o).strip() for o in (turns.get("assistant_outputs") or []) if str(o).strip()]
+        for out_text in reversed(outputs):
+            parsed = _extract_draft_proposals_from_text(out_text)
+            if parsed is not None:
+                return parsed, "session_turns_reverse"
+        latest = str(turns.get("latest_reply") or "").strip()
+        if latest:
+            parsed = _extract_draft_proposals_from_text(latest)
+            if parsed is not None:
+                return parsed, "session_latest_reply"
+    except Exception:
+        pass
+
+    for act in reversed(pending_actions):
         if str(act.get("agent") or "").strip() == agent_name:
             for key in ("summary", "question", "terminal_tail"):
                 val = str(act.get(key) or "").strip()
-                if '"proposals"' in val:
-                    return val
-    for h in history_actions:
+                parsed = _extract_draft_proposals_from_text(val)
+                if parsed is not None:
+                    return parsed, f"pending_actions.{key}"
+
+    for h in reversed(history_actions):
         if str(h.get("agent") or "").strip() == agent_name:
             for key in ("summary", "question"):
                 val = str(h.get(key) or "").strip()
-                if '"proposals"' in val:
-                    return val
-    try:
-        from scripts.herdr_coordinator import read_session_turns
-        turns = read_session_turns(agent_name)
-        latest = str(turns.get("latest_reply") or "").strip()
-        if latest:
-            return latest
-        outputs = [str(o).strip() for o in (turns.get("assistant_outputs") or []) if str(o).strip()]
-        if outputs:
-            return "\n".join(outputs[-2:])
-    except Exception:
-        pass
-    for act in pending_actions:
-        if str(act.get("agent") or "").strip() == agent_name:
-            return str(act.get("summary") or act.get("question") or "").strip()
-    for h in history_actions:
-        if str(h.get("agent") or "").strip() == agent_name:
-            return str(h.get("summary") or h.get("question") or "").strip()
-    return ""
+                parsed = _extract_draft_proposals_from_text(val)
+                if parsed is not None:
+                    return parsed, f"history_actions.{key}"
+
+    return None, "no_valid_proposals_json_in_turns"
+
+
+def _notify_draft_parse_failure(
+    mode: str,
+    item: Optional[Dict[str, Any]],
+    agent_name: str,
+    reason: str,
+) -> None:
+    safe_mode = html.escape(mode or "unknown")
+    safe_agent = html.escape(agent_name or "unknown")
+    safe_reason = html.escape((reason or "parse_failed")[:240])
+    if item:
+        title = html.escape(str(item.get("title") or item.get("id") or "未命名提案"))
+        item_id = html.escape(str(item.get("id") or ""))
+        target_line = f"• <b>提案</b>：{title} (<code>{item_id}</code>)\n"
+    else:
+        target_line = ""
+    msg = (
+        f"⚠️ <b>夜間規格草擬結案解析異常（已啟動防覆寫保護）</b>\n\n"
+        f"• <b>軌道</b>：<code>{safe_mode}</code>（Agent: <code>{safe_agent}</code>）\n"
+        f"{target_line}"
+        f"• <b>異常原因</b>：<code>{safe_reason}</code>\n\n"
+        f"已嚴格保留資料庫既有內容與狀態不覆寫，請檢視紀錄或重新觸發草擬。"
+    )
+    _send_telegram_notice(msg)
 
 
 def _reconcile_active_nightly_draft(
@@ -224,6 +300,7 @@ def _reconcile_active_nightly_draft(
     draft_mode = (cfg.get("active_draft_mode") or "").strip()
     draft_item_id = (cfg.get("active_draft_item_id") or "").strip()
     draft_agent = (cfg.get("active_draft_agent") or "").strip()
+    draft_output_path = (cfg.get("active_draft_output_path") or "").strip()
 
     completed = False
     failed_reason = ""
@@ -262,9 +339,16 @@ def _reconcile_active_nightly_draft(
         "active_draft_mode": "",
         "active_draft_item_id": "",
         "active_draft_agent": "",
+        "active_draft_output_path": "",
         "last_draft_finish_at": finish_stamp,
     }
     if not completed:
+        stale_artifact = _resolve_draft_artifact_path(draft_output_path)
+        if stale_artifact is not None:
+            try:
+                stale_artifact.unlink(missing_ok=True)
+            except Exception:
+                pass
         update_auto_dispatch_config(clear_patch, db_path=db_path)
         return {
             "state": "draft_failed",
@@ -274,37 +358,101 @@ def _reconcile_active_nightly_draft(
             "reason": failed_reason or "draft_agent_lost",
         }
 
-    raw_output = _read_draft_agent_full_output(draft_agent, pending_actions, history_actions)
-    proposals = _extract_draft_proposals_from_text(raw_output)
+    proposals, source_used = _read_draft_proposals_from_artifact_file(draft_output_path)
+    if proposals is None:
+        fallback_proposals, fallback_source = _extract_draft_proposals_from_turns_reverse(
+            draft_agent,
+            pending_actions,
+            history_actions,
+        )
+        if fallback_proposals is not None:
+            proposals = fallback_proposals
+            source_used = fallback_source
+        else:
+            source_used = f"{source_used}+{fallback_source}"
 
     if draft_mode == "track_a" and draft_item_id:
         existing = get_backlog_item(draft_item_id, db_path=db_path)
-        updated_item = None
-        if existing:
-            prop = proposals[0] if proposals else {}
-            refined_title = str(prop.get("title") or "").strip() or existing["title"]
-            raw_proj = str(prop.get("project") or "").strip()
-            refined_proj = raw_proj if raw_proj and raw_proj.lower() != "general" else (existing.get("project") or "general")
-            refined_ctx = str(prop.get("context") or "").strip() or raw_output.strip() or existing.get("context", "")
-            updated_item = update_backlog_item(
-                draft_item_id,
-                title=refined_title,
-                project=refined_proj,
-                context=refined_ctx,
-                status="refining",
-                db_path=db_path,
+        if not existing:
+            update_auto_dispatch_config(clear_patch, db_path=db_path)
+            return {
+                "state": "draft_missing_item",
+                "mode": draft_mode,
+                "agent": draft_agent,
+                "item_id": draft_item_id,
+            }
+
+        validation_error = ""
+        selected_prop: Optional[Dict[str, Any]] = None
+        if not proposals:
+            validation_error = f"empty_or_unparseable_proposals:{source_used}"
+        else:
+            matched = next(
+                (p for p in proposals if str(p.get("item_id") or "").strip() == draft_item_id),
+                proposals[0],
             )
+            prop_item_id = str(matched.get("item_id") or "").strip()
+            if prop_item_id and prop_item_id != draft_item_id:
+                validation_error = f"item_id_mismatch:expected={draft_item_id},got={prop_item_id}"
+            else:
+                prop_title = str(matched.get("title") or "").strip()
+                prop_ctx = str(matched.get("context") or "").strip()
+                if not prop_title:
+                    validation_error = "missing_proposal_title"
+                else:
+                    ctx_ok, ctx_reason = validate_draft_proposal_context(prop_ctx)
+                    if not ctx_ok:
+                        validation_error = f"invalid_context:{ctx_reason}"
+                    else:
+                        selected_prop = matched
+
+        if selected_prop is None:
+            update_auto_dispatch_config(clear_patch, db_path=db_path)
+            _notify_draft_parse_failure(draft_mode, existing, draft_agent, validation_error)
+            return {
+                "state": "draft_parse_failed",
+                "mode": draft_mode,
+                "agent": draft_agent,
+                "item_id": draft_item_id,
+                "reason": validation_error,
+                "item": existing,
+            }
+
+        refined_title = str(selected_prop.get("title") or "").strip() or existing["title"]
+        raw_proj = str(selected_prop.get("project") or "").strip()
+        refined_proj = raw_proj if raw_proj and raw_proj.lower() != "general" else (existing.get("project") or "general")
+        refined_ctx = str(selected_prop.get("context") or "").strip()
+        updated_item = update_backlog_item(
+            draft_item_id,
+            title=refined_title,
+            project=refined_proj,
+            context=refined_ctx,
+            status="refining",
+            db_path=db_path,
+        )
         update_auto_dispatch_config(clear_patch, db_path=db_path)
         return {
             "state": "draft_completed",
             "mode": draft_mode,
             "agent": draft_agent,
+            "source": source_used,
             "item": updated_item,
+        }
+
+    if proposals is None:
+        update_auto_dispatch_config(clear_patch, db_path=db_path)
+        _notify_draft_parse_failure(draft_mode, None, draft_agent, source_used)
+        return {
+            "state": "draft_parse_failed",
+            "mode": draft_mode,
+            "agent": draft_agent,
+            "reason": source_used,
         }
 
     remaining_quota, night_key = get_nightly_new_quota_remaining(cfg, now=now)
     used_so_far = int(cfg.get("nightly_new_count", 0)) if (cfg.get("nightly_date") or "") == night_key else 0
     created_items: List[Dict[str, Any]] = []
+    skipped_invalid = 0
     for prop in proposals:
         if len(created_items) >= remaining_quota:
             break
@@ -312,7 +460,9 @@ def _reconcile_active_nightly_draft(
         p_proj = str(prop.get("project") or "general").strip() or "general"
         p_ctx = str(prop.get("context") or "").strip()
         p_src = str(prop.get("source_query") or f"夜間草擬 ({draft_mode})").strip()
-        if not p_title:
+        ctx_ok, _ = validate_draft_proposal_context(p_ctx)
+        if not p_title or not ctx_ok:
+            skipped_invalid += 1
             continue
         added = add_refining_proposal(
             title=p_title,
@@ -331,10 +481,11 @@ def _reconcile_active_nightly_draft(
         "state": "draft_completed",
         "mode": draft_mode,
         "agent": draft_agent,
+        "source": source_used,
         "created_count": len(created_items),
+        "skipped_invalid": skipped_invalid,
         "items": created_items,
     }
-
 def reconcile_active_auto_dispatch(
     db_path: Optional[Path | str] = None,
     live_agents: Optional[List[Dict[str, Any]]] = None,
@@ -488,16 +639,23 @@ def _run_nightly_draft_cycle(
     workspace_projects = _list_workspace_project_names()
     cursor = int(cfg.get("nightly_track_cursor", 0))
 
+    draft_dir = settings.DATA_DIR / "draft_outputs"
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    stamp_slug = (now or datetime.now(timezone.utc).astimezone()).strftime("%Y%m%dT%H%M%S")
+
     if pending_item is not None:
         track = "track_a"
         cwd = resolve_project_cwd(pending_item.get("project", "general")) or settings.BASE_DIR.resolve()
+        target_item_id = str(pending_item.get("id") or "")
+        output_file_path = (draft_dir / f"{target_item_id or f'track_a_{stamp_slug}'}.json").resolve()
+        output_file_path.unlink(missing_ok=True)
         prompt = build_nightly_draft_prompt(
             track="track_a",
             item=pending_item,
             workspace_projects=workspace_projects,
             existing_titles=existing_titles,
+            output_file=str(output_file_path),
         )
-        target_item_id = str(pending_item.get("id") or "")
     else:
         remaining_quota, _ = get_nightly_new_quota_remaining(cfg, now=now)
         if remaining_quota <= 0:
@@ -509,13 +667,16 @@ def _run_nightly_draft_cycle(
             }
         track = "track_b" if (cursor % 2 == 0) else "track_c"
         cwd = settings.BASE_DIR.resolve()
+        target_item_id = ""
+        output_file_path = (draft_dir / f"{track}_{stamp_slug}.json").resolve()
+        output_file_path.unlink(missing_ok=True)
         prompt = build_nightly_draft_prompt(
             track=track,
             workspace_projects=workspace_projects,
             existing_titles=existing_titles,
             max_new_items=min(2, remaining_quota),
+            output_file=str(output_file_path),
         )
-        target_item_id = ""
 
     try:
         if draft_dispatcher_fn is not None:
@@ -539,6 +700,7 @@ def _run_nightly_draft_cycle(
         "active_draft_mode": track,
         "active_draft_item_id": target_item_id,
         "active_draft_agent": agent_name,
+        "active_draft_output_path": str(output_file_path),
     }
     if track in {"track_b", "track_c"}:
         patch_cfg["nightly_track_cursor"] = cursor + 1
@@ -550,6 +712,7 @@ def _run_nightly_draft_cycle(
         "reason": f"nightly_draft:{track}:{timing.get('reason', 'ready')}",
         "item": pending_item,
         "agent": agent_name,
+        "output_file": str(output_file_path),
         "cwd": str(cwd),
         "quota": {"5h": rem_5h, "7d": rem_7d},
         "reconciled": reconciled,

@@ -42,6 +42,7 @@ DEFAULT_AUTO_DISPATCH_CONFIG: Dict[str, Any] = {
     "active_draft_mode": "",
     "active_draft_item_id": "",
     "active_draft_agent": "",
+    "active_draft_output_path": "",
     "last_draft_finish_at": "",
 }
 
@@ -500,6 +501,7 @@ def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         "active_draft_mode",
         "active_draft_item_id",
         "active_draft_agent",
+        "active_draft_output_path",
         "last_draft_finish_at",
     ):
         if str_key in raw and raw[str_key] is not None:
@@ -789,6 +791,39 @@ def get_nightly_new_quota_remaining(cfg: Dict[str, Any], now: Optional[datetime]
     return max(0, max_per_night - used), night_key
 
 
+def validate_draft_proposal_context(context: str) -> tuple[bool, str]:
+    """校驗夜間草擬規格是否完整包含四要素 Markdown 標題與非空段落內容。"""
+    import re
+
+    text = _normalize_newlines(context)
+    if not text:
+        return False, "empty_context"
+
+    required_sections = (
+        ("目標", r"(?im)^##\s*目標(?:\s*[:：].*)?$"),
+        ("已定案決策", r"(?im)^##\s*已定案決策(?:（草擬建議）|\s*\(草擬建議\))?(?:\s*[:：].*)?$"),
+        ("排除範圍", r"(?im)^##\s*排除範圍(?:\s*\(Out of Scope\)|（Out of Scope）)?(?:\s*[:：].*)?$"),
+        ("驗收標準", r"(?im)^##\s*驗收標準(?:\s*\(DoD\)|（DoD）)?(?:\s*[:：].*)?$"),
+    )
+
+    matches: List[tuple[str, re.Match[str]]] = []
+    for label, pattern in required_sections:
+        m = re.search(pattern, text)
+        if not m:
+            return False, f"missing_section:{label}"
+        matches.append((label, m))
+
+    ordered = sorted(matches, key=lambda pair: pair[1].start())
+    for idx, (label, m) in enumerate(ordered):
+        body_start = m.end()
+        body_end = ordered[idx + 1][1].start() if idx + 1 < len(ordered) else len(text)
+        body = text[body_start:body_end].strip()
+        if not body:
+            return False, f"empty_section:{label}"
+
+    return True, "ok"
+
+
 def build_nightly_draft_prompt(
     track: str,
     *,  # keyword-only
@@ -796,11 +831,18 @@ def build_nightly_draft_prompt(
     workspace_projects: Optional[List[str]] = None,
     existing_titles: Optional[List[str]] = None,
     max_new_items: int = 1,
+    output_file: Optional[str] = None,
 ) -> str:
-    """組裝唯讀調研與規格草擬 Prompt，嚴格禁止修改程式碼或升為 ready。"""
+    """組裝唯讀調研與規格草擬 Prompt，強制要求寫入指定 JSON 產物檔並嚴禁修改專案程式碼或升為 ready。"""
+    artifact_target = (output_file or "").strip()
+    artifact_clause = (
+        f"（唯一允許寫入的檔案為最終 JSON 產物檔：`{artifact_target}`）"
+        if artifact_target
+        else ""
+    )
     read_only_guard = (
         "【最高唯讀安全邊界（嚴格遵守）】\n"
-        "1. 本任務為『夜間唯讀調研與規格草擬』，**絕對禁止**修改、建立或刪除任何專案程式碼、設定檔或執行 git commit/push。\n"
+        f"1. 本任務為『夜間唯讀調研與規格草擬』，**絕對禁止**修改、建立或刪除任何專案程式碼、設定檔或執行 git commit/push{artifact_clause}。\n"
         "2. 僅允許使用唯讀檢索工具（read/grep/glob/只讀指令/網路搜尋）進行程式碼 Grounding 與外部標竿分析。\n"
         "3. 嚴禁自行將任何 Backlog 提案狀態設為 ready 或派工實作；所有產出必須駐留在 refining 等待主人審閱。\n"
     )
@@ -810,7 +852,7 @@ def build_nightly_draft_prompt(
         dedup_block = f"\n【既有 Backlog 清單（嚴禁提出重複或高度重疊提案）】\n{sample}\n"
 
     spec_template = (
-        "規格內容（context）必須嚴格包含以下四要素 Markdown 結構：\n"
+        "規格內容（context）必須嚴格包含以下四要素 Markdown 結構（缺一不可，且每段皆須有實質內容）：\n"
         "## 目標\n說明要解決的問題、目標專案與相關模組路徑（附實際檔案與函式 Grounding 依據）。\n\n"
         "## 已定案決策（草擬建議）\n1. 列出建議的設計方案與 1～2 個關鍵取捨點供主人審閱拍板。\n\n"
         "## 排除範圍 (Out of Scope)\n- 明確列出不更動的檔案、模組與延後功能。\n\n"
@@ -818,6 +860,17 @@ def build_nightly_draft_prompt(
         "2. **實機／端點驗證**：指定真實 API 實測或驗證步驟。\n"
         "3. **乾淨交付與資安**：通過零機敏掃描，僅原子提交相關檔案。"
     )
+
+    if artifact_target:
+        output_instruction = (
+            f"【強制實體 JSON 產物輸出規範（主通道）】\n"
+            f"1. 完成調研後，**必須使用 `write` 工具將合法純 JSON 寫入實體檔案 `{artifact_target}`**（若父目錄不存在請先建立），"
+            f"作為結案解析器唯一主資料源。\n"
+            f"2. 同時在最終回覆末尾輸出相同 JSON 區塊（包裹於 ```json ... ```）作為雙重備援。\n"
+            f"3. 嚴禁在最終結案時僅輸出純文字確認語而未寫入 `{artifact_target}`。\n"
+        )
+    else:
+        output_instruction = "請於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
 
     if track == "track_a" and item is not None:
         proj = (item.get("project") or "general").strip()
@@ -833,10 +886,11 @@ def build_nightly_draft_prompt(
             + (f"- 原始觸發：{src_q}\n" if src_q else "")
             + f"\n{read_only_guard}\n"
             + "請先唯讀檢視工作區各專案（如 `personal-assistant-prod`、`gemini-ai-gateway` 等）相關檔案與架構（Grounding），"
-            + "同時判斷此提案實際歸屬的目標專案（若目前為 `general` 或歸屬不精準，請依實際程式碼路徑修正為對應專案目錄名，如 `personal-assistant` 或 `gemini-ai-gateway`），將此提案補齊為完整結構化規格，"
-            + f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
+            + "同時判斷此提案實際歸屬的目標專案（若目前為 `general` 或歸屬不精準，請依實際程式碼路徑修正為對應專案目錄名，如 `personal-assistant` 或 `gemini-ai-gateway`），將此提案補齊為完整結構化規格。\n\n"
+            + f"{output_instruction}\n"
             + f"{spec_template}\n\n"
-            + 'JSON 格式：{"proposals": [{"item_id": "' + str(item.get("id", "")) + '", "project": "實際歸屬專案目錄名（如 personal-assistant 或 gemini-ai-gateway）", "title": "精煉後標題", "context": "完整四要素 Markdown 規格"}]}'
+            + 'JSON 格式（proposals 陣列每筆必含 item_id、project、title、context 四個鍵值）：\n'
+            + '{"proposals": [{"item_id": "' + str(item.get("id", "")) + '", "project": "實際歸屬專案目錄名（如 personal-assistant 或 gemini-ai-gateway）", "title": "精煉後標題", "context": "完整四要素 Markdown 規格"}]}'
         )
 
     projects_str = ", ".join(workspace_projects or ["personal-assistant-prod"])
@@ -845,23 +899,23 @@ def build_nightly_draft_prompt(
         return (
             f"請執行夜間 Backlog 自主巡檢草擬任務（軌道 B：全專案內省掃描）：\n"
             f"- 掃描範圍專案：{projects_str}\n"
-            f"- 本次新增提案上限：最多 {cap} 筆（寧缺勿濫，若無實質工程價值可回傳空陣列 []）\n\n"
+            f"- 本次新增提案上限：最多 {cap} 筆（寧缺勿濫，若無實質工程價值可寫入空陣列 []）\n\n"
             f"{read_only_guard}{dedup_block}\n"
             "請唯讀盤點上述工作區專案的慢問答紀錄（如 data/history.db）、錯誤日誌、測試覆蓋缺口與重複樣板債，"
-            "篩選出最具工程投資報酬率（ROI）的系統瓶頸或防呆重構點（嚴禁空泛建議），"
-            f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
-            f"{spec_template}\n\n"
-            'JSON 格式：{"proposals": [{"project": "專案目錄名", "title": "具體提案標題", "source_query": "軌道 B 內省掃描依據", "context": "完整四要素 Markdown 規格"}]}'
+            "篩選出最具工程投資報酬率（ROI）的系統瓶頸或防呆重構點（嚴禁空泛建議）。\n\n"
+            + f"{output_instruction}\n"
+            + f"{spec_template}\n\n"
+            + 'JSON 格式：\n{"proposals": [{"item_id": "", "project": "專案目錄名", "title": "具體提案標題", "source_query": "軌道 B 內省掃描依據", "context": "完整四要素 Markdown 規格"}]}'
         )
 
     return (
         f"請執行夜間 Backlog 外部標竿調研任務（軌道 C：開源專案截長補短）：\n"
         f"- 既有工作區專案：{projects_str}\n"
-        f"- 本次新增提案上限：最多 {cap} 筆（寧缺勿濫，若無高價值差異點可回傳空陣列 []）\n\n"
+        f"- 本次新增提案上限：最多 {cap} 筆（寧缺勿濫，若無高價值差異點可寫入空陣列 []）\n\n"
         f"{read_only_guard}{dedup_block}\n"
         "請分析現有各專案核心定位與功能邊界，透過網路搜尋對標同類熱門開源專案的成熟架構、可靠性護欄或開發體驗亮點，"
-        "萃取能直接補強現有專案短板的『截長補短』改進提案（須具體對應到目標專案模組），"
-        f"並於回覆末尾輸出嚴格 JSON 區塊（包裹於 ```json ... ```）：\n"
-        f"{spec_template}\n\n"
-        'JSON 格式：{"proposals": [{"project": "專案目錄名", "title": "具體提案標題", "source_query": "軌道 C 標竿對標來源", "context": "完整四要素 Markdown 規格"}]}'
+        "萃取能直接補強現有專案短板的『截長補短』改進提案（須具體對應到目標專案模組）。\n\n"
+        + f"{output_instruction}\n"
+        + f"{spec_template}\n\n"
+        + 'JSON 格式：\n{"proposals": [{"item_id": "", "project": "專案目錄名", "title": "具體提案標題", "source_query": "軌道 C 標竿對標來源", "context": "完整四要素 Markdown 規格"}]}'
     )

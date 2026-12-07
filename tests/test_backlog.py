@@ -715,9 +715,21 @@ def test_nightly_idle_draft_tracks_dedup_cap_and_refining_lock(tmp_path: Path):
                     + json.dumps({
                         "proposals": [
                             {"project": "personal-assistant", "title": "支援語音指令批次匯入（四要素規格）", "context": "重複提案"},
-                            {"project": "personal-assistant", "title": "補齊歷史檢索 FTS5 索引損毀自動重建", "context": "## 目標\n自動修復 FTS5"},
-                            {"project": "gemini-ai-gateway", "title": "新增多帳號 429 退避熔斷指標匯出", "context": "## 目標\n匯出指標"},
-                            {"project": "personal-assistant", "title": "第三筆超出單夜上限提案", "context": "## 目標\n應被上限截斷"},
+                            {
+                                "project": "personal-assistant",
+                                "title": "補齊歷史檢索 FTS5 索引損毀自動重建",
+                                "context": "## 目標\n自動修復 FTS5\n\n## 已定案決策\n1. 偵測損毀自動重建\n\n## 排除範圍\n- 不改動資料表結構\n\n## 驗收標準\n1. pytest 通過",
+                            },
+                            {
+                                "project": "gemini-ai-gateway",
+                                "title": "新增多帳號 429 退避熔斷指標匯出",
+                                "context": "## 目標\n匯出指標\n\n## 已定案決策\n1. 新增 Prometheus 計數器\n\n## 排除範圍\n- 不改動排隊演算法\n\n## 驗收標準\n1. pytest 通過",
+                            },
+                            {
+                                "project": "personal-assistant",
+                                "title": "第三筆超出單夜上限提案",
+                                "context": "## 目標\n應被上限截斷\n\n## 已定案決策\n1. 截斷\n\n## 排除範圍\n- 無\n\n## 驗收標準\n1. pytest 通過",
+                            },
                         ]
                     }, ensure_ascii=False)
                     + "\n```"
