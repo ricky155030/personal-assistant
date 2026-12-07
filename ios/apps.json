@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.21",
+          "buildVersion": "280",
+          "date": "2026-12-07T23:46:15Z",
+          "localizedDescription": "修復背景完成通知後回前景仍卡進行中氣泡的同步競態，並於新回合前清理舊遠端追蹤",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.21/MacMiniAssistant.ipa",
+          "size": 6288322,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.20",
-          "buildVersion": "277",
-          "date": "2026-12-07T22:38:01Z",
-          "localizedDescription": "統一背景任務架構：任務分類分組、即時進度階段、手動終止與 JSONL 結構化日誌檢視",
+          "buildVersion": "279",
+          "date": "2026-12-07T23:43:13Z",
+          "localizedDescription": "verify sync reconciliation build",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.20/MacMiniAssistant.ipa",
-          "size": 6265714,
+          "size": 6288321,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "修正背景回報標籤換行並統一以對話編號精準引用",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.12/MacMiniAssistant.ipa",
           "size": 6048508,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.11",
-          "buildVersion": "258",
-          "date": "2026-12-06T04:57:32Z",
-          "localizedDescription": "顯示 Backlog 與督工卡片建立時間",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.11/MacMiniAssistant.ipa",
-          "size": 6044929,
           "minOSVersion": "17.0"
         }
       ]
