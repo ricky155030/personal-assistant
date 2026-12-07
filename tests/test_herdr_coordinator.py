@@ -1709,13 +1709,15 @@ def test_triage_question_falls_back_to_stateless_agy_on_brain_timeout():
 
 
 def test_hard_gate_runner_and_review_rejects_on_nonzero_exit(tmp_path):
+    import sys
     from scripts.herdr_coordinator import run_hard_gate, review_worker_output
 
-    pass_res = run_hard_gate(str(tmp_path), ["python3 -c 'print(123)'"])
+    py = f'"{sys.executable}"'
+    pass_res = run_hard_gate(str(tmp_path), [f'{py} -c "print(123)"'])
     assert pass_res["passed"] is True
     assert len(pass_res["executed"]) == 1
 
-    fail_res = run_hard_gate(str(tmp_path), ["python3 -c 'import sys; sys.stderr.write(\"boom\"); sys.exit(2)'"])
+    fail_res = run_hard_gate(str(tmp_path), [f'{py} -c "import sys; sys.stderr.write(\'boom\'); sys.exit(2)"'])
     assert fail_res["passed"] is False
     assert "boom" in fail_res["output"]
 
@@ -1723,10 +1725,10 @@ def test_hard_gate_runner_and_review_rejects_on_nonzero_exit(tmp_path):
     with patch("scripts.herdr_coordinator._review_via_main_brain") as mock_brain:
         rev = review_worker_output(
             task_prompt="實作功能",
-            criteria="## 驗收標準 (DoD)\n- 執行 `python3 -c 'import sys; sys.exit(1)'` 必須通過",
+            criteria=f'## 驗收標準 (DoD)\n- 執行 `{py} -c "import sys; sys.exit(1)"` 必須通過',
             turn_data={"latest_reply": "已完成修改並通過測試", "tool_calls": ["edit"]},
             cwd=str(tmp_path),
-            verify_commands=["python3 -c 'import sys; sys.stderr.write(\"gate_fail\"); sys.exit(1)'"],
+            verify_commands=[f'{py} -c "import sys; sys.stderr.write(\'gate_fail\'); sys.exit(1)"'],
         )
     assert rev["verdict"] == "REJECT"
     assert "Hard Gate" in rev["feedback"]
