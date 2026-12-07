@@ -36,7 +36,7 @@ struct BacklogDrawerView: View {
             case .inbox: return "待整理"
             case .refining: return "討論中"
             case .ready: return "可派工"
-            case .closed: return "已結案 / 歸檔"
+            case .closed: return "已結案"
             }
         }
 
@@ -343,7 +343,8 @@ struct BacklogDrawerView: View {
                         .buttonStyle(.plain)
                         .disabled(isDispatching || isDeleting)
                     }
-                    if item.status != "completed" {
+                    // 僅 dispatched（已派工）狀態保留手動「完成」按鈕；pending / refining / ready 禁止顯示
+                    if item.status == "dispatched" {
                         Button {
                             Task { await handleStatusChange(item, newStatus: "completed") }
                         } label: {
@@ -358,23 +359,6 @@ struct BacklogDrawerView: View {
                         .buttonStyle(.plain)
                         .disabled(isDispatching || isDeleting)
                     }
-
-                    if item.status != "archived" {
-                        Button {
-                            Task { await handleStatusChange(item, newStatus: "archived") }
-                        } label: {
-                            Label("封存", systemImage: "archivebox")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.secondary.opacity(0.14))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isDispatching || isDeleting)
-                    }
-
                     // 直接刪除按鈕
                     Button {
                         Task { await handleDelete(item) }
