@@ -13,9 +13,18 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.16",
+          "buildVersion": "268",
+          "date": "2026-12-07T07:28:09Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.16/MacMiniAssistant.ipa",
+          "size": 6045872,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.15",
-          "buildVersion": "266",
-          "date": "2026-12-07T07:12:19Z",
+          "buildVersion": "267",
+          "date": "2026-12-07T07:28:05Z",
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.15/MacMiniAssistant.ipa",
           "size": 6045870,
@@ -91,15 +100,6 @@
           "localizedDescription": "新增大腦 Context 分層明細檢視抽屜",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.7/MacMiniAssistant.ipa",
           "size": 5931345,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.6",
-          "buildVersion": "251",
-          "date": "2026-12-05T11:49:53Z",
-          "localizedDescription": "新增大腦 Context 分層明細檢視抽屜",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.6/MacMiniAssistant.ipa",
-          "size": 5931343,
           "minOSVersion": "17.0"
         }
       ]
