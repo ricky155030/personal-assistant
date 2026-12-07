@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.17",
+          "buildVersion": "270",
+          "date": "2026-12-07T07:39:13Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.17/MacMiniAssistant.ipa",
+          "size": 6045870,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.16",
-          "buildVersion": "268",
-          "date": "2026-12-07T07:28:09Z",
+          "buildVersion": "269",
+          "date": "2026-12-07T07:39:07Z",
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.16/MacMiniAssistant.ipa",
-          "size": 6045872,
+          "size": 6045871,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "新增 Herdr 派工終端機大視窗即時唯讀監看與頂部工具軌跡列",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.8/MacMiniAssistant.ipa",
           "size": 6032581,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.7",
-          "buildVersion": "252",
-          "date": "2026-12-05T11:51:04Z",
-          "localizedDescription": "新增大腦 Context 分層明細檢視抽屜",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.7/MacMiniAssistant.ipa",
-          "size": 5931345,
           "minOSVersion": "17.0"
         }
       ]
