@@ -2181,3 +2181,109 @@ def test_collect_workspace_evidence_invalid_baseline_and_non_git_fallback(tmp_pa
     assert "[git log (committed)]" not in ev
     assert "[git diff]" in ev
     assert "a = 2" in ev
+
+
+def test_committed_evidence_isolates_stale_uncommitted_dirty_diff(tmp_path):
+    """已有新 commit 時，不讓工作區既有未提交髒檔的冗長 diff 擠爆或混入主證據。"""
+    import subprocess
+    from scripts.herdr_coordinator import _resolve_git_head_commit, collect_workspace_evidence
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "dirty_old.md").write_text("old-0\n", encoding="utf-8")
+    (tmp_path / "feature.py").write_text("def feat(): return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+    base_sha = _resolve_git_head_commit(str(tmp_path))
+
+    # 工人先 commit 核心實作
+    (tmp_path / "feature.py").write_text("def feat(): return 999\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "feat: return 999"], cwd=tmp_path, check=True, capture_output=True)
+
+    # 工作區同時殘留無關未提交髒檔
+    (tmp_path / "dirty_old.md").write_text("stale-dirty-noise-content\n", encoding="utf-8")
+
+    ev = collect_workspace_evidence(str(tmp_path), baseline_commit=base_sha)
+    assert "[git diff (committed)]" in ev
+    assert "return 999" in ev
+    assert "stale-dirty-noise-content" not in ev
+    assert "[git status (uncommitted)]" in ev
+    assert "dirty_old.md" in ev
+
+
+def test_is_agy_waiting_background_only_defers_agy_not_omp():
+    """僅 AGY 引擎在等待背景任務喚醒時回傳 True；OMP 一律回傳 False 不受影響。"""
+    from scripts.herdr_coordinator import _is_agy_waiting_background
+
+    with patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "已啟動背景測試，等待指令完成後回報。"}):
+        assert _is_agy_waiting_background(
+            "agy-1",
+            visible_text="",
+            agent_info={"agent": "agy"},
+            baseline_lines=0,
+        ) is True
+        assert _is_agy_waiting_background(
+            "omp-1",
+            visible_text="Tool is running as a background task",
+            agent_info={"agent": "omp"},
+            baseline_lines=0,
+        ) is False
+
+    with patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "已完成所有修改並推送至 main。"}):
+        assert _is_agy_waiting_background(
+            "agy-1",
+            visible_text="Task finished",
+            agent_info={"agent": "agy"},
+            baseline_lines=0,
+        ) is False
+
+
+@patch("scripts.herdr_coordinator.time.sleep")
+def test_watch_agent_defers_completion_while_agy_waiting_background(mock_sleep, tmp_path):
+    """AGY 暫時 idle 等待背景任務時，watch_agent 不得誤判完工或打回，應等到真正完成才驗收。"""
+    from scripts.herdr_coordinator import watch_agent
+
+    with patch(
+        "scripts.herdr_coordinator.get_herdr_agent",
+        side_effect=[
+            {"agent": "agy", "agent_status": "working", "cwd": str(tmp_path)},
+            {"agent": "agy", "agent_status": "idle", "cwd": str(tmp_path)},
+            {"agent": "agy", "agent_status": "working", "cwd": str(tmp_path)},
+            {"agent": "agy", "agent_status": "idle", "cwd": str(tmp_path)},
+        ],
+    ), patch(
+        "scripts.herdr_coordinator.read_herdr_agent_visible",
+        return_value="",
+    ), patch(
+        "scripts.herdr_coordinator.read_session_turns",
+        side_effect=[
+            {"latest_reply": "正在背景執行 pytest，待測試通過後回報。", "total_lines": 5, "log_path": "", "tool_calls": ["run_command"]},
+            {"latest_reply": "已完成提交並通過全部測試。", "total_lines": 8, "log_path": "", "tool_calls": ["run_command"]},
+        ],
+    ), patch(
+        "scripts.herdr_coordinator._finalize_watch_completion",
+        return_value={"action": "done", "result": {"status": "completed", "retries_used": 0, "summary": "ok"}},
+    ) as mock_finalize, patch(
+        "scripts.herdr_coordinator._push_pending_action",
+    ), patch(
+        "scripts.herdr_coordinator._extract_live_progress",
+        return_value={"elapsed_seconds": 5, "tool_count": 1, "tool_calls": ["run_command"], "live_preview": "", "terminal_tail": ""},
+    ), patch(
+        "scripts.herdr_coordinator.extract_session_context_metadata",
+        return_value={"session_id": "", "model_name": "", "thinking_level": "", "context_tokens": 0},
+    ), patch(
+        "scripts.herdr_coordinator.resolve_workspace_label",
+        return_value="test",
+    ):
+        res = watch_agent(
+            agent="agy-bg",
+            interval=0.01,
+            max_iterations=10,
+            start_grace_seconds=0.0,
+            task_prompt="請實作並測試",
+            baseline_commit="abc123",
+        )
+
+    assert res["status"] == "completed"
+    assert res["retries_used"] == 0
+    mock_finalize.assert_called_once()

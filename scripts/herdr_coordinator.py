@@ -55,7 +55,8 @@ ensure_venv()
 
 # 協調指令注入鐵律 (Prompt Injection Rule)
 COORDINATION_RULE = (
-    "【協調指令規範】若執行過程中需要確認或有疑問，嚴禁使用 ask_question 等互動對話框工具；"
+    "【協調指令規範】1) 開發類任務必須通過測試並完成原子 git commit（更新 HEAD）後才算完工，切勿在仍在等待背景任務或尚未提交前結束回報；"
+    "2) 若執行過程中需要確認或有疑問，嚴禁使用 ask_question 等互動對話框工具，"
     "請一律在文字輸出中逐題條列問題（格式：Q1: 問題標題 / - 選項 1: ... / - 選項 2: ...，多題則接續 Q2: ...）並結束 turn 等待輸入。"
 )
 
@@ -2176,6 +2177,7 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
         except Exception:
             resolved_base = ""
 
+    committed_parts: List[str] = []
     if resolved_base:
         committed_cmds: List[Tuple[str, List[str], int]] = [
             ("git log (committed)", ["git", "log", "--oneline", f"{resolved_base}..HEAD"], 1200),
@@ -2195,30 +2197,35 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
                 4500,
             ),
         ]
-        parts.extend(_run_git_evidence_cmds(cwd, committed_cmds))
+        committed_parts = _run_git_evidence_cmds(cwd, committed_cmds)
+        parts.extend(committed_parts)
 
-    uncommitted_cmds: List[Tuple[str, List[str], int]] = [
-        ("git status", ["git", "status", "--short"], 1200),
-        (
-            "git diff --stat (uncommitted)" if resolved_base else "git diff --stat",
-            ["git", "diff", "--stat"],
-            1200,
-        ),
-        (
-            "git diff (uncommitted)" if resolved_base else "git diff",
-            [
-                "git",
-                "diff",
-                "--no-color",
-                "--unified=3",
-                "--",
-                ".",
-                *_DIFF_EXCLUDE_PATHSPECS,
-            ],
-            4500,
-        ),
-    ]
-    parts.extend(_run_git_evidence_cmds(cwd, uncommitted_cmds))
+    if committed_parts:
+        # 已有新提交主證據時，僅附帶精簡工作區狀態清單，避免殘留無關未提交 diff 擠爆截斷額度
+        parts.extend(_run_git_evidence_cmds(cwd, [("git status (uncommitted)", ["git", "status", "--short"], 600)]))
+    else:
+        uncommitted_cmds: List[Tuple[str, List[str], int]] = [
+            ("git status", ["git", "status", "--short"], 1200),
+            (
+                "git diff --stat (uncommitted)" if resolved_base else "git diff --stat",
+                ["git", "diff", "--stat"],
+                1200,
+            ),
+            (
+                "git diff (uncommitted)" if resolved_base else "git diff",
+                [
+                    "git",
+                    "diff",
+                    "--no-color",
+                    "--unified=3",
+                    "--",
+                    ".",
+                    *_DIFF_EXCLUDE_PATHSPECS,
+                ],
+                4500,
+            ),
+        ]
+        parts.extend(_run_git_evidence_cmds(cwd, uncommitted_cmds))
 
     # 補充未追蹤新增檔案摘要（排除鎖檔、iOS 打包異動檔與二進位檔）
     try:
@@ -2494,7 +2501,7 @@ def review_worker_output(
 
     # 3. 獨立 Diff Code Review（當存在真實程式碼 Diff 時執行唯讀審查並併入審查證據）
     diff_review_note = ""
-    if git_evidence and ("[git diff]" in git_evidence or "[new files]" in git_evidence):
+    if git_evidence and ("[git diff" in git_evidence or "[new files]" in git_evidence):
         diff_rev = run_independent_diff_review(
             task_prompt=task_prompt,
             criteria_block=criteria_block,
@@ -3192,6 +3199,48 @@ def _finalize_watch_completion(
     }
 
 
+_AGY_BACKGROUND_WAIT_PATTERNS = (
+    "running as a background task",
+    "waiting for background",
+    "等待背景",
+    "正在背景",
+    "背景執行中",
+    "待指令完成後",
+    "待測試完成後",
+    "待測試通過後",
+    "等待完成通知",
+    "等待測試結果",
+    "等待 ci ",
+    "等待 ci完成",
+)
+
+
+def _is_agy_waiting_background(
+    agent: str,
+    visible_text: str,
+    agent_info: Optional[Dict[str, Any]],
+    baseline_lines: int,
+) -> bool:
+    """僅針對 AGY 引擎辨識是否正處於「背景任務執行中、暫時結束回合等待喚醒」過渡狀態，避免誤判完工。"""
+    info = agent_info if agent_info is not None else get_herdr_agent(agent)
+    kind = str((info or {}).get("agent") or "").strip().lower()
+    if kind != "agy":
+        return False
+
+    visible_tail = "\n".join((visible_text or "").splitlines()[-15:]).lower()
+    if (
+        "tool is running as a background task" in visible_tail
+        or "you must take one of the following two actions" in visible_tail
+    ):
+        return True
+
+    turns = read_session_turns(agent, agent_info=info, baseline_lines=baseline_lines)
+    latest_reply = (turns.get("latest_reply") or "").strip().lower()
+    if not latest_reply:
+        return False
+    return any(pat in latest_reply for pat in _AGY_BACKGROUND_WAIT_PATTERNS)
+
+
 def watch_agent(
     agent: str,
     interval: float = 3.0,
@@ -3343,6 +3392,10 @@ def watch_agent(
 
         elapsed = time.time() - start_time
         if not has_seen_working and elapsed < start_grace_seconds:
+            time.sleep(interval)
+            continue
+
+        if _is_agy_waiting_background(agent, visible_text, agent_info, current_baseline):
             time.sleep(interval)
             continue
 
