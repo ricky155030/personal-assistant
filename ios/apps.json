@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.20",
+          "buildVersion": "277",
+          "date": "2026-12-07T22:38:01Z",
+          "localizedDescription": "統一背景任務架構：任務分類分組、即時進度階段、手動終止與 JSONL 結構化日誌檢視",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.20/MacMiniAssistant.ipa",
+          "size": 6265714,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.19",
-          "buildVersion": "274",
-          "date": "2026-12-07T22:22:35Z",
-          "localizedDescription": "主對話框上方新增動態顯隱的「對話佇列」狀態膠囊與 FIFO 管理面板",
+          "buildVersion": "276",
+          "date": "2026-12-07T22:34:18Z",
+          "localizedDescription": "統一背景任務架構與 JSONL 結構化日誌檢視",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.19/MacMiniAssistant.ipa",
-          "size": 6171331,
+          "size": 6265713,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "顯示 Backlog 與督工卡片建立時間",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.11/MacMiniAssistant.ipa",
           "size": 6044929,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.10",
-          "buildVersion": "257",
-          "date": "2026-12-06T04:57:00Z",
-          "localizedDescription": "顯示 Backlog 與督工卡片建立時間",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.10/MacMiniAssistant.ipa",
-          "size": 6044928,
           "minOSVersion": "17.0"
         }
       ]
