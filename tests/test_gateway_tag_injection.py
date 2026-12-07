@@ -117,18 +117,39 @@ def test_omp_resident_and_subprocess_pass_injected_env(monkeypatch, tmp_path):
     assert captured_envs[1]["PI_CODING_AGENT_DIR"] == str(tmp_path / "agent_brain")
 
 
+def test_ensure_omp_gateway_tag_agent_dir_truncates_to_32_chars(tmp_path):
+    src_dir = tmp_path / "src_agent"
+    src_dir.mkdir()
+    (src_dir / "models.yml").write_text(SAMPLE_MODELS_YML, encoding="utf-8")
+
+    overlay_root = tmp_path / "overlays"
+    long_tag = "herdr:very-long-agent-label-exceeding-32-chars"
+    out_dir = omp_singleton._ensure_omp_gateway_tag_agent_dir(
+        long_tag,
+        overlay_root=overlay_root,
+        source_agent_dir=src_dir,
+    )
+    assert out_dir is not None
+    out_path = Path(out_dir)
+    assert len(out_path.name) <= 32
+    rendered_yml = (out_path / "models.yml").read_text(encoding="utf-8")
+    expected_tag = long_tag[:32]
+    assert f'      X-Gateway-Tag: "{expected_tag}"' in rendered_yml
+
+
 def test_build_herdr_gateway_tag_format_and_length_cap():
     tag = herdr_coordinator.build_herdr_gateway_tag("gemini-ai-gateway", "gw-tag-impl")
-    assert tag == "herdr:gemini-ai-gateway/gw-tag-impl"
-    assert len(tag) <= 64
+    assert tag == "herdr:gw-tag-impl"
+    assert len(tag) <= 32
 
     long_tag = herdr_coordinator.build_herdr_gateway_tag(
         "very-long-project-name-exceeding-limit",
         "very-long-agent-task-label-name-here",
     )
     assert long_tag.startswith("herdr:")
-    assert "/" in long_tag
-    assert len(long_tag) <= 64
+    assert "/" not in long_tag
+    assert len(long_tag) == 32
+    assert long_tag == "herdr:very-long-agent-task-label"
 
 
 def test_spawn_herdr_agent_injects_gateway_tag_env(monkeypatch, tmp_path):
@@ -151,6 +172,7 @@ def test_spawn_herdr_agent_injects_gateway_tag_env(monkeypatch, tmp_path):
 
     monkeypatch.setattr(herdr_coordinator, "run_herdr_cmd", _fake_run_herdr)
     monkeypatch.setattr(herdr_coordinator.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(herdr_coordinator.time, "strftime", lambda *_: "135022")
     monkeypatch.setattr(
         herdr_coordinator,
         "_prepare_herdr_gateway_tag_agent_dir",
@@ -163,11 +185,21 @@ def test_spawn_herdr_agent_injects_gateway_tag_env(monkeypatch, tmp_path):
         kind="omp",
     )
     assert out["success"] is True
-    assert out["gateway_tag"] == "herdr:demo-project/fix-bug"
+    assert out["gateway_tag"] == "herdr:fix-bug"
 
     tab_cmd = recorded_cmds[0]
-    assert "OMP_GATEWAY_TAG=herdr:demo-project/fix-bug" in tab_cmd
+    assert "OMP_GATEWAY_TAG=herdr:fix-bug" in tab_cmd
     assert f"PI_CODING_AGENT_DIR={overlay_dir}" in tab_cmd
+
+    recorded_cmds.clear()
+    out_default = herdr_coordinator.spawn_herdr_agent(
+        cwd=str(proj_dir),
+        kind="omp",
+    )
+    assert out_default["success"] is True
+    assert out_default["agent"] == "omp-135022"
+    assert out_default["gateway_tag"] == "herdr:omp-135022"
+    assert "OMP_GATEWAY_TAG=herdr:omp-135022" in recorded_cmds[0]
 
 
 def test_herdr_coordinator_standalone_subprocess_prepares_overlay_without_circular_import(tmp_path):

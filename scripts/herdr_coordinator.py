@@ -292,12 +292,12 @@ def _sanitize_agent_label(raw: str) -> str:
 
 
 def build_herdr_gateway_tag(project_slug: str, agent_name: str) -> str:
-    """組裝 Herdr 子代理的 Gateway 追蹤標籤：herdr:<project>/<agent>（上限 64 字元）。"""
-    proj = _sanitize_agent_label(project_slug)
+    """組裝 Herdr 子代理的 Gateway 追蹤標籤：herdr:<agent>（上限 32 字元）。"""
+    _ = project_slug
     agent = _sanitize_agent_label(agent_name)
-    prefix = f"herdr:{proj}/"
-    max_agent_len = max(1, 64 - len(prefix))
-    return f"{prefix}{agent[:max_agent_len]}"[:64]
+    prefix = "herdr:"
+    max_agent_len = max(1, 32 - len(prefix))
+    return f"{prefix}{agent[:max_agent_len]}"[:32]
 
 
 def _prepare_herdr_gateway_tag_agent_dir(
@@ -676,7 +676,7 @@ def spawn_herdr_agent(
 
     project_slug = _sanitize_agent_label(orig_cwd_path.name)
     suffix = time.strftime("%H%M%S")
-    agent_name = _sanitize_agent_label(label) if label else f"{project_slug}-{kind}-{suffix}"
+    agent_name = _sanitize_agent_label(label) if label else f"{_sanitize_agent_label(kind)}-{suffix}"
 
     worktree_meta: Dict[str, Any] = {}
     cwd_path = orig_cwd_path

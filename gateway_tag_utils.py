@@ -22,7 +22,7 @@ def ensure_omp_gateway_tag_agent_dir(
     source_agent_dir: Optional[Path] = None,
 ) -> Optional[str]:
     """建立輕量 PI_CODING_AGENT_DIR overlay，為 Gemini-GW-* provider 注入 X-Gateway-Tag 標頭。"""
-    clean_tag = (tag or "").replace("\r", " ").replace("\n", " ").strip()[:64]
+    clean_tag = (tag or "").replace("\r", " ").replace("\n", " ").strip()[:32]
     if not clean_tag:
         return None
     src_dir = (source_agent_dir or (Path.home() / ".omp" / "agent")).expanduser()
