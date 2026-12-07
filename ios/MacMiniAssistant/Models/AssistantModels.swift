@@ -1063,6 +1063,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let source: String
     public let createdAt: String
     public let updatedAt: String
+    public let archivedAt: String
     public let status: String
     public let taskPrompt: String
     public let taskTitle: String
@@ -1118,24 +1119,56 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         }
         return title
     }
-    public var formattedTimestamp: String {
-        let raw = createdAt.isEmpty ? updatedAt : createdAt
-        guard !raw.isEmpty else { return "" }
+    public static func parseTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFrac.date(from: trimmed) { return d }
         let isoStd = ISO8601DateFormatter()
         isoStd.formatOptions = [.withInternetDateTime]
+        if let d = isoStd.date(from: trimmed) { return d }
         let localFrac = DateFormatter()
         localFrac.locale = Locale(identifier: "en_US_POSIX")
         localFrac.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"
+        if let d = localFrac.date(from: trimmed) { return d }
         let localStd = DateFormatter()
         localStd.locale = Locale(identifier: "en_US_POSIX")
         localStd.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return localStd.date(from: trimmed)
+    }
 
-        guard let date = isoFrac.date(from: raw)
-            ?? isoStd.date(from: raw)
-            ?? localFrac.date(from: raw)
-            ?? localStd.date(from: raw) else {
+    public static func formatDuration(_ seconds: Int, zeroText: String = "") -> String {
+        guard seconds > 0 else { return zeroText }
+        if seconds < 60 {
+            return "\(seconds)s"
+        }
+        if seconds >= 3600 {
+            let h = seconds / 3600
+            let m = (seconds % 3600) / 60
+            return String(format: "%dh %02dm", h, m)
+        }
+        let m = seconds / 60
+        let s = seconds % 60
+        return "\(m)m \(s)s"
+    }
+
+    public var effectiveElapsedSeconds: Int {
+        if elapsedSeconds > 0 {
+            return elapsedSeconds
+        }
+        let endRaw = archivedAt.isEmpty ? updatedAt : archivedAt
+        guard let startDate = Self.parseTimestamp(createdAt),
+              let endDate = Self.parseTimestamp(endRaw) else {
+            return 0
+        }
+        return max(0, Int(endDate.timeIntervalSince(startDate)))
+    }
+
+    public var formattedTimestamp: String {
+        let raw = createdAt.isEmpty ? updatedAt : createdAt
+        guard !raw.isEmpty else { return "" }
+        guard let date = Self.parseTimestamp(raw) else {
             if raw.count >= 16, let tIdx = raw.firstIndex(of: "T") {
                 let start = raw.index(after: tIdx)
                 if let end = raw.index(start, offsetBy: 5, limitedBy: raw.endIndex) {
@@ -1160,6 +1193,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case source
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case archivedAt = "archived_at"
         case status
         case taskPrompt = "task_prompt"
         case taskTitle = "task_title"
@@ -1194,6 +1228,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? "herdr"
         self.createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt)) ?? ""
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
+        self.archivedAt = (try? c.decodeIfPresent(String.self, forKey: .archivedAt)) ?? ""
         self.status = (try? c.decodeIfPresent(String.self, forKey: .status)) ?? "waiting_decision"
         self.taskPrompt = (try? c.decodeIfPresent(String.self, forKey: .taskPrompt)) ?? ""
         self.taskTitle = (try? c.decodeIfPresent(String.self, forKey: .taskTitle)) ?? ""

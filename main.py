@@ -279,13 +279,48 @@ def _save_pending_actions(items: List[dict]) -> None:
     p.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _parse_iso_datetime(raw: str) -> Optional[datetime]:
+    val = (raw or "").strip()
+    if not val:
+        return None
+    try:
+        return datetime.fromisoformat(val)
+    except Exception:
+        return None
+
+
+def _resolve_elapsed_seconds(item: dict, *, allow_now_fallback: bool = False) -> int:
+    """回傳累計總耗時秒數；若為 0 但具備 created_at 與 updated_at/archived_at 則自動補算。"""
+    recorded = int(item.get("elapsed_seconds") or 0)
+    if recorded > 0:
+        return recorded
+    created_dt = _parse_iso_datetime(str(item.get("created_at") or ""))
+    if not created_dt:
+        return 0
+    end_raw = str(item.get("archived_at") or item.get("updated_at") or "").strip()
+    end_dt = _parse_iso_datetime(end_raw)
+    if not end_dt and allow_now_fallback:
+        end_dt = datetime.now(created_dt.tzinfo) if created_dt.tzinfo is not None else datetime.now()
+    if not end_dt:
+        return 0
+    if (created_dt.tzinfo is None) != (end_dt.tzinfo is None):
+        created_dt = created_dt.replace(tzinfo=None)
+        end_dt = end_dt.replace(tzinfo=None)
+    return max(0, int((end_dt - created_dt).total_seconds()))
+
+
 def _load_herdr_history() -> List[dict]:
     p = _herdr_history_file()
     if not p.exists():
         return []
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        for entry in data:
+            if isinstance(entry, dict) and int(entry.get("elapsed_seconds") or 0) <= 0:
+                entry["elapsed_seconds"] = _resolve_elapsed_seconds(entry)
+        return data
     except Exception:
         return []
 
@@ -299,10 +334,12 @@ def _save_herdr_history(items: List[dict]) -> None:
 def _archive_herdr_action(item: dict) -> dict:
     """將已結案的 Herdr 派工卡片歸檔至 herdr_history.json 永久留存。"""
     now_iso = datetime.now().isoformat()
+    resolved_elapsed = _resolve_elapsed_seconds(item)
     archived = dict(item)
     archived["status"] = "archived"
     archived["archived_at"] = now_iso
     archived["updated_at"] = now_iso
+    archived["elapsed_seconds"] = resolved_elapsed if resolved_elapsed > 0 else _resolve_elapsed_seconds(archived)
     history = _load_herdr_history()
     history = [x for x in history if x.get("id") != archived.get("id")]
     history.insert(0, archived)
@@ -397,6 +434,7 @@ def _upsert_pending_action(
         rounds = list((existing or {}).get("rounds") or [])
         prev_task_prompt = (existing or {}).get("task_prompt") or ""
         clean_task_prompt = (task_prompt or "").strip()
+        prior_elapsed = int((existing or {}).get("prior_elapsed_seconds") or 0)
 
         # 若該 Agent 先前處於 completed，且收到新一輪派工 (working + 新 task_prompt)，自動將上一輪收合進 rounds
         is_new_round = bool(
@@ -407,14 +445,18 @@ def _upsert_pending_action(
             and clean_task_prompt != prev_task_prompt
         )
         if is_new_round:
+            prev_total_elapsed = _resolve_elapsed_seconds(existing)
+            prev_round_elapsed = max(0, prev_total_elapsed - prior_elapsed)
             rounds.append({
                 "round_no": round_no,
                 "task_prompt": prev_task_prompt,
                 "summary": (existing.get("summary") or existing.get("question") or "").strip(),
                 "completed_at": existing.get("updated_at") or existing.get("created_at") or now_iso,
                 "tool_count": int(existing.get("tool_count") or 0),
+                "elapsed_seconds": prev_round_elapsed,
             })
             round_no += 1
+            prior_elapsed = prev_total_elapsed
 
         effective_task_prompt = clean_task_prompt or prev_task_prompt
         prompt_changed = bool(clean_task_prompt and clean_task_prompt != prev_task_prompt)
@@ -446,6 +488,12 @@ def _upsert_pending_action(
             effective_summary = question.strip()
         elif not effective_summary and existing and effective_status != "working":
             effective_summary = (existing.get("summary") or "").strip()
+        incoming_elapsed = max(0, int(elapsed_seconds or 0))
+        existing_elapsed = int((existing or {}).get("elapsed_seconds") or 0)
+        if incoming_elapsed > 0:
+            cumulative_elapsed = max(existing_elapsed, prior_elapsed + incoming_elapsed)
+        else:
+            cumulative_elapsed = max(existing_elapsed, prior_elapsed)
         item = {
             "id": (existing or {}).get("id") or f"act_{int(time.time())}_{uuid.uuid4().hex[:6]}",
             "agent": agent_clean,
@@ -462,7 +510,8 @@ def _upsert_pending_action(
             "task_title": effective_task_title,
             "task_summary": effective_task_summary,
             "summary": effective_summary,
-            "elapsed_seconds": int(elapsed_seconds) if int(elapsed_seconds or 0) > 0 else int((existing or {}).get("elapsed_seconds") or 0),
+            "elapsed_seconds": cumulative_elapsed,
+            "prior_elapsed_seconds": prior_elapsed,
             "tool_count": int(tool_count if tool_count > 0 else ((existing or {}).get("tool_count") or 0 if effective_status != "working" else 0)),
             "tool_calls": [str(t).strip() for t in (tool_calls or []) if str(t).strip()] or ((existing or {}).get("tool_calls") or [] if effective_status != "working" else []),
             "live_preview": (live_preview or "").strip(),
@@ -2661,19 +2710,7 @@ def get_herdr_agent_terminal(
     if not status_val:
         status_val = "unknown"
 
-    elapsed_seconds = int((matched_action or {}).get("elapsed_seconds") or 0)
-    if elapsed_seconds <= 0 and matched_action:
-        created_raw = str(matched_action.get("created_at") or "").strip()
-        if created_raw:
-            try:
-                created_dt = datetime.fromisoformat(created_raw)
-                if created_dt.tzinfo is not None:
-                    now_dt = datetime.now(created_dt.tzinfo)
-                else:
-                    now_dt = datetime.now()
-                elapsed_seconds = max(0, int((now_dt - created_dt).total_seconds()))
-            except Exception:
-                pass
+    elapsed_seconds = _resolve_elapsed_seconds(matched_action, allow_now_fallback=True) if matched_action else 0
 
     title_val = (
         (matched_action or {}).get("title")
@@ -2876,6 +2913,9 @@ def list_pending_actions(_authorized: bool = Depends(verify_token)):
     """取得目前 Herdr 派工督工抽屜（進行中 / 待決策 / 完工待檢閱）與歷史歸檔紀錄。"""
     with _PENDING_ACTIONS_LOCK:
         items = _load_pending_actions()
+        for entry in items:
+            if isinstance(entry, dict) and int(entry.get("elapsed_seconds") or 0) <= 0:
+                entry["elapsed_seconds"] = _resolve_elapsed_seconds(entry)
         history = _load_herdr_history()
     attention_count, working_count = _compute_action_counts(items)
     return {
@@ -2922,6 +2962,9 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
     )
     with _PENDING_ACTIONS_LOCK:
         items = _load_pending_actions()
+        for entry in items:
+            if isinstance(entry, dict) and int(entry.get("elapsed_seconds") or 0) <= 0:
+                entry["elapsed_seconds"] = _resolve_elapsed_seconds(entry)
         history = _load_herdr_history()
     attention_count, working_count = _compute_action_counts(items)
     return {
@@ -3167,6 +3210,9 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 current_items = _load_pending_actions()
                 prev_rounds = list(target.get("rounds") or [])
                 prev_round_no = int(target.get("round_no") or 1)
+                prev_total_elapsed = _resolve_elapsed_seconds(target)
+                prev_prior_elapsed = int(target.get("prior_elapsed_seconds") or 0)
+                prev_round_elapsed = max(0, prev_total_elapsed - prev_prior_elapsed)
                 if target.get("task_prompt") or target.get("summary") or target.get("question"):
                     prev_rounds.append({
                         "round_no": prev_round_no,
@@ -3174,6 +3220,7 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                         "summary": (target.get("summary") or target.get("question") or "").strip(),
                         "completed_at": target.get("updated_at") or target.get("created_at") or now_iso,
                         "tool_count": int(target.get("tool_count") or 0),
+                        "elapsed_seconds": prev_round_elapsed,
                     })
                 updated_card = dict(target)
                 updated_card["agent"] = new_agent_target
@@ -3191,7 +3238,8 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["options"] = []
                 updated_card["question_items"] = []
                 updated_card["live_preview"] = f"第 {prev_round_no + 1} 輪續派：{answer_text[:80]}"
-                updated_card["elapsed_seconds"] = 0
+                updated_card["prior_elapsed_seconds"] = prev_total_elapsed
+                updated_card["elapsed_seconds"] = prev_total_elapsed
                 updated_card["tool_count"] = 0
                 updated_card["tool_calls"] = []
                 updated_card["retry_count"] = 0

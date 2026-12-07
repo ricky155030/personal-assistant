@@ -5481,13 +5481,7 @@ private struct PendingActionsSheetView: View {
     }
 
     private func formatElapsed(_ seconds: Int) -> String {
-        guard seconds > 0 else { return "" }
-        if seconds < 60 {
-            return "\(seconds)s"
-        }
-        let m = seconds / 60
-        let s = seconds % 60
-        return "\(m)m \(s)s"
+        PendingActionItem.formatDuration(seconds)
     }
 
     private func statusInfo(for item: PendingActionItem, isHistoryTab: Bool) -> (label: String, color: Color) {
@@ -5501,11 +5495,11 @@ private struct PendingActionsSheetView: View {
             return ("完工待檢閱", .cyan)
         }
         if item.isRetrying {
-            let elapsedStr = formatElapsed(item.elapsedSeconds)
+            let elapsedStr = formatElapsed(item.effectiveElapsedSeconds)
             let suffix = elapsedStr.isEmpty ? "" : " · \(elapsedStr)"
             return ("重修 \(item.retryCount)/\(item.maxRetries)\(suffix)", .yellow)
         }
-        let elapsedStr = formatElapsed(item.elapsedSeconds)
+        let elapsedStr = formatElapsed(item.effectiveElapsedSeconds)
         let suffix = elapsedStr.isEmpty ? "" : " · \(elapsedStr)"
         return ("執行中\(suffix)", .green)
     }
@@ -5642,6 +5636,32 @@ private struct PendingActionsSheetView: View {
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             }
                             .foregroundColor(.white.opacity(0.6))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if !item.isWorking {
+                            let totalElapsedStr = formatElapsed(item.effectiveElapsedSeconds)
+                            if !totalElapsedStr.isEmpty {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "timer")
+                                        .font(.system(size: 9.5))
+                                    Text(totalElapsedStr)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                }
+                                .foregroundColor(.cyan.opacity(0.85))
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+
+                        if (isHistoryTab || item.isArchived || item.isCompleted) && item.toolCount > 0 {
+                            HStack(spacing: 3) {
+                                Image(systemName: "wrench.and.screwdriver")
+                                    .font(.system(size: 9))
+                                Text("\(item.toolCount) 次")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            }
+                            .foregroundColor(.white.opacity(0.62))
+                            .fixedSize(horizontal: true, vertical: false)
                         }
 
                         if showWorkspaceSubtitle {
@@ -5786,10 +5806,8 @@ private struct PendingActionsSheetView: View {
                         let preview = item.livePreview.trimmingCharacters(in: .whitespacesAndNewlines)
                         return preview.isEmpty ? "工人正在執行任務中..." : preview
                     }
-                    if item.elapsedSeconds > 0 {
-                        let mins = item.elapsedSeconds / 60
-                        let secs = item.elapsedSeconds % 60
-                        let durStr = mins > 0 ? "\(mins)m \(secs)s" : "\(secs)s"
+                    let durStr = formatElapsed(item.effectiveElapsedSeconds)
+                    if !durStr.isEmpty {
                         return item.isWaitingDecision
                             ? "已執行 \(durStr)，暫停等待主人決策拍板"
                             : "已完成驗收（總耗時 \(durStr)）"
@@ -6144,17 +6162,11 @@ private struct HerdrTerminalMonitorSheet: View {
     }
 
     private var elapsedSeconds: Int {
-        max(detail?.elapsedSeconds ?? 0, actionItem.elapsedSeconds)
+        max(detail?.elapsedSeconds ?? 0, actionItem.effectiveElapsedSeconds)
     }
 
     private var formattedElapsed: String {
-        guard elapsedSeconds > 0 else { return "0s" }
-        if elapsedSeconds < 60 {
-            return "\(elapsedSeconds)s"
-        }
-        let m = elapsedSeconds / 60
-        let s = elapsedSeconds % 60
-        return "\(m)m \(s)s"
+        PendingActionItem.formatDuration(elapsedSeconds, zeroText: "0s")
     }
 
     private var toolCalls: [String] {

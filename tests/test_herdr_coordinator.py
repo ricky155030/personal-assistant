@@ -1830,3 +1830,178 @@ def test_project_aware_post_pipeline_skips_ci_when_no_workflows(tmp_path):
     assert res["ci_skipped_reason"] == "no_github_workflows"
     assert res["reload_scheduled"] is False
     assert res["ios_build_triggered"] is False
+
+
+def test_upsert_pending_action_accumulates_elapsed_seconds_across_retries_and_rounds(tmp_path):
+    import main as app_main
+
+    pending_file = tmp_path / "pending_actions.json"
+    history_file = tmp_path / "herdr_history.json"
+    with patch.object(app_main, "_pending_actions_file", return_value=pending_file), \
+         patch.object(app_main, "_herdr_history_file", return_value=history_file):
+        # Round 1: working -> retrying -> completed (120s)
+        c1 = app_main._upsert_pending_action(
+            agent="omp",
+            title="personal-assistant",
+            question="🔨 工人正在執行任務...",
+            status="working",
+            task_prompt="第一輪任務",
+            elapsed_seconds=45,
+        )
+        assert c1["elapsed_seconds"] == 45
+
+        c2 = app_main._upsert_pending_action(
+            agent="omp",
+            title="personal-assistant",
+            question="🔁 第 1/3 次打回重修",
+            status="retrying",
+            task_prompt="第一輪任務",
+            elapsed_seconds=80,
+            retry_count=1,
+        )
+        assert c2["elapsed_seconds"] == 80
+
+        c3 = app_main._upsert_pending_action(
+            agent="omp",
+            title="personal-assistant",
+            question="✅ 第一輪完工",
+            status="completed",
+            task_prompt="第一輪任務",
+            elapsed_seconds=120,
+        )
+        assert c3["elapsed_seconds"] == 120
+
+        # Round 2: 同分頁續派（新輪次先送 0 秒，再送該輪累積 35s 與 60s）
+        r2_start = app_main._upsert_pending_action(
+            agent="omp",
+            title="personal-assistant",
+            question="🔨 第 2 輪啟動...",
+            status="working",
+            task_prompt="第二輪續派任務",
+            elapsed_seconds=0,
+        )
+        assert r2_start["round_no"] == 2
+        assert r2_start["prior_elapsed_seconds"] == 120
+        assert r2_start["elapsed_seconds"] == 120
+        assert r2_start["rounds"][0]["elapsed_seconds"] == 120
+
+        r2_mid = app_main._upsert_pending_action(
+            agent="omp",
+            title="personal-assistant",
+            question="🔨 執行中...",
+            status="working",
+            task_prompt="第二輪續派任務",
+            elapsed_seconds=35,
+        )
+        assert r2_mid["elapsed_seconds"] == 155
+
+        r2_done = app_main._upsert_pending_action(
+            agent="omp",
+            title="personal-assistant",
+            question="✅ 第二輪完工",
+            status="completed",
+            task_prompt="第二輪續派任務",
+            elapsed_seconds=60,
+        )
+        assert r2_done["elapsed_seconds"] == 180
+
+
+def test_resolve_pending_action_followup_preserves_cumulative_elapsed_seconds(tmp_path):
+    from fastapi.testclient import TestClient
+    import main as app_main
+
+    pending_file = tmp_path / "pending_actions.json"
+    history_file = tmp_path / "herdr_history.json"
+
+    with patch.object(app_main, "_pending_actions_file", return_value=pending_file), \
+         patch.object(app_main, "_herdr_history_file", return_value=history_file), \
+         patch.object(app_main, "verify_token", return_value=True):
+        app_main.app.dependency_overrides[app_main.verify_token] = lambda: True
+        try:
+            card = app_main._upsert_pending_action(
+                agent="omp",
+                title="personal-assistant",
+                question="✅ 第一輪完工",
+                status="completed",
+                task_prompt="第一輪任務",
+                elapsed_seconds=150,
+                pane_id="w1:p1",
+            )
+            fake_proc = MagicMock(returncode=0, stdout='{"agent":"omp","pane_id":"w1:p1"}\n', stderr="")
+            with patch("subprocess.run", return_value=fake_proc):
+                client = TestClient(app_main.app)
+                resp = client.post(
+                    f"/api/actions/pending/{card['id']}/resolve",
+                    json={"answer": "繼續補上單元測試"},
+                )
+            assert resp.status_code == 200
+            body = resp.json()
+            updated = body["actions"][0]
+            assert updated["round_no"] == 2
+            assert updated["prior_elapsed_seconds"] == 150
+            assert updated["elapsed_seconds"] == 150
+            assert updated["rounds"][0]["elapsed_seconds"] == 150
+
+            # 第二輪執行 40 秒後應累計為 190 秒
+            after = app_main._upsert_pending_action(
+                agent="omp",
+                title="personal-assistant",
+                question="✅ 第二輪完工",
+                status="completed",
+                task_prompt="繼續補上單元測試",
+                elapsed_seconds=40,
+            )
+            assert after["elapsed_seconds"] == 190
+        finally:
+            app_main.app.dependency_overrides.clear()
+
+
+def test_archive_and_pending_api_backfill_zero_elapsed_seconds_from_timestamps(tmp_path):
+    from fastapi.testclient import TestClient
+    import main as app_main
+
+    pending_file = tmp_path / "pending_actions.json"
+    history_file = tmp_path / "herdr_history.json"
+    history_file.write_text(
+        json.dumps([
+            {
+                "id": "hist_legacy_1",
+                "agent": "omp",
+                "title": "personal-assistant",
+                "status": "archived",
+                "created_at": "2026-12-07T10:00:00",
+                "archived_at": "2026-12-07T10:16:43",
+                "updated_at": "2026-12-07T10:16:43",
+                "elapsed_seconds": 0,
+                "tool_count": 12,
+            }
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    with patch.object(app_main, "_pending_actions_file", return_value=pending_file), \
+         patch.object(app_main, "_herdr_history_file", return_value=history_file):
+        # 1. _archive_herdr_action 遇到 elapsed_seconds == 0 時應以 created_at 與 updated_at 補算
+        archived = app_main._archive_herdr_action({
+            "id": "act_legacy_2",
+            "agent": "agy",
+            "title": "personal-assistant",
+            "status": "completed",
+            "created_at": "2026-12-07T09:00:00",
+            "updated_at": "2026-12-07T10:02:00",
+            "elapsed_seconds": 0,
+        })
+        assert archived["elapsed_seconds"] == 3720
+
+        # 2. /api/actions/pending 回傳歷史資料時應自動補算舊資料耗時
+        app_main.app.dependency_overrides[app_main.verify_token] = lambda: True
+        try:
+            client = TestClient(app_main.app)
+            resp = client.get("/api/actions/pending")
+            assert resp.status_code == 200
+            hist = resp.json()["history"]
+            by_id = {x["id"]: x for x in hist}
+            assert by_id["hist_legacy_1"]["elapsed_seconds"] == 1003
+            assert by_id["act_legacy_2"]["elapsed_seconds"] == 3720
+        finally:
+            app_main.app.dependency_overrides.clear()
