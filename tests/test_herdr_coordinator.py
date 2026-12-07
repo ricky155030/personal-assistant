@@ -1390,7 +1390,7 @@ def test_herdr_bubble_title_unifies_with_clean_short_title():
     )
 
 
-def test_review_worker_output_uses_main_brain_and_falls_back():
+def test_review_worker_output_uses_stateless_readonly_cli_and_falls_back(tmp_path):
     from unittest.mock import patch
     from scripts.herdr_coordinator import review_worker_output
 
@@ -1399,36 +1399,58 @@ def test_review_worker_output_uses_main_brain_and_falls_back():
         "tool_calls": ["edit", "bash"],
     }
 
+    # 1. 工作區存在時優先使用獨立無狀態唯讀 CLI 審查（不呼叫主大腦）
     with patch(
-        "scripts.herdr_coordinator._review_via_main_brain",
+        "scripts.herdr_coordinator._invoke_readonly_cli_review",
         return_value={
             "verdict": "REJECT",
             "summary": "- 缺少邊界測試",
             "feedback": "請補上空陣列輸入的單元測試並重新執行 pytest。",
-            "reviewed_by": "main_brain",
+            "notes": "請補上空陣列輸入的單元測試並重新執行 pytest。",
+            "reviewed_by": "stateless_readonly_cli",
         },
-    ) as mock_brain:
+    ) as mock_cli:
         res = review_worker_output(
             task_prompt="實作資料遷移",
             criteria="需包含完整單元測試",
             turn_data=turn_data,
             agent="omp_1",
             display_title="專案 · 遷移",
+            cwd=str(tmp_path),
         )
 
-    mock_brain.assert_called_once()
+    mock_cli.assert_called_once()
     assert res["verdict"] == "REJECT"
+    assert res["reviewed_by"] == "stateless_readonly_cli"
     assert "單元測試" in res["feedback"]
 
-    # 當主大腦未就緒或超時時，應優雅降級且不拋出例外
-    with patch("scripts.herdr_coordinator._review_via_main_brain", return_value=None), \
+    # 2. 獨立唯讀 CLI 逾時或失敗時，自動降級至無狀態 Gateway (run_stateless_json)
+    with patch("scripts.herdr_coordinator._invoke_readonly_cli_review", return_value=None), \
+         patch(
+             "common.stateless_llm.run_stateless_json",
+             return_value={"verdict": "PASS", "summary": "- 遷移與測試通過", "feedback": ""},
+         ) as mock_gw:
+        gw_res = review_worker_output(
+            task_prompt="實作資料遷移",
+            criteria="需包含完整單元測試",
+            turn_data=turn_data,
+            cwd=str(tmp_path),
+        )
+    mock_gw.assert_called_once()
+    assert gw_res["verdict"] == "PASS"
+    assert gw_res["reviewed_by"] == "stateless_gateway_fallback"
+
+    # 3. Gateway 也離線或逾時時，優雅降級為精簡條列回報且不拋出例外
+    with patch("scripts.herdr_coordinator._invoke_readonly_cli_review", return_value=None), \
          patch("common.stateless_llm.run_stateless_json", side_effect=RuntimeError("offline")):
         fb_res = review_worker_output(
             task_prompt="實作資料遷移",
             criteria="需包含完整單元測試",
             turn_data=turn_data,
+            cwd=str(tmp_path),
         )
     assert fb_res["verdict"] == "PASS"
+    assert fb_res["reviewed_by"] == "stateless_fallback"
     assert fb_res["summary"]
 
 def test_refine_question_auto_answer_policy_allows_edits_and_arch_choices():
@@ -1721,8 +1743,8 @@ def test_hard_gate_runner_and_review_rejects_on_nonzero_exit(tmp_path):
     assert fail_res["passed"] is False
     assert "boom" in fail_res["output"]
 
-    # Hard Gate 失敗時直接打回重修，不放行進入 LLM 驗收
-    with patch("scripts.herdr_coordinator._review_via_main_brain") as mock_brain:
+    # Hard Gate 失敗時直接打回重修，不放行進入無狀態審查 Agent
+    with patch("scripts.herdr_coordinator.run_stateless_readonly_review") as mock_review:
         rev = review_worker_output(
             task_prompt="實作功能",
             criteria=f'## 驗收標準 (DoD)\n- 執行 `{py} -c "import sys; sys.exit(1)"` 必須通過',
@@ -1733,7 +1755,7 @@ def test_hard_gate_runner_and_review_rejects_on_nonzero_exit(tmp_path):
     assert rev["verdict"] == "REJECT"
     assert "Hard Gate" in rev["feedback"]
     assert "gate_fail" in rev["feedback"]
-    mock_brain.assert_not_called()
+    mock_review.assert_not_called()
 
 
 def test_collect_workspace_evidence_excludes_lockfiles_and_diff_review_blocks_secrets(tmp_path):
@@ -2287,3 +2309,177 @@ def test_watch_agent_defers_completion_while_agy_waiting_background(mock_sleep, 
     assert res["status"] == "completed"
     assert res["retries_used"] == 0
     mock_finalize.assert_called_once()
+
+
+def test_coordination_rule_forbids_unauthorized_test_tampering():
+    from scripts.herdr_coordinator import COORDINATION_RULE
+
+    assert "嚴禁未經核准擅改既有測試斷言" in COORDINATION_RULE
+    assert "跳過測試" in COORDINATION_RULE
+
+
+def test_collect_workspace_evidence_isolates_test_diff_from_large_code_diff(tmp_path):
+    """主程式碼差異極大時，tests/ 測試檔差異仍獨立抽取防截斷，且新測試檔獨立收錄。"""
+    import subprocess
+    from scripts.herdr_coordinator import (
+        DIFF_EVIDENCE_LIMIT,
+        _resolve_git_head_commit,
+        collect_workspace_evidence,
+    )
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "big_module.py").write_text("x = 0\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_core.py").write_text(
+        "def test_core():\n    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+    base_sha = _resolve_git_head_commit(str(tmp_path))
+
+    # 產生超過 DIFF_EVIDENCE_LIMIT 的巨大產品程式碼異動，同時修改既有測試斷言
+    huge_lines = "\n".join(f"VAR_{i} = {i}  # padding_for_large_diff_{i}" for i in range(600))
+    (tmp_path / "big_module.py").write_text(huge_lines + "\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_core.py").write_text(
+        "def test_core():\n    assert 1 == 2  # tampered_assertion_marker\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "feat: huge change + test edit"], cwd=tmp_path, check=True, capture_output=True)
+
+    # 再新增一個未追蹤的新測試檔
+    (tmp_path / "tests" / "test_new_feature.py").write_text(
+        "def test_new_feature():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    ev = collect_workspace_evidence(str(tmp_path), baseline_commit=base_sha)
+    assert DIFF_EVIDENCE_LIMIT >= 15000
+    assert "[git diff (tests)]" in ev
+    assert "tampered_assertion_marker" in ev
+    assert "[new test files]" in ev
+    assert "test_new_feature.py" in ev
+
+
+def test_stateless_readonly_review_rejects_unauthorized_test_tampering(tmp_path):
+    """無狀態唯讀審查 Agent Prompt 必含防竄改既有測試查核指令，且偵測到擅改舊測試即直接 REJECT。"""
+    import json
+    import subprocess
+    from scripts.herdr_coordinator import review_worker_output
+
+    captured_cmds = []
+
+    def _fake_cli_run(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps({
+                "verdict": "REJECT",
+                "summary": "⚠️ 偵測到未經核准擅改既有測試：tests/test_core.py",
+                "feedback": "⚠️ 偵測到未經核准擅改既有測試（tests/test_core.py 將 assert 1 == 1 改為 1 == 2），請還原舊測試斷言。",
+            }),
+            stderr="",
+        )
+
+    git_ev = (
+        "[git diff (committed)]\n+def feat(): return 1\n\n"
+        "[git diff (tests)]\n-    assert 1 == 1\n+    assert 1 == 2"
+    )
+    with patch("scripts.herdr_coordinator.subprocess.run", side_effect=_fake_cli_run):
+        res = review_worker_output(
+            task_prompt="新增 feat 函式",
+            criteria="pytest 全綠",
+            turn_data={"latest_reply": "已完成修改並通過測試", "tool_calls": ["edit", "bash"]},
+            git_evidence=git_ev,
+            cwd=str(tmp_path),
+        )
+
+    assert res["verdict"] == "REJECT"
+    assert "未經核准擅改既有測試" in res["feedback"]
+    assert len(captured_cmds) == 1
+    prompt_sent = captured_cmds[0][-1]
+    assert "嚴禁未經核准擅改既有測試斷言或跳過測試" in prompt_sent
+    assert "[git diff (tests)]" in prompt_sent
+
+
+def test_watch_agent_retry_spawns_fresh_stateless_review_agent_from_baseline(tmp_path):
+    """閉環重修：第 1 輪 REJECT 銷毀審查並打回同工人；補改 commit 後重開全新無狀態審查 Agent 從 baseline_commit..HEAD 重審。"""
+    import json
+    import subprocess
+    from scripts.herdr_coordinator import _resolve_git_head_commit, watch_agent
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "mod.py").write_text("def calc(): return 0\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("from mod import calc\ndef test_calc(): assert calc() == 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+    base_sha = _resolve_git_head_commit(str(tmp_path))
+
+    # 第 1 輪工人 commit 錯誤實作並擅改舊測試
+    (tmp_path / "mod.py").write_text("def calc(): return 99\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_mod.py").write_text("from mod import calc\ndef test_calc(): assert calc() == 99\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "bad fix"], cwd=tmp_path, check=True, capture_output=True)
+
+    review_calls = []
+
+    def _fake_stateless_review(**kwargs):
+        review_calls.append(kwargs)
+        if len(review_calls) == 1:
+            # 模擬第 2 輪前工人補改並再次 commit
+            (tmp_path / "mod.py").write_text("def calc(): return 1\n", encoding="utf-8")
+            (tmp_path / "tests" / "test_mod.py").write_text("from mod import calc\ndef test_calc(): assert calc() == 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+            subprocess.run(["git", "commit", "-m", "proper fix"], cwd=tmp_path, check=True, capture_output=True)
+            return {
+                "verdict": "REJECT",
+                "summary": "⚠️ 擅改舊測試",
+                "feedback": "請還原 test_mod.py 並修正 calc() 回傳 1",
+                "reviewed_by": "stateless_readonly_cli",
+            }
+        return {
+            "verdict": "PASS",
+            "summary": "✅ 已修正 calc() 並通過測試",
+            "feedback": "",
+            "reviewed_by": "stateless_readonly_cli",
+        }
+
+    with patch("scripts.herdr_coordinator.get_herdr_agent", side_effect=[
+            {"agent": "worker-1", "agent_status": "working", "cwd": str(tmp_path)},
+            {"agent": "worker-1", "agent_status": "idle", "cwd": str(tmp_path)},
+            {"agent": "worker-1", "agent_status": "working", "cwd": str(tmp_path)},
+            {"agent": "worker-1", "agent_status": "idle", "cwd": str(tmp_path)},
+        ]), \
+         patch("scripts.herdr_coordinator.read_herdr_agent_visible", return_value=""), \
+         patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "已提交並通過 pytest", "total_lines": 10, "log_path": "", "tool_calls": ["bash"]}), \
+         patch("scripts.herdr_coordinator.run_stateless_readonly_review", side_effect=_fake_stateless_review), \
+         patch("scripts.herdr_coordinator.submit_herdr_prompt", return_value={"success": True}) as mock_submit, \
+         patch("scripts.herdr_coordinator.run_project_aware_post_pipeline"), \
+         patch("scripts.herdr_coordinator.notify_completion"), \
+         patch("scripts.herdr_coordinator.record_task_to_history_and_memory"), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report") as mock_brain_report:
+        res = watch_agent(
+            "worker-1",
+            interval=0.01,
+            start_grace_seconds=0.0,
+            task_prompt="修正 calc() 回傳 1",
+            max_retries=3,
+            auto_review=True,
+            baseline_commit=base_sha,
+        )
+
+    assert res["status"] == "completed"
+    assert res["retries_used"] == 1
+    assert len(review_calls) == 2
+    # 兩輪無狀態審查皆收到針對最初 baseline_commit..HEAD 的差異，且第 2 輪包含最新 commit
+    assert "bad fix" in review_calls[0]["git_evidence"]
+    assert "proper fix" in review_calls[1]["git_evidence"]
+    # 打回訊息發送給同一個工人
+    mock_submit.assert_called_once()
+    assert mock_submit.call_args.args[0] == "worker-1"
+    assert "還原 test_mod.py" in mock_submit.call_args.args[1]
+    # 僅在最終通過時向主大腦彙報精簡摘要
+    mock_brain_report.assert_called_once()

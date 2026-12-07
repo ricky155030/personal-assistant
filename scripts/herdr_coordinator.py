@@ -57,7 +57,8 @@ ensure_venv()
 COORDINATION_RULE = (
     "【協調指令規範】1) 開發類任務必須通過測試並完成原子 git commit（更新 HEAD）後才算完工，切勿在仍在等待背景任務或尚未提交前結束回報；"
     "2) 若執行過程中需要確認或有疑問，嚴禁使用 ask_question 等互動對話框工具，"
-    "請一律在文字輸出中逐題條列問題（格式：Q1: 問題標題 / - 選項 1: ... / - 選項 2: ...，多題則接續 Q2: ...）並結束 turn 等待輸入。"
+    "請一律在文字輸出中逐題條列問題（格式：Q1: 問題標題 / - 選項 1: ... / - 選項 2: ...，多題則接續 Q2: ...）並結束 turn 等待輸入；"
+    "3) 嚴禁未經核准擅改既有測試斷言或跳過測試（如 skip/xfail）來遷就新功能；確有調整必要須先提出說明並取得監工或主大腦核准。"
 )
 
 # 提問與選項偵測正規表示式清單
@@ -786,7 +787,7 @@ def clean_terminal_text(raw_text: str) -> str:
     text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
 
     # 去除協調鐵律規範本文 (無論是否有換行)，避免規則內的 Q1: 誤判為 Agent 提問
-    text = re.sub(r"【協調指令規範】.*?(等待輸入。|\n\n|$)", "", text, flags=re.DOTALL)
+    text = re.sub(r"【協調指令規範】.*?(取得監工或主大腦核准。|等待輸入。|\n\n|$)", "", text, flags=re.DOTALL)
 
     lines = text.splitlines()
     cleaned_lines = []
@@ -2150,8 +2151,24 @@ def _run_git_evidence_cmds(cwd: str, cmds: List[Tuple[str, List[str], int]]) -> 
     return collected
 
 
+DIFF_EVIDENCE_LIMIT = int(os.getenv("HERDR_DIFF_EVIDENCE_LIMIT", "18000"))
+TEST_DIFF_EVIDENCE_LIMIT = int(os.getenv("HERDR_TEST_DIFF_EVIDENCE_LIMIT", "12000"))
+_TEST_DIFF_PATHSPECS = ("tests", ":(glob)**/*test*.py", ":(glob)**/*_test.py")
+
+
+def _is_test_rel_path(rel_path: str) -> bool:
+    norm = (rel_path or "").replace("\\", "/").lstrip("./")
+    name = Path(norm).name.lower()
+    return (
+        norm.startswith("tests/")
+        or "/tests/" in norm
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
 def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") -> str:
-    """收集工作區與基準 Commit 以來的已提交差異、未提交 diff 與未追蹤新檔摘要（自動降權鎖檔與 iOS 打包噪音）。"""
+    """收集工作區與基準 Commit 以來的已提交差異、獨立測試檔差異、未提交 diff 與未追蹤新檔摘要（自動降權鎖檔與 iOS 打包噪音）。"""
     if not cwd or not Path(cwd).is_dir():
         return ""
 
@@ -2180,8 +2197,8 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
     committed_parts: List[str] = []
     if resolved_base:
         committed_cmds: List[Tuple[str, List[str], int]] = [
-            ("git log (committed)", ["git", "log", "--oneline", f"{resolved_base}..HEAD"], 1200),
-            ("git diff --stat (committed)", ["git", "diff", "--stat", f"{resolved_base}..HEAD"], 1200),
+            ("git log (committed)", ["git", "log", "--oneline", f"{resolved_base}..HEAD"], 2000),
+            ("git diff --stat (committed)", ["git", "diff", "--stat", f"{resolved_base}..HEAD"], 2000),
             (
                 "git diff (committed)",
                 [
@@ -2194,7 +2211,20 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
                     ".",
                     *_DIFF_EXCLUDE_PATHSPECS,
                 ],
-                4500,
+                DIFF_EVIDENCE_LIMIT,
+            ),
+            (
+                "git diff (tests)",
+                [
+                    "git",
+                    "diff",
+                    "--no-color",
+                    "--unified=3",
+                    f"{resolved_base}..HEAD",
+                    "--",
+                    *_TEST_DIFF_PATHSPECS,
+                ],
+                TEST_DIFF_EVIDENCE_LIMIT,
             ),
         ]
         committed_parts = _run_git_evidence_cmds(cwd, committed_cmds)
@@ -2209,7 +2239,7 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
             (
                 "git diff --stat (uncommitted)" if resolved_base else "git diff --stat",
                 ["git", "diff", "--stat"],
-                1200,
+                1500,
             ),
             (
                 "git diff (uncommitted)" if resolved_base else "git diff",
@@ -2222,12 +2252,24 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
                     ".",
                     *_DIFF_EXCLUDE_PATHSPECS,
                 ],
-                4500,
+                DIFF_EVIDENCE_LIMIT,
+            ),
+            (
+                "git diff (tests)",
+                [
+                    "git",
+                    "diff",
+                    "--no-color",
+                    "--unified=3",
+                    "--",
+                    *_TEST_DIFF_PATHSPECS,
+                ],
+                TEST_DIFF_EVIDENCE_LIMIT,
             ),
         ]
         parts.extend(_run_git_evidence_cmds(cwd, uncommitted_cmds))
 
-    # 補充未追蹤新增檔案摘要（排除鎖檔、iOS 打包異動檔與二進位檔）
+    # 補充未追蹤新增檔案摘要（排除鎖檔、iOS 打包異動檔與二進位檔；測試新檔獨立收錄防截斷）
     try:
         untracked = subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
@@ -2241,7 +2283,8 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
         if untracked.returncode == 0 and (untracked.stdout or "").strip():
             root = Path(cwd)
             new_snippets: List[str] = []
-            for rel in untracked.stdout.splitlines()[:8]:
+            new_test_snippets: List[str] = []
+            for rel in untracked.stdout.splitlines()[:24]:
                 rel_clean = rel.strip()
                 if (
                     not rel_clean
@@ -2251,10 +2294,16 @@ def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") ->
                     continue
                 fp = root / rel_clean
                 if fp.is_file() and fp.stat().st_size <= 64 * 1024:
-                    content = fp.read_text(encoding="utf-8", errors="replace")[:900]
-                    new_snippets.append(f"--- /dev/null\n+++ b/{rel_clean}\n{content}")
+                    content = fp.read_text(encoding="utf-8", errors="replace")[:1800]
+                    snippet = f"--- /dev/null\n+++ b/{rel_clean}\n{content}"
+                    if _is_test_rel_path(rel_clean):
+                        new_test_snippets.append(snippet)
+                    elif len(new_snippets) < 8:
+                        new_snippets.append(snippet)
             if new_snippets:
-                parts.append("[new files]\n" + "\n".join(new_snippets)[:2500])
+                parts.append("[new files]\n" + "\n".join(new_snippets)[:4500])
+            if new_test_snippets:
+                parts.append("[new test files]\n" + "\n".join(new_test_snippets)[:4500])
     except Exception:
         pass
 
@@ -2320,55 +2369,242 @@ def run_hard_gate(
     return {"passed": True, "executed": executed, "failed_command": "", "output": ""}
 
 
-def run_independent_diff_review(
+_SECRET_DIFF_PATTERNS = (
+    r"sk-[A-Za-z0-9]{20,}",
+    r"AIza[0-9A-Za-z\-_]{25,}",
+    r"ghp_[A-Za-z0-9]{20,}",
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+)
+
+REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_REVIEW_TIMEOUT", "35.0"))
+STATELESS_REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_STATELESS_REVIEW_TIMEOUT", "90.0"))
+MAIN_BRAIN_REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_MAIN_BRAIN_TIMEOUT", "600.0"))
+
+
+def _parse_review_json_payload(raw_text: str) -> Optional[Dict[str, Any]]:
+    """從無狀態審查輸出中提取並正規化 JSON 審查結論。"""
+    cleaned = clean_terminal_text(raw_text or "")
+    m = re.search(r"\{[\s\S]*\}", cleaned)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(0))
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    verdict = str(parsed.get("verdict", "PASS")).strip().upper()
+    if verdict not in {"PASS", "REJECT"}:
+        verdict = "PASS"
+    feedback = str(parsed.get("feedback") or parsed.get("notes") or "").strip()
+    summary = str(parsed.get("summary") or "").strip()
+    return {
+        "verdict": verdict,
+        "summary": summary,
+        "feedback": feedback,
+        "notes": feedback or summary,
+    }
+
+
+def _invoke_readonly_cli_review(
+    review_prompt: str,
+    cwd: str,
+    timeout: float = STATELESS_REVIEW_TIMEOUT_SECONDS,
+) -> Optional[Dict[str, Any]]:
+    """派發一次性、具備唯讀工具權限的獨立無狀態 CLI 審查代理（用完即丟，零污染主大腦）。"""
+    try:
+        from config import settings
+        default_engine = getattr(settings, "STATELESS_ENGINE", "agy") or "agy"
+        omp_bin = getattr(settings, "OMP_BIN", "") or "omp"
+        claude_bin = getattr(settings, "CLAUDE_BIN", "") or "claude"
+        agy_bin = getattr(settings, "AGY_BIN", "") or "agy"
+        thinking = (getattr(settings, "STATELESS_THINKING", "low") or "low").strip()
+    except Exception:
+        default_engine = "agy"
+        omp_bin, claude_bin, agy_bin, thinking = "omp", "claude", "agy", "low"
+
+    engine = (os.getenv("HERDR_REVIEW_ENGINE") or default_engine).strip().lower()
+    model_override = (os.getenv("HERDR_REVIEW_MODEL") or "").strip()
+
+    if engine == "omp":
+        cmd = [
+            omp_bin,
+            f"--thinking={thinking}",
+            "--no-session",
+            "--no-lsp",
+            "--tools=read,grep,find,ls",
+            "--system-prompt",
+            "",
+            "-p",
+            review_prompt,
+        ]
+        if model_override:
+            cmd.insert(1, f"--model={model_override}")
+    elif engine == "claude":
+        cmd = [
+            claude_bin,
+            "-p",
+            "--no-session-persistence",
+            "--system-prompt",
+            "",
+            "--allowedTools",
+            "Read,Grep,Glob",
+        ]
+        if model_override:
+            cmd.extend(["--model", model_override])
+        cmd.append(review_prompt)
+    elif engine == "agy":
+        cmd = [
+            agy_bin,
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--sandbox",
+            "-p",
+            review_prompt,
+        ]
+        if model_override:
+            cmd.extend(["--model", model_override])
+    else:
+        return None
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:240]
+            print(f"[HerdrCoordinator] ⚠️ 獨立唯讀 CLI 審查結束碼 {proc.returncode}，自動降級無狀態 Gateway：{err}", file=sys.stderr)
+            return None
+        parsed = _parse_review_json_payload(proc.stdout)
+        if parsed:
+            parsed["reviewed_by"] = "stateless_readonly_cli"
+            return parsed
+        print("[HerdrCoordinator] ⚠️ 獨立唯讀 CLI 審查未回傳合法 JSON，自動降級無狀態 Gateway。", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print(f"[HerdrCoordinator] ⚠️ 獨立唯讀 CLI 審查逾時（>{timeout}s），自動降級無狀態 Gateway。", file=sys.stderr)
+    except Exception as exc:
+        print(f"[HerdrCoordinator] ℹ️ 獨立唯讀 CLI 審查不可用，自動降級無狀態 Gateway: {exc}", file=sys.stderr)
+    return None
+
+
+def _build_readonly_review_prompt(
     task_prompt: str,
     criteria_block: str,
+    worker_reply: str,
+    tool_list: str,
     git_evidence: str,
-) -> Dict[str, Any]:
-    """唯讀獨立 Diff Code Review：檢視真實程式碼差異的邏輯漏洞、邊界條件與硬編碼機敏風險。"""
-    ev = (git_evidence or "").strip()
-    if not ev:
-        return {"verdict": "PASS", "notes": ""}
+) -> str:
+    """組裝單一無狀態唯讀審查 Agent 的完整 Spec、差異與防竄改測試審查提示。"""
+    ev_block = f"【真實程式碼與測試差異】\n{git_evidence[:24000]}\n\n" if git_evidence else ""
+    return (
+        "你是獨立、一次性、僅具唯讀權限（嚴禁修改任何檔案或執行變更指令）的無狀態 SDLC 品管審查 Agent。\n"
+        "若工作區提供唯讀工具，必要時可唯讀查閱相關檔案上下文；請務實判斷工程 Agent 是否已完成核心需求。\n\n"
+        "【強制審查清單】\n"
+        "1. 嚴禁未經核准擅改既有測試斷言或跳過測試：仔細檢查 `[git diff (tests)]`、`[git diff]` 與 `[new test files]`，"
+        "若發現未經任務 Spec 明確授權而修改既有測試斷言（assert）、刪除舊測試案例或加入 skip/xfail 來遷就實作，"
+        "必須直接判 REJECT，並在 feedback 與 summary 明確標記「⚠️ 偵測到未經核准擅改既有測試」及具體檔案位置。\n"
+        "2. 邏輯漏洞與邊界條件：檢查真實 Diff 是否存在明顯邏輯錯誤、未處理異常或安全風險。\n"
+        "3. 規格與驗證完整性：確認實作符合任務 Spec 與驗收標準（無重大缺陷即判 PASS，勿吹毛求疵）。\n\n"
+        f"【完整任務 Spec】\n{task_prompt[:3000]}\n\n"
+        f"【驗收標準】\n{criteria_block[:1200]}\n\n"
+        f"【最近工具】\n{tool_list}\n\n"
+        f"【工人回覆】\n{worker_reply[:2000]}\n\n"
+        f"{ev_block}"
+        "嚴格以 JSON 回覆（無 markdown 圍欄），summary 必須為精簡繁體中文條列摘要（<= 280 字）：\n"
+        '{"verdict": "PASS" 或 "REJECT", '
+        '"summary": "✅ 完成項目\n- 精簡重點 1（25字內）\n- 精簡重點 2（25字內）\n🧪 驗證結果\n- 驗證結論（25字內）", '
+        '"feedback": "若 REJECT 給具體修正指示（含擅改舊測試警示）；若 PASS 留空"}'
+    )
 
-    # 確定性零機敏快速掃描（防止 Token / IP / 私鑰外洩進 Diff）
-    secret_patterns = [
-        r"sk-[A-Za-z0-9]{20,}",
-        r"AIza[0-9A-Za-z\-_]{25,}",
-        r"ghp_[A-Za-z0-9]{20,}",
-        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
-    ]
-    for pat in secret_patterns:
-        if re.search(pat, ev):
+
+def run_stateless_readonly_review(
+    task_prompt: str,
+    criteria_block: str,
+    git_evidence: str = "",
+    worker_reply: str = "",
+    tool_list: str = "無紀錄",
+    fallback_summary: str = "",
+    cwd: Optional[str] = None,
+    use_cli: bool = True,
+) -> Dict[str, Any]:
+    """單一無狀態唯讀審查 Agent：合併 Diff 快檢與完整 Spec 驗收，支援唯讀 CLI 與 Gateway 逾時自動降級。"""
+    ev = (git_evidence or "").strip()
+    for pat in _SECRET_DIFF_PATTERNS:
+        if ev and re.search(pat, ev):
+            msg = f"獨立唯讀審查偵測到疑似硬編碼機敏憑證（符合規則 {pat}），請立即移除並改由環境變數讀取。"
             return {
                 "verdict": "REJECT",
-                "notes": f"獨立 Diff 審查偵測到疑似硬編碼機敏憑證（符合規則 {pat}），請立即移除並改由環境變數讀取。",
+                "summary": "⚠️ 偵測到疑似硬編碼機敏憑證，已攔截打回。",
+                "feedback": msg,
+                "notes": msg,
+                "reviewed_by": "secret_guard",
             }
 
-    review_prompt = (
-        "你是唯讀獨立 Code Reviewer。請針對以下真實 Git Diff 檢查是否存在明顯邏輯漏洞、未處理邊界條件或資安風險（無重大缺陷即判 PASS，勿吹毛求疵）：\n\n"
-        f"【任務目標】\n{task_prompt[:900]}\n\n"
-        f"【驗收標準】\n{criteria_block[:500]}\n\n"
-        f"【真實程式碼差異】\n{ev[:5000]}\n\n"
-        '嚴格以 JSON 回覆：{"verdict": "PASS" 或 "REJECT", "notes": "精簡審查意見（<=160字）"}'
+    fallback_bullet = fallback_summary or _compact_bullet_fallback(worker_reply, max_chars=300) or "- 任務已完成。"
+    review_prompt = _build_readonly_review_prompt(
+        task_prompt=task_prompt,
+        criteria_block=criteria_block,
+        worker_reply=worker_reply,
+        tool_list=tool_list,
+        git_evidence=ev,
     )
+
+    if use_cli and cwd and Path(cwd).is_dir():
+        cli_res = _invoke_readonly_cli_review(review_prompt, cwd=cwd, timeout=STATELESS_REVIEW_TIMEOUT_SECONDS)
+        if cli_res:
+            if not cli_res.get("summary"):
+                cli_res["summary"] = fallback_bullet
+            return cli_res
+
     try:
         from common.stateless_llm import run_stateless_json
-        parsed = run_stateless_json(review_prompt, tier="fast", expect="object", timeout=REVIEW_TIMEOUT_SECONDS)
+        parsed = run_stateless_json(review_prompt, tier="fast", expect="object", timeout=int(REVIEW_TIMEOUT_SECONDS))
         if isinstance(parsed, dict):
             verdict = str(parsed.get("verdict", "PASS")).strip().upper()
             if verdict not in {"PASS", "REJECT"}:
                 verdict = "PASS"
+            raw_sum = str(parsed.get("summary") or "").strip()
+            fb = str(parsed.get("feedback") or parsed.get("notes") or "").strip()
             return {
                 "verdict": verdict,
-                "notes": str(parsed.get("notes") or "").strip(),
+                "summary": raw_sum if raw_sum else fallback_bullet,
+                "feedback": fb,
+                "notes": fb or raw_sum,
+                "reviewed_by": "stateless_gateway_fallback",
             }
-    except Exception:
-        pass
-    return {"verdict": "PASS", "notes": ""}
+    except Exception as e:
+        print(f"[HerdrCoordinator] ⚠️ 無狀態審查逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為精簡條列回報: {e}", file=sys.stderr)
+
+    return {
+        "verdict": "PASS",
+        "summary": fallback_bullet,
+        "feedback": "",
+        "notes": "",
+        "reviewed_by": "stateless_fallback",
+    }
 
 
-REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_REVIEW_TIMEOUT", "35.0"))
-MAIN_BRAIN_REVIEW_TIMEOUT_SECONDS = float(os.getenv("HERDR_MAIN_BRAIN_TIMEOUT", "600.0"))
+def run_independent_diff_review(
+    task_prompt: str,
+    criteria_block: str,
+    git_evidence: str,
+    cwd: Optional[str] = None,
+) -> Dict[str, Any]:
+    """向下相容包裝：委派給單一無狀態唯讀審查 Agent 執行。"""
+    return run_stateless_readonly_review(
+        task_prompt=task_prompt,
+        criteria_block=criteria_block,
+        git_evidence=git_evidence,
+        cwd=cwd,
+        use_cli=False,
+    )
+
 
 _OBJECTIVE_FAIL_RE = re.compile(
     r"(Traceback \(most recent call last\)|\bBUILD FAILED\b|\bAssertionError\b|\d+\s+failed\b|EXIT CODE:\s*[1-9])",
@@ -2389,61 +2625,6 @@ def _objective_review_precheck(worker_reply: str) -> Optional[str]:
     return None
 
 
-def _review_via_main_brain(
-    agent: str,
-    display_title: str,
-    task_prompt: str,
-    criteria_block: str,
-    worker_reply: str,
-    tool_calls: List[str],
-    git_evidence: str = "",
-    retries_used: int = 0,
-    max_retries: int = 3,
-) -> Optional[Dict[str, Any]]:
-    """喚醒主對話大腦（透過 /api/internal/brain-event）進行有狀態品管驗收與打回決策。"""
-    import urllib.request
-    port, api_key = _get_assistant_endpoint_config()
-    url = f"http://127.0.0.1:{port}/api/internal/brain-event"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["X-Agent-Key"] = api_key
-    timeout_sec = max(15.0, MAIN_BRAIN_REVIEW_TIMEOUT_SECONDS)
-    payload = {
-        "event_type": "herdr_review",
-        "source": f"herdr:{agent}" if agent else "herdr:coordinator",
-        "task_prompt": task_prompt,
-        "criteria": criteria_block,
-        "worker_output": worker_reply,
-        "git_evidence": git_evidence,
-        "tool_calls": tool_calls[-12:],
-        "retries_used": retries_used,
-        "max_retries": max_retries,
-        "timeout_sec": timeout_sec,
-    }
-    try:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout_sec + 5.0) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        if isinstance(body, dict) and body.get("handled_by_brain"):
-            verdict = str(body.get("verdict", "PASS")).strip().upper()
-            if verdict not in {"PASS", "REJECT"}:
-                verdict = "PASS"
-            return {
-                "verdict": verdict,
-                "summary": str(body.get("summary") or "").strip(),
-                "feedback": str(body.get("feedback") or "").strip(),
-                "reviewed_by": "main_brain",
-            }
-    except Exception as e:
-        print(f"[HerdrCoordinator] ℹ️ 主大腦有狀態驗收略過，降級無狀態評審: {e}", file=sys.stderr)
-    return None
-
-
 def review_worker_output(
     task_prompt: str,
     criteria: Optional[str],
@@ -2454,16 +2635,15 @@ def review_worker_output(
     display_title: str = "",
     retries_used: int = 0,
     max_retries: int = 3,
-    use_main_brain: bool = True,
+    use_main_brain: bool = False,
     cwd: Optional[str] = None,
     verify_commands: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    四層品管驗收管線：
+    三層黃金鐵三角品管驗收管線（零污染主大腦 Context）：
     1. 客觀檢核優先（未修復 Traceback / BUILD FAILED / AssertionError / N failed 直接打回）
     2. Hard Gate Runner（監工端親自執行 DoD 驗收指令，任一非零結束碼直接附錯誤日誌打回）
-    3. 獨立 Diff Code Review（檢視過濾鎖檔後的真實程式碼差異）
-    4. 有狀態主大腦驗收 / 無狀態輕量快檢
+    3. 單一無狀態唯讀審查 Agent（合併 Diff 快檢與完整 Spec 驗收，含防竄改既有測試查核與自動降級）
     回傳 {"verdict": "PASS"|"REJECT", "feedback": str, "summary": str}
     """
     worker_reply = (turn_data.get("latest_reply") or fallback_summary or "").strip()
@@ -2499,79 +2679,18 @@ def review_worker_output(
                 "feedback": f"Hard Gate 驗收指令 `{failed_cmd}` 執行失敗（exit_code != 0）：\n{err_log}",
             }
 
-    # 3. 獨立 Diff Code Review（當存在真實程式碼 Diff 時執行唯讀審查並併入審查證據）
-    diff_review_note = ""
-    if git_evidence and ("[git diff" in git_evidence or "[new files]" in git_evidence):
-        diff_rev = run_independent_diff_review(
-            task_prompt=task_prompt,
-            criteria_block=criteria_block,
-            git_evidence=git_evidence,
-        )
-        if diff_rev.get("verdict") == "REJECT":
-            return {
-                "verdict": "REJECT",
-                "summary": worker_reply[:1200] or "獨立 Diff 審查未通過。",
-                "feedback": diff_rev.get("notes") or "獨立 Diff 審查發現邏輯或資安風險，請修正。",
-            }
-        if diff_rev.get("notes"):
-            diff_review_note = diff_rev["notes"]
-
-    enriched_evidence = git_evidence
-    if diff_review_note:
-        enriched_evidence = f"{git_evidence}\n\n[independent_diff_review]\n{diff_review_note}".strip()
-
+    # 3. 單一無狀態唯讀審查 Agent（用完即丟，支援唯讀 CLI 與 Gateway 逾時自動降級）
     fallback_bullet_summary = _compact_bullet_fallback(worker_reply, max_chars=300) or "- 任務已完成。"
-
-    if use_main_brain:
-        brain_review = _review_via_main_brain(
-            agent=agent,
-            display_title=display_title,
-            task_prompt=task_prompt,
-            criteria_block=criteria_block,
-            worker_reply=worker_reply,
-            tool_calls=raw_tools,
-            git_evidence=enriched_evidence,
-            retries_used=retries_used,
-            max_retries=max_retries,
-        )
-        if brain_review:
-            if not brain_review.get("summary"):
-                brain_review["summary"] = fallback_bullet_summary
-            return brain_review
-
-    review_prompt = (
-        "你是務實的技術品管審查員。請快速判斷工程 Agent 是否已完成核心需求（若已實作且有驗證通過證據即判 PASS，勿吹毛求疵）：\n\n"
-        f"【任務需求】\n{task_prompt[:1200]}\n\n"
-        f"【驗收標準】\n{criteria_block[:600]}\n\n"
-        f"【最近工具】\n{tool_list}\n\n"
-        f"【工人回覆】\n{worker_reply[:2000]}\n\n"
-        + (f"【Git 異動與 Diff 審查】\n{enriched_evidence[:1200]}\n\n" if enriched_evidence else "")
-        + "嚴格以 JSON 回覆（無 markdown 圍欄），summary 必須為精簡繁體中文條列摘要（<= 280 字，嚴禁長段落與檔名）：\n"
-        '{"verdict": "PASS" 或 "REJECT", '
-        '"summary": "✅ 完成項目\n- 精簡重點 1（25字內）\n- 精簡重點 2（25字內）\n🧪 驗證結果\n- 驗證結論（25字內）", '
-        '"feedback": "若 REJECT 給具體簡短修正指示；若 PASS 留空"}'
+    return run_stateless_readonly_review(
+        task_prompt=task_prompt,
+        criteria_block=criteria_block,
+        git_evidence=git_evidence,
+        worker_reply=worker_reply,
+        tool_list=tool_list,
+        fallback_summary=fallback_bullet_summary,
+        cwd=cwd,
+        use_cli=True,
     )
-
-    try:
-        from common.stateless_llm import run_stateless_json
-        parsed = run_stateless_json(review_prompt, tier="fast", expect="object", timeout=REVIEW_TIMEOUT_SECONDS)
-        if isinstance(parsed, dict):
-            verdict = str(parsed.get("verdict", "PASS")).upper()
-            if verdict not in {"PASS", "REJECT"}:
-                verdict = "PASS"
-            raw_sum = str(parsed.get("summary") or "").strip()
-            return {
-                "verdict": verdict,
-                "summary": raw_sum if raw_sum else fallback_bullet_summary,
-                "feedback": str(parsed.get("feedback") or "").strip(),
-            }
-    except Exception as e:
-        print(f"[HerdrCoordinator] ⚠️ 驗收評審逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為精簡條列回報: {e}", file=sys.stderr)
-    return {
-        "verdict": "PASS",
-        "summary": fallback_bullet_summary,
-        "feedback": "",
-    }
 def _build_herdr_bubble_title(display_title: str, task_prompt: str) -> str:
     """產出折疊氣泡標頭的精簡任務說明文字（統一使用乾淨短標題，並過濾前置規範模板）。"""
     title_clean = _clean_custom_display_title(display_title) or (display_title or "").strip()
