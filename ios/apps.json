@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.19",
+          "buildVersion": "274",
+          "date": "2026-12-07T22:22:35Z",
+          "localizedDescription": "主對話框上方新增動態顯隱的「對話佇列」狀態膠囊與 FIFO 管理面板",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.19/MacMiniAssistant.ipa",
+          "size": 6171331,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.18",
           "buildVersion": "272",
           "date": "2026-12-07T08:46:07Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "顯示 Backlog 與督工卡片建立時間",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.10/MacMiniAssistant.ipa",
           "size": 6044928,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.9",
-          "buildVersion": "255",
-          "date": "2026-12-05T16:54:58Z",
-          "localizedDescription": "修復 Herdr 督工中心卡片標題錯亂與輪詢覆蓋問題，明確區分任務標題與工作區標籤",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.9/MacMiniAssistant.ipa",
-          "size": 6035000,
           "minOSVersion": "17.0"
         }
       ]
