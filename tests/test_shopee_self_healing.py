@@ -376,7 +376,7 @@ def test_is_publish_succeeded_draft_exit_hard_gate():
 
 
 def test_live_product_matching_exact_title_price_and_item_id_collision_lock():
-    ns = _load_shopee_symbols("_match_live_product_row")
+    ns = _load_shopee_symbols("GENERIC_WORDS", "_extract_core_keywords", "_match_live_product_row")
     match_row = ns["_match_live_product_row"]
 
     rows = [
@@ -508,7 +508,17 @@ def test_image_host_priority_and_three_tier_fallback(monkeypatch, tmp_path):
 def test_upload_excel_timeout_recovers_via_draft_autofill_and_publish(monkeypatch, tmp_path):
     from contextlib import contextmanager
 
-    ns = _load_shopee_symbols("upload_excel_to_shopee", "_get_session_url")
+    ns = _load_shopee_symbols(
+        "GENERIC_WORDS",
+        "DRAFT_LIST_EXTRACT_JS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+        "_fetch_draft_list_items",
+        "upload_excel_to_shopee",
+        "_get_session_url",
+    )
     ns["Path"] = Path
 
     excel_file = tmp_path / "Shopee_Batch_Test.xlsx"
@@ -575,10 +585,15 @@ def test_upload_excel_timeout_recovers_via_draft_autofill_and_publish(monkeypatc
 
     ns["_locate_publish_button"] = lambda s: _Btn()
 
+    state = {"uploaded": False}
+
     def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
         if "eds-table__body-row" in expr and "product-row" not in expr:
+            state["uploaded"] = True
             return [[excel_file.name, "處理中"]]
         if "draft-product-list-table-row" in expr:
+            if not state["uploaded"]:
+                return []
             return [
                 {
                     "title": "測試限量模型公仔",
@@ -586,12 +601,13 @@ def test_upload_excel_timeout_recovers_via_draft_autofill_and_publish(monkeypatc
                     "item_id": "55667788",
                 }
             ]
+        if "目前沒有商品" in expr:
+            return False
         if "hasFilledTitle && hasPublishBtn" in expr:
             return True
         if "product-row" in expr:
             return [{"text": "測試限量模型公仔\nID: 9988776655\nNT$590"}]
         return None
-
     autofill_calls = []
 
     def _fake_autofill(session, title, category_id=None, condition=None, product_description=""):
@@ -619,11 +635,20 @@ def test_upload_excel_timeout_recovers_via_draft_autofill_and_publish(monkeypatc
     assert ("click_publish",) in events
     assert fake_client.closed == ["tid-1", "tid-2"]
 
-
 def test_upload_excel_timeout_returns_uploaded_pending_when_draft_missing(tmp_path):
     from contextlib import contextmanager
 
-    ns = _load_shopee_symbols("upload_excel_to_shopee", "_get_session_url")
+    ns = _load_shopee_symbols(
+        "GENERIC_WORDS",
+        "DRAFT_LIST_EXTRACT_JS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+        "_fetch_draft_list_items",
+        "upload_excel_to_shopee",
+        "_get_session_url",
+    )
     ns["Path"] = Path
 
     excel_file = tmp_path / "Shopee_Batch_Empty.xlsx"
@@ -676,7 +701,6 @@ def test_upload_excel_timeout_returns_uploaded_pending_when_draft_missing(tmp_pa
     assert res["status"] == "uploaded_pending"
     assert "recovered_from_timeout" not in res
     assert fake_client.closed == ["tid-1", "tid-2"]
-
 
 def test_cdp_eval_invokes_no_arg_arrow_and_function_expressions():
     ns = _load_shopee_symbols("_cdp_eval")
@@ -735,7 +759,17 @@ def test_cdp_set_file_input_dispatches_input_and_change_events():
 def test_upload_excel_waits_for_draft_spa_hydration_and_import_record(monkeypatch, tmp_path):
     from contextlib import contextmanager
 
-    ns = _load_shopee_symbols("upload_excel_to_shopee", "_get_session_url")
+    ns = _load_shopee_symbols(
+        "GENERIC_WORDS",
+        "DRAFT_LIST_EXTRACT_JS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+        "_fetch_draft_list_items",
+        "upload_excel_to_shopee",
+        "_get_session_url",
+    )
     ns["Path"] = Path
 
     excel_file = tmp_path / "Shopee_Batch_Hydrate.xlsx"
@@ -800,22 +834,25 @@ def test_upload_excel_waits_for_draft_spa_hydration_and_import_record(monkeypatc
 
     ns["_locate_publish_button"] = lambda s: _Btn()
 
-    state = {"import_polls": 0, "draft_polls": 0}
+    state = {"uploaded": False, "import_polls": 0, "draft_polls": 0}
 
     def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
         if "eds-table__body-row" in expr and "product-row" not in expr:
+            state["uploaded"] = True
             state["import_polls"] += 1
             if state["import_polls"] < 2:
                 return []
             return [[excel_file.name, "1/1", "上傳成功", f"2026/12/06 {excel_file.name} 1/1 上傳成功"]]
         if "draft-product-list-table-row" in expr:
+            if not state["uploaded"]:
+                return []
             state["draft_polls"] += 1
             if state["draft_polls"] < 3:
                 return []
             return [
                 {
                     "title": "【全新現貨】經典酒瓶環保購物袋",
-                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254373205](https://seller.shopee.tw/portal/product/unpublished/1254373205)",
+                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254373205",
                     "item_id": "1254373205",
                 }
             ]
@@ -837,3 +874,212 @@ def test_upload_excel_waits_for_draft_spa_hydration_and_import_record(monkeypatc
     assert state["draft_polls"] == 3
     assert res["item_id"] == "7788990011"
     assert fake_client.closed == ["tid-1", "tid-2"]
+
+
+def test_extract_core_keywords_strips_generic_prefixes_and_keeps_full_title():
+    ns = _load_shopee_symbols("GENERIC_WORDS", "_extract_core_keywords")
+    extract = ns["_extract_core_keywords"]
+
+    long_title = "【全新現貨】日本正版 萬代 BANDAI 扭蛋 排球少年 孤爪研磨 壓克力立牌吊飾"
+    kws = extract(long_title)
+    assert "全新現貨" not in kws
+    assert "日本" not in kws
+    assert "正版" not in kws
+    assert "萬代" not in kws
+    assert "BANDAI" not in kws
+    assert "扭蛋" not in kws
+    assert "排球少年" in kws
+    assert "孤爪研磨" in kws
+    assert "壓克力立牌吊飾" in kws
+
+    assert extract("【全新現貨】") == []
+    assert extract("【二手近新】 【二手出清】 現貨") == []
+
+
+def test_select_draft_targets_diff_and_fallback_behavior():
+    ns = _load_shopee_symbols(
+        "GENERIC_WORDS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+    )
+    select = ns["_select_draft_targets"]
+
+    extracted = [
+        {"title": "【全新現貨】舊款殘留商品A", "item_id": "1254372381"},
+        {"title": "【全新現貨】最新匯入商品B", "item_id": "1254373999"},
+    ]
+    # 有差集時，即使舊草稿排在列表第一筆且同為【全新現貨】，也必須排除舊 ID 並鎖定新增最大 ID
+    targets = select(extracted, ["【全新現貨】最新匯入商品B"], pre_existing_ids={"1254372381"})
+    assert [t["item_id"] for t in targets] == ["1254373999"]
+
+    # 差集為空（頁面延遲）時退回全域核心品名匹配，但嚴禁僅憑通用前綴【全新現貨】命中舊草稿
+    fallback_miss = select(
+        [{"title": "【全新現貨】舊款殘留商品A", "item_id": "1254372381"}],
+        ["【全新現貨】完全不同的新商品C"],
+        pre_existing_ids={"1254372381"},
+    )
+    assert fallback_miss == []
+
+    fallback_hit = select(
+        [{"title": "【全新現貨】舊款殘留商品A", "item_id": "1254372381"}],
+        ["【全新現貨】舊款殘留商品A"],
+        pre_existing_ids={"1254372381"},
+    )
+    assert [t["item_id"] for t in fallback_hit] == ["1254372381"]
+
+
+def test_upload_excel_avoids_old_draft_with_same_prefix_and_pairs_multi_batch(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    ns = _load_shopee_symbols(
+        "GENERIC_WORDS",
+        "DRAFT_LIST_EXTRACT_JS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+        "_fetch_draft_list_items",
+        "upload_excel_to_shopee",
+        "_get_session_url",
+    )
+    ns["Path"] = Path
+
+    excel_file = tmp_path / "Shopee_Batch_Multi.xlsx"
+    excel_file.write_bytes(b"PK\x03\x04dummy")
+
+    class _FakeSession:
+        def __init__(self, tid):
+            self.tid = tid
+            self.url = "about:blank"
+
+        def navigate(self, url, wait_sec=0.0):
+            self.url = url
+
+        def wait_for_ready(self, timeout=10.0):
+            return True
+
+        def get_url(self):
+            return self.url
+
+    class _FakeClient:
+        def __init__(self):
+            self.counter = 0
+            self.closed = []
+
+        @contextmanager
+        def session_lock(self, name, timeout=60.0):
+            yield
+
+        def create_background_target(self, url, background=True):
+            self.counter += 1
+            return f"tid-{self.counter}"
+
+        @contextmanager
+        def connect_target(self, tid, timeout=30.0):
+            yield _FakeSession(tid)
+
+        def close_target(self, tid):
+            self.closed.append(tid)
+
+    fake_client = _FakeClient()
+    ns["ensure_chrome_assistant"] = lambda port=9223: fake_client
+    ns["_is_shopee_login_url"] = lambda u: False
+    ns["_is_shopee_verification_url"] = lambda u: False
+    ns["normalize_condition"] = lambda raw, title="", description="": "二手" if "二手" in title else "全新"
+    ns["_cdp_set_file_input"] = lambda s, p, selector="", timeout=15.0: None
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_dismiss_blocking_modals"] = lambda s: 0
+    ns["_cleanup_shopee_cdp_targets"] = lambda: None
+    ns["_is_publish_succeeded"] = lambda s: True
+
+    live_id_map = {
+        "【全新現貨】超長前綴測試品牌聯名款 經典陶瓷馬克杯禮盒組": "8800001111",
+        "【二手近新】Switch 薩爾達傳說 王國之淚 實體遊戲卡匣": "8800002222",
+    }
+    ns["_match_live_product_row"] = lambda rows, expected_title="", expected_price=None, claimed_ids=None: live_id_map.get(expected_title)
+
+    class _Btn:
+        def count(self):
+            return 1
+
+        def scroll_into_view_if_needed(self):
+            pass
+
+        def click(self):
+            pass
+
+    ns["_locate_publish_button"] = lambda s: _Btn()
+
+    autofill_calls = []
+
+    def _fake_autofill(session, title, category_id=None, condition=None, product_description=""):
+        autofill_calls.append((title, category_id, condition, product_description))
+        return {}, []
+
+    ns["auto_fill_unresolved_attributes"] = _fake_autofill
+
+    state = {"uploaded": False}
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "eds-table__body-row" in expr and "product-row" not in expr:
+            state["uploaded"] = True
+            return [[excel_file.name, "2/2", "上傳成功"]]
+        if "draft-product-list-table-row" in expr:
+            if not state["uploaded"]:
+                # 上傳前既有舊草稿（同樣是【全新現貨】開頭）
+                return [
+                    {
+                        "title": "【全新現貨】歷史殘留舊草稿商品",
+                        "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254372381",
+                        "item_id": "1254372381",
+                    }
+                ]
+            # 上傳後草稿列表（舊草稿排在最前面，且兩筆新草稿順序與 expected_title 相反）
+            return [
+                {
+                    "title": "【全新現貨】歷史殘留舊草稿商品",
+                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254372381",
+                    "item_id": "1254372381",
+                },
+                {
+                    "title": "【二手近新】Switch 薩爾達傳說 王國之淚 實體遊戲卡匣",
+                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254374002",
+                    "item_id": "1254374002",
+                },
+                {
+                    "title": "【全新現貨】超長前綴測試品牌聯名款 經典陶瓷馬克杯禮盒組",
+                    "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254374001",
+                    "item_id": "1254374001",
+                },
+            ]
+        if "hasFilledTitle && hasPublishBtn" in expr:
+            return True
+        if "product-row" in expr:
+            return [{"text": "ok"}]
+        return None
+    ns["_cdp_eval"] = _fake_eval
+    monkeypatch.setenv("SHOPEE_SHOP_ID", "123456")
+
+    title_a = "【全新現貨】超長前綴測試品牌聯名款 經典陶瓷馬克杯禮盒組"
+    title_b = "【二手近新】Switch 薩爾達傳說 王國之淚 實體遊戲卡匣"
+    res = ns["upload_excel_to_shopee"](
+        str(excel_file),
+        timeout_sec=5.0,
+        expected_title=[title_a, title_b],
+        expected_meta=[
+            {"title": title_a, "category_id": "100111", "condition": "全新", "description": "全新陶瓷馬克杯說明", "price": 350},
+            {"title": title_b, "category_id": "100742", "condition": "二手", "description": "二手Switch卡匣說明", "price": 1100},
+        ],
+    )
+
+    assert res["status"] == "success"
+    assert len(res["products"]) == 2
+    # 舊草稿 1254372381 必須被徹底排除，且兩筆商品依核心品名精準一對一配對各自的 meta
+    assert [p["title"] for p in res["products"]] == [title_a, title_b]
+    assert [p["item_id"] for p in res["products"]] == ["8800001111", "8800002222"]
+    assert autofill_calls == [
+        (title_a, "100111", "全新", "全新陶瓷馬克杯說明"),
+        (title_b, "100742", "二手", "二手Switch卡匣說明"),
+    ]

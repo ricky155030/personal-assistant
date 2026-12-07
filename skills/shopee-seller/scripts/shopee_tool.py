@@ -2053,6 +2053,183 @@ def _collect_field_errors(draft_session) -> list:
         return []
 
 
+GENERIC_WORDS = {
+    '全新現貨', '二手近新', '二手出清', '現貨', '全新', '二手', '正版', '日本', '熱賣', '免運',
+    '萬代', 'BANDAI', 'TAKARA', 'TOMY', 'SEGA', 'FuRyu', 'T-ARTS',
+    '扭蛋', '盒玩', '公仔', '吊飾', '附蛋紙', '附蛋殼',
+}
+
+DRAFT_LIST_EXTRACT_JS = """() => {
+    const items = [];
+    const seen = new Set();
+    const rows = Array.from(document.querySelectorAll(".draft-product-list-table-row, .eds-table__row, tr"));
+    for (const r of rows) {
+        const linkEl = r.querySelector("a[href*='/portal/product/unpublished/'], a[href*='unpublished']");
+        const titleEl = linkEl || r.querySelector(".product-name, [class*='title'], a");
+        if (linkEl && linkEl.href && !seen.has(linkEl.href)) {
+            seen.add(linkEl.href);
+            items.push({
+                title: titleEl ? titleEl.innerText.trim() : "",
+                draft_url: linkEl.href,
+                item_id: linkEl.href.split("/").pop()
+            });
+        }
+    }
+    if (!items.length) {
+        for (const a of Array.from(document.querySelectorAll("a[href*='/portal/product/unpublished/']"))) {
+            if (a.href && !seen.has(a.href)) {
+                seen.add(a.href);
+                items.push({
+                    title: (a.innerText || '').trim(),
+                    draft_url: a.href,
+                    item_id: a.href.split("/").pop()
+                });
+            }
+        }
+    }
+    return items;
+}"""
+
+
+def _extract_core_keywords(title: str) -> List[str]:
+    """剝除【...】狀態框與 GENERIC_WORDS 後萃取完整核心品名關鍵字（不限前 20 字）。"""
+    raw = str(title or "").strip()
+    if not raw:
+        return []
+    stripped = re.sub(r"【[^】]*】|\[[^\]]*\]", " ", raw)
+    tokens = re.sub(r"[【】\[\]（）()_—\-\s/|,，、。！？!?:：]+", " ", stripped).split()
+    generic_lower = {w.lower() for w in GENERIC_WORDS}
+    out: List[str] = []
+    seen: set = set()
+    for tok in tokens:
+        if len(tok) < 2:
+            continue
+        if tok in GENERIC_WORDS or tok.lower() in generic_lower:
+            continue
+        key = tok.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(tok)
+    return out
+
+
+def _parse_numeric_item_id(item_id: Any) -> int:
+    s = str(item_id or "").strip()
+    m = re.search(r"(\d+)", s)
+    return int(m.group(1)) if m else -1
+
+
+def _score_draft_title_match(expected_title: str, draft_title: str) -> tuple:
+    """計算預期標題與草稿標題的核心品名重疊分數；無核心關鍵字或零重疊回傳 (0, 0.0)。"""
+    kws = _extract_core_keywords(expected_title)
+    if not kws:
+        return (0, 0.0)
+    d_raw = str(draft_title or "").strip()
+    if not d_raw:
+        return (0, 0.0)
+    d_stripped = re.sub(r"【[^】]*】|\[[^\]]*\]", " ", d_raw)
+    d_lower = d_stripped.lower()
+    hits = sum(1 for kw in kws if kw.lower() in d_lower)
+    if hits <= 0:
+        return (0, 0.0)
+    return (hits, hits / len(kws))
+
+
+def _select_draft_targets(extracted: List[dict], target_titles: List[str], pre_existing_ids: Optional[set] = None) -> List[dict]:
+    """
+    草稿箱目標商品定位：
+    1. 優先以 pre_existing_ids 差集篩出新增草稿，依數值型 item_id 由大到小排序取前 N 筆。
+    2. 對新增 N 筆以剝除通用前綴後的核心品名關鍵字進行一對一精準配對（不限前 20 字）。
+    3. 僅當快照差集為空（頁面延遲）時退回全域核心品名匹配，嚴禁僅憑通用前綴命中舊草稿。
+    """
+    if not extracted:
+        return []
+    pre_ids = {str(x).strip() for x in (pre_existing_ids or set()) if str(x).strip()}
+    new_items = [it for it in extracted if str(it.get("item_id", "")).strip() not in pre_ids]
+    new_items_sorted = sorted(new_items, key=lambda it: _parse_numeric_item_id(it.get("item_id")), reverse=True)
+
+    if not target_titles:
+        if new_items_sorted:
+            return [new_items_sorted[0]]
+        return [extracted[0]] if not pre_ids else []
+
+    batch_n = len(target_titles)
+    if new_items_sorted:
+        candidates = new_items_sorted[:batch_n]
+        scored_pairs = []
+        for t_idx, tt in enumerate(target_titles):
+            for c_idx, cand in enumerate(candidates):
+                hits, ratio = _score_draft_title_match(tt, cand.get("title", ""))
+                if hits > 0:
+                    scored_pairs.append((hits, ratio, _parse_numeric_item_id(cand.get("item_id")), -t_idx, t_idx, c_idx))
+        scored_pairs.sort(reverse=True)
+        assigned_t: dict = {}
+        used_c: set = set()
+        for _hits, _ratio, _num_id, _neg_t, t_idx, c_idx in scored_pairs:
+            if t_idx not in assigned_t and c_idx not in used_c:
+                assigned_t[t_idx] = candidates[c_idx]
+                used_c.add(c_idx)
+        rem_c = [c for idx, c in enumerate(candidates) if idx not in used_c]
+        rem_iter = iter(rem_c)
+        ordered: List[dict] = []
+        for t_idx in range(batch_n):
+            if t_idx in assigned_t:
+                ordered.append(assigned_t[t_idx])
+            else:
+                nxt = next(rem_iter, None)
+                if nxt is not None:
+                    ordered.append(nxt)
+        return ordered
+
+    # 差集為空（例如草稿頁尚未刷新或預檢快照未取得）時，退回全域核心品名匹配（嚴禁僅憑通用前綴命中）
+    scored_global = []
+    for t_idx, tt in enumerate(target_titles):
+        for e_idx, it in enumerate(extracted):
+            hits, ratio = _score_draft_title_match(tt, it.get("title", ""))
+            if hits > 0:
+                scored_global.append((hits, ratio, _parse_numeric_item_id(it.get("item_id")), -t_idx, t_idx, e_idx))
+    scored_global.sort(reverse=True)
+    assigned_g: dict = {}
+    used_e: set = set()
+    for _hits, _ratio, _num_id, _neg_t, t_idx, e_idx in scored_global:
+        if t_idx not in assigned_g and e_idx not in used_e:
+            assigned_g[t_idx] = extracted[e_idx]
+            used_e.add(e_idx)
+    return [assigned_g[t_idx] for t_idx in range(batch_n) if t_idx in assigned_g]
+
+
+def _fetch_draft_list_items(draft_session: Any, max_polls: int = 15, poll_interval: float = 0.8) -> List[dict]:
+    """前往草稿箱列表並輪詢擷取商品連結與 item_id。"""
+    draft_session.navigate("https://seller.shopee.tw/portal/product/list/unpublished/draft", wait_sec=1.5)
+    draft_session.wait_for_ready(timeout=12.0)
+    _cdp_wait_for_selector(draft_session, "a[href*='/portal/product/unpublished/']", timeout=10.0)
+
+    extracted: List[dict] = []
+    for _ in range(max_polls):
+        time.sleep(poll_interval)
+        extracted = _cdp_eval(
+            draft_session,
+            DRAFT_LIST_EXTRACT_JS,
+            await_promise=False,
+            timeout=6.0,
+        ) or []
+        if extracted:
+            break
+        is_empty_list = bool(_cdp_eval(
+            draft_session,
+            """() => {
+                const txt = (document.body.innerText || '');
+                const hasLink = Boolean(document.querySelector("a[href*='/portal/product/unpublished/']"));
+                return !hasLink && /尚未刊登\s*\(0\)|無商品|找不到商品|目前沒有商品/.test(txt);
+            }""",
+            await_promise=False,
+            timeout=3.0,
+        ))
+        if is_empty_list:
+            break
+    return extracted
+
+
 def _match_live_product_row(rows: list, expected_title: str, expected_price: Optional[Union[int, float]] = None, claimed_ids: Optional[set] = None) -> Optional[str]:
     """
     架上商品清單精準反查與 item_id 防撞鎖：
@@ -2061,15 +2238,7 @@ def _match_live_product_row(rows: list, expected_title: str, expected_price: Opt
     """
     used = claimed_ids if claimed_ids is not None else set()
     norm_full = re.sub(r'[\s【】\[\]（）()_—\-]+', '', str(expected_title or '')).lower()
-    generic_words = {
-        '全新現貨', '現貨', '全新', '正版', '日本', '熱賣', '免運',
-        '萬代', 'BANDAI', 'TAKARA', 'TOMY', 'SEGA', 'FuRyu', 'T-ARTS',
-        '扭蛋', '盒玩', '公仔', '吊飾', '附蛋紙', '附蛋殼'
-    }
-    clean_words = [
-        w for w in re.sub(r'[【】\[\]（）()_—\-\s]+', ' ', str(expected_title or '')).split()
-        if len(w) >= 2 and w not in generic_words
-    ]
+    clean_words = _extract_core_keywords(expected_title)
     expected_price_int = None
     if expected_price is not None:
         try:
@@ -2169,7 +2338,21 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
     with cdp_client.session_lock("shopee-uploader", timeout=60.0):
         upload_tid = cdp_client.create_background_target("about:blank", background=True)
         draft_tid: Optional[str] = None
+        pre_existing_ids: set = set()
         try:
+            # 匯入前先開啟背景分頁探測既有草稿箱 item_id 快照，供匯入後差集鎖定新增商品
+            try:
+                draft_tid = cdp_client.create_background_target("about:blank", background=True)
+                with cdp_client.connect_target(draft_tid, timeout=20.0) as pre_draft_session:
+                    pre_items = _fetch_draft_list_items(pre_draft_session, max_polls=3, poll_interval=0.3)
+                    pre_existing_ids = {
+                        str(it.get("item_id", "")).strip()
+                        for it in pre_items
+                        if str(it.get("item_id", "")).strip()
+                    }
+            except Exception:
+                pre_existing_ids = set()
+
             with cdp_client.connect_target(upload_tid, timeout=30.0) as upload_session:
                 upload_session.navigate("https://seller.shopee.tw/portal/product-mass/import/upload", wait_sec=2.0)
                 upload_session.wait_for_ready(timeout=15.0)
@@ -2273,83 +2456,11 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
             recovered_from_timeout = False
             if success or (timed_out and not failed):
                 try:
-                    draft_tid = cdp_client.create_background_target("about:blank", background=True)
+                    if not draft_tid:
+                        draft_tid = cdp_client.create_background_target("about:blank", background=True)
                     with cdp_client.connect_target(draft_tid, timeout=30.0) as draft_session:
-                        draft_session.navigate("https://seller.shopee.tw/portal/product/list/unpublished/draft", wait_sec=1.5)
-                        draft_session.wait_for_ready(timeout=12.0)
-                        # 等待 SPA 商品連結實際渲染完成，避免僅掛載外框表格即提早結束
-                        _cdp_wait_for_selector(draft_session, "a[href*='/portal/product/unpublished/']", timeout=10.0)
-
-                        extracted = []
-                        for _ in range(15):
-                            time.sleep(0.8)
-                            extracted = _cdp_eval(
-                                draft_session,
-                                """() => {
-                                    const items = [];
-                                    const seen = new Set();
-                                    const rows = Array.from(document.querySelectorAll(".draft-product-list-table-row, .eds-table__row, tr"));
-                                    for (const r of rows) {
-                                        const linkEl = r.querySelector("a[href*='/portal/product/unpublished/'], a[href*='unpublished']");
-                                        const titleEl = linkEl || r.querySelector(".product-name, [class*='title'], a");
-                                        if (linkEl && linkEl.href && !seen.has(linkEl.href)) {
-                                            seen.add(linkEl.href);
-                                            items.push({
-                                                title: titleEl ? titleEl.innerText.trim() : "",
-                                                draft_url: linkEl.href,
-                                                item_id: linkEl.href.split("/").pop()
-                                            });
-                                        }
-                                    }
-                                    if (!items.length) {
-                                        for (const a of Array.from(document.querySelectorAll("a[href*='/portal/product/unpublished/']"))) {
-                                            if (a.href && !seen.has(a.href)) {
-                                                seen.add(a.href);
-                                                items.push({
-                                                    title: (a.innerText || '').trim(),
-                                                    draft_url: a.href,
-                                                    item_id: a.href.split("/").pop()
-                                                });
-                                            }
-                                        }
-                                    }
-                                    return items;
-                                }""",
-                                await_promise=False,
-                                timeout=6.0,
-                            ) or []
-                            if extracted:
-                                break
-                            is_empty_list = bool(_cdp_eval(
-                                draft_session,
-                                """() => {
-                                    const txt = (document.body.innerText || '');
-                                    const hasLink = Boolean(document.querySelector("a[href*='/portal/product/unpublished/']"));
-                                    return !hasLink && /尚未刊登\s*\(0\)|無商品|找不到商品|目前沒有商品/.test(txt);
-                                }""",
-                                await_promise=False,
-                                timeout=3.0,
-                            ))
-                            if is_empty_list:
-                                break
-                        targets = []
-                        if target_titles and extracted:
-                            used_indices = set()
-                            for tt in target_titles:
-                                clean_words = [w for w in tt[:20].replace('【', ' ').replace('】', ' ').split() if len(w) >= 2]
-                                matched_idx = None
-                                for idx, it in enumerate(extracted):
-                                    if idx not in used_indices and any(kw in it.get("title", "") for kw in clean_words):
-                                        matched_idx = idx
-                                        break
-                                if matched_idx is not None:
-                                    used_indices.add(matched_idx)
-                                    targets.append(extracted[matched_idx])
-                            if not targets:
-                                targets = extracted[:len(target_titles)]
-                        elif extracted:
-                            targets = [extracted[0]]
-
+                        extracted = _fetch_draft_list_items(draft_session, max_polls=15, poll_interval=0.8)
+                        targets = _select_draft_targets(extracted, target_titles, pre_existing_ids=pre_existing_ids)
                         for prod in targets:
                             product_info = dict(prod)
                             shop_id = (os.getenv("SHOPEE_SHOP_ID") or "").strip()
@@ -2489,15 +2600,9 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                             if not check_title:
                                 continue
                             expected_price = product_info.get("price") or price_map.get(check_title) or price_map.get(check_title[:12])
-                            GENERIC_WORDS = {
-                                '全新現貨', '現貨', '全新', '正版', '日本', '熱賣', '免運',
-                                '萬代', 'BANDAI', 'TAKARA', 'TOMY', 'SEGA', 'FuRyu', 'T-ARTS',
-                                '扭蛋', '盒玩', '公仔', '吊飾', '附蛋紙', '附蛋殼'
-                            }
-                            clean_words = [w for w in re.sub(r'[【】\[\]（）()_—\-\s]+', ' ', check_title).split() if len(w) >= 2 and w not in GENERIC_WORDS]
+                            clean_words = _extract_core_keywords(check_title)
                             distinct_words = [w for w in clean_words if len(w) >= 3]
                             search_kw = distinct_words[0] if distinct_words else (clean_words[0] if clean_words else "")
-
                             search_urls = [
                                 f"https://seller.shopee.tw/portal/product/list/live/all?operationSortBy=ctime_desc&searchKey={urllib.parse.quote(search_kw)}" if search_kw else None,
                                 "https://seller.shopee.tw/portal/product/list/live/all?operationSortBy=ctime_desc"
