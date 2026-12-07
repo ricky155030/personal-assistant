@@ -2007,3 +2007,177 @@ def test_archive_and_pending_api_backfill_zero_elapsed_seconds_from_timestamps(t
             assert by_id["act_legacy_2"]["elapsed_seconds"] == 3720
         finally:
             app_main.app.dependency_overrides.clear()
+
+
+def _init_git_repo(repo_dir):
+    import subprocess
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo_dir, check=True)
+
+
+def test_dispatch_records_baseline_commit_and_committed_worker_passes_review(tmp_path):
+    """子代理先 commit 後，品管仍能取得 baseline_commit..HEAD 完整變更並驗收通過，且排除 iOS 打包噪音。"""
+    import subprocess
+    from scripts.herdr_coordinator import (
+        _finalize_watch_completion,
+        collect_workspace_evidence,
+        dispatch_task,
+    )
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "core.py").write_text("def val(): return 1\n", encoding="utf-8")
+    (tmp_path / "ios").mkdir()
+    (tmp_path / "ios" / "MacMiniAssistant").mkdir()
+    (tmp_path / "ios" / "apps.json").write_text('{"version": "1.0.0"}\n', encoding="utf-8")
+    (tmp_path / "ios" / "MacMiniAssistant" / "Info.plist").write_text("<plist>1</plist>\n", encoding="utf-8")
+    (tmp_path / "ios" / "project.yml").write_text("MARKETING_VERSION: 1.0.0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    with patch("scripts.herdr_coordinator.get_herdr_agent", return_value={"agent": "omp-1", "agent_status": "idle", "cwd": str(tmp_path)}), \
+         patch("scripts.herdr_coordinator.submit_herdr_prompt", return_value={"success": True}), \
+         patch("task_manager.TaskManager.spawn", return_value={"task_id": "t_base_1"}) as mock_spawn:
+        disp = dispatch_task(agent="omp-1", prompt="優化 core.py", cwd=str(tmp_path))
+
+    assert disp["success"] is True
+    assert disp["baseline_commit"] == base_sha
+    spawn_args = mock_spawn.call_args.kwargs["args"]
+    idx = spawn_args.index("--baseline-commit")
+    assert spawn_args[idx + 1] == base_sha
+
+    # 模擬子代理先修改核心程式碼與 iOS 版號噪音並完成 git commit，工作區呈現乾淨狀態
+    (tmp_path / "core.py").write_text("def val(): return 42\n", encoding="utf-8")
+    (tmp_path / "ios" / "apps.json").write_text('{"version": "1.0.1", "noise": true}\n', encoding="utf-8")
+    (tmp_path / "ios" / "MacMiniAssistant" / "Info.plist").write_text("<plist>2</plist>\n", encoding="utf-8")
+    (tmp_path / "ios" / "project.yml").write_text("MARKETING_VERSION: 1.0.1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "feat: update val to 42"], cwd=tmp_path, check=True, capture_output=True)
+
+    # 同時再留一筆尚未 commit 的新函式修改，驗證雙軌疊加
+    (tmp_path / "extra.py").write_text("def extra(): return 'untracked'\n", encoding="utf-8")
+
+    ev = collect_workspace_evidence(str(tmp_path), baseline_commit=base_sha)
+    assert "[git log (committed)]" in ev
+    assert "feat: update val to 42" in ev
+    assert "[git diff (committed)]" in ev
+    assert "return 42" in ev
+    assert '"noise": true' not in ev
+    assert "<plist>2</plist>" not in ev
+    assert "MARKETING_VERSION: 1.0.1" not in ev
+    assert "def extra(): return 'untracked'" in ev
+
+    captured_evidence = {}
+
+    def _fake_review(**kwargs):
+        captured_evidence["ev"] = kwargs.get("git_evidence", "")
+        return {"verdict": "PASS", "summary": "核心改動與測試皆已驗證通過", "feedback": ""}
+
+    with patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "已提交並通過測試", "tool_calls": ["pytest"], "log_path": ""}), \
+         patch("scripts.herdr_coordinator.extract_completion_summary", return_value="已提交"), \
+         patch("scripts.herdr_coordinator.review_worker_output", side_effect=_fake_review), \
+         patch("scripts.herdr_coordinator.run_project_aware_post_pipeline"), \
+         patch("scripts.herdr_coordinator.notify_completion"), \
+         patch("scripts.herdr_coordinator.record_task_to_history_and_memory"), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report"):
+        fin = _finalize_watch_completion(
+            agent="omp-1",
+            visible_text="",
+            agent_info={"agent": "omp-1", "cwd": str(tmp_path)},
+            name="omp-1",
+            task_prompt="優化 core.py",
+            criteria="core.py 回傳 42",
+            baseline_lines=0,
+            retries_used=0,
+            max_retries=3,
+            auto_review=True,
+            batch_id=None,
+            batch_total=None,
+            baseline_commit=base_sha,
+        )
+
+    assert fin["action"] == "done"
+    assert fin["result"]["status"] == "completed"
+    assert "return 42" in captured_evidence["ev"]
+
+
+def test_watch_agent_retains_baseline_commit_across_retries(tmp_path):
+    """多輪自動打回重修期間固定沿用首次派工的 baseline_commit，不因第 1 輪已 commit 而遺失基準。"""
+    import subprocess
+    from scripts.herdr_coordinator import watch_agent
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "mod.py").write_text("v = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    seen_baselines = []
+
+    def _spy_collect(cwd, baseline_commit=""):
+        seen_baselines.append(baseline_commit)
+        return f"diff against {baseline_commit}"
+
+    with patch("scripts.herdr_coordinator.get_herdr_agent", side_effect=[
+            {"agent": "agy", "agent_status": "working", "cwd": str(tmp_path)},
+            {"agent": "agy", "agent_status": "idle", "cwd": str(tmp_path)},
+            {"agent": "agy", "agent_status": "working", "cwd": str(tmp_path)},
+            {"agent": "agy", "agent_status": "idle", "cwd": str(tmp_path)},
+        ]), \
+         patch("scripts.herdr_coordinator.read_herdr_agent_visible", return_value=""), \
+         patch("scripts.herdr_coordinator.read_session_turns", return_value={"latest_reply": "done", "total_lines": 10, "log_path": "", "tool_calls": ["pytest"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", side_effect=_spy_collect), \
+         patch("scripts.herdr_coordinator.review_worker_output", side_effect=[
+             {"verdict": "REJECT", "summary": "缺測試", "feedback": "請補測試"},
+             {"verdict": "PASS", "summary": "已補測試通過", "feedback": ""},
+         ]), \
+         patch("scripts.herdr_coordinator.submit_herdr_prompt", return_value={"success": True}), \
+         patch("scripts.herdr_coordinator.run_project_aware_post_pipeline"), \
+         patch("scripts.herdr_coordinator.notify_completion"), \
+         patch("scripts.herdr_coordinator.record_task_to_history_and_memory"), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report"):
+        res = watch_agent(
+            "agy",
+            interval=0.01,
+            start_grace_seconds=0.0,
+            task_prompt="實作功能",
+            max_retries=3,
+            auto_review=True,
+            baseline_commit=base_sha,
+        )
+
+    assert res["status"] == "completed"
+    assert res["retries_used"] == 1
+    assert seen_baselines == [base_sha, base_sha]
+
+
+def test_collect_workspace_evidence_invalid_baseline_and_non_git_fallback(tmp_path):
+    """非 Git 目錄與無效/空 baseline_commit 時安全降級回原工作區 diff 行為。"""
+    import subprocess
+    from scripts.herdr_coordinator import _resolve_git_head_commit, collect_workspace_evidence
+
+    # 1. 非 Git 目錄不報錯，安全回傳空字串
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    (non_git / "note.txt").write_text("hello\n", encoding="utf-8")
+    assert _resolve_git_head_commit(str(non_git)) == ""
+    assert collect_workspace_evidence(str(non_git), baseline_commit="deadbeef") == ""
+
+    # 2. Git 目錄但傳入無效 baseline_commit -> 安全降級只看工作區未提交變更
+    git_dir = tmp_path / "git_repo"
+    git_dir.mkdir()
+    _init_git_repo(git_dir)
+    (git_dir / "app.py").write_text("a = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=git_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=git_dir, check=True, capture_output=True)
+    (git_dir / "app.py").write_text("a = 2\n", encoding="utf-8")
+
+    ev = collect_workspace_evidence(str(git_dir), baseline_commit="invalid_sha_0000")
+    assert "[git log (committed)]" not in ev
+    assert "[git diff]" in ev
+    assert "a = 2" in ev

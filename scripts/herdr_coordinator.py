@@ -2082,32 +2082,55 @@ def notify_completion(
     return ok
 
 
-def collect_workspace_evidence(cwd: Optional[str]) -> str:
-    """在目標 Agent 工作目錄下收集 git status、diff --stat、過濾鎖檔後的真實 git diff 與未追蹤新檔摘要。"""
+_DIFF_EXCLUDE_PATHSPECS = (
+    ":(exclude)*.lock",
+    ":(exclude)package-lock.json",
+    ":(exclude)uv.lock",
+    ":(exclude)*.pbxproj",
+    ":(exclude)apps.json",
+    ":(exclude)*/apps.json",
+    ":(exclude)Info.plist",
+    ":(exclude)*/Info.plist",
+    ":(exclude)ios/project.yml",
+)
+
+_UNTRACKED_NOISE_SUFFIXES = (
+    ".lock",
+    ".pbxproj",
+    ".png",
+    ".jpg",
+    ".ipa",
+    ".db",
+    "apps.json",
+    "Info.plist",
+)
+
+
+def _resolve_git_head_commit(cwd: Optional[str]) -> str:
+    """取得目標目錄目前 Git HEAD Commit SHA；非 Git 目錄或無提交時回傳空字串。"""
     if not cwd or not Path(cwd).is_dir():
         return ""
-    parts: List[str] = []
-    basic_cmds = [
-        ("git status", ["git", "status", "--short"], 1200),
-        ("git diff --stat", ["git", "diff", "--stat"], 1200),
-        (
-            "git diff",
-            [
-                "git",
-                "diff",
-                "--no-color",
-                "--unified=3",
-                "--",
-                ".",
-                ":(exclude)*.lock",
-                ":(exclude)package-lock.json",
-                ":(exclude)uv.lock",
-                ":(exclude)*.pbxproj",
-            ],
-            4500,
-        ),
-    ]
-    for label, git_args, limit in basic_cmds:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _run_git_evidence_cmds(cwd: str, cmds: List[Tuple[str, List[str], int]]) -> List[str]:
+    """執行一組 git 差異收集指令並依上限截斷輸出。"""
+    collected: List[str] = []
+    for label, git_args, limit in cmds:
         try:
             proc = subprocess.run(
                 git_args,
@@ -2120,11 +2143,84 @@ def collect_workspace_evidence(cwd: Optional[str]) -> str:
             )
             out = (proc.stdout or "").strip()
             if proc.returncode == 0 and out:
-                parts.append(f"[{label}]\n{out[:limit]}")
+                collected.append(f"[{label}]\n{out[:limit]}")
         except Exception:
             pass
+    return collected
 
-    # 補充未追蹤新增檔案摘要（排除鎖檔與二進位檔）
+
+def collect_workspace_evidence(cwd: Optional[str], baseline_commit: str = "") -> str:
+    """收集工作區與基準 Commit 以來的已提交差異、未提交 diff 與未追蹤新檔摘要（自動降權鎖檔與 iOS 打包噪音）。"""
+    if not cwd or not Path(cwd).is_dir():
+        return ""
+
+    parts: List[str] = []
+    base_clean = (baseline_commit or "").strip()
+    head_commit = _resolve_git_head_commit(cwd)
+    resolved_base = ""
+    if base_clean and head_commit:
+        try:
+            chk = subprocess.run(
+                ["git", "rev-parse", "--verify", f"{base_clean}^{{commit}}"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5.0,
+            )
+            if chk.returncode == 0:
+                cand = (chk.stdout or "").strip()
+                if cand and cand != head_commit:
+                    resolved_base = cand
+        except Exception:
+            resolved_base = ""
+
+    if resolved_base:
+        committed_cmds: List[Tuple[str, List[str], int]] = [
+            ("git log (committed)", ["git", "log", "--oneline", f"{resolved_base}..HEAD"], 1200),
+            ("git diff --stat (committed)", ["git", "diff", "--stat", f"{resolved_base}..HEAD"], 1200),
+            (
+                "git diff (committed)",
+                [
+                    "git",
+                    "diff",
+                    "--no-color",
+                    "--unified=3",
+                    f"{resolved_base}..HEAD",
+                    "--",
+                    ".",
+                    *_DIFF_EXCLUDE_PATHSPECS,
+                ],
+                4500,
+            ),
+        ]
+        parts.extend(_run_git_evidence_cmds(cwd, committed_cmds))
+
+    uncommitted_cmds: List[Tuple[str, List[str], int]] = [
+        ("git status", ["git", "status", "--short"], 1200),
+        (
+            "git diff --stat (uncommitted)" if resolved_base else "git diff --stat",
+            ["git", "diff", "--stat"],
+            1200,
+        ),
+        (
+            "git diff (uncommitted)" if resolved_base else "git diff",
+            [
+                "git",
+                "diff",
+                "--no-color",
+                "--unified=3",
+                "--",
+                ".",
+                *_DIFF_EXCLUDE_PATHSPECS,
+            ],
+            4500,
+        ),
+    ]
+    parts.extend(_run_git_evidence_cmds(cwd, uncommitted_cmds))
+
+    # 補充未追蹤新增檔案摘要（排除鎖檔、iOS 打包異動檔與二進位檔）
     try:
         untracked = subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
@@ -2140,7 +2236,11 @@ def collect_workspace_evidence(cwd: Optional[str]) -> str:
             new_snippets: List[str] = []
             for rel in untracked.stdout.splitlines()[:8]:
                 rel_clean = rel.strip()
-                if not rel_clean or rel_clean.endswith((".lock", ".pbxproj", ".png", ".jpg", ".ipa", ".db")):
+                if (
+                    not rel_clean
+                    or rel_clean.endswith(_UNTRACKED_NOISE_SUFFIXES)
+                    or rel_clean == "ios/project.yml"
+                ):
                     continue
                 fp = root / rel_clean
                 if fp.is_file() and fp.stat().st_size <= 64 * 1024:
@@ -2613,6 +2713,7 @@ def dispatch_task(
     resolved_cwd = (cwd or (agent_info or {}).get("cwd") or (agent_info or {}).get("foreground_cwd") or "").strip()
 
     baseline_lines = count_session_log_lines(agent, agent_info=agent_info)
+    baseline_commit = _resolve_git_head_commit(resolved_cwd)
     full_prompt = prompt if not criteria else f"{prompt}\n\n【驗收標準】\n{criteria}"
     injected_prompt = inject_coordination_rule(full_prompt)
     prompt_res = submit_herdr_prompt(agent, injected_prompt)
@@ -2628,6 +2729,7 @@ def dispatch_task(
         "cwd": resolved_cwd,
         "ephemeral": bool(ephemeral) if ephemeral is not None else False,
         "baseline_lines": baseline_lines,
+        "baseline_commit": baseline_commit,
         "max_retries": max_retries,
         "injected_prompt": injected_prompt,
     }
@@ -2655,6 +2757,8 @@ def dispatch_task(
                 "--max-retries", str(max_retries),
                 "--baseline-lines", str(baseline_lines),
             ]
+            if baseline_commit:
+                watch_args.extend(["--baseline-commit", baseline_commit])
             if name:
                 watch_args.extend(["--name", name])
             if canonical_task_title:
@@ -2906,6 +3010,7 @@ def _finalize_watch_completion(
     batch_id: Optional[str],
     batch_total: Optional[int],
     elapsed_seconds: int = 0,
+    baseline_commit: str = "",
 ) -> Dict[str, Any]:
     """
     工人完工後的統一品管收尾：
@@ -2923,7 +3028,7 @@ def _finalize_watch_completion(
     merge_conflict_alert = ""
     if auto_review and task_prompt:
         cwd = agent_info.get("cwd") or agent_info.get("foreground_cwd")
-        git_evidence = collect_workspace_evidence(cwd)
+        git_evidence = collect_workspace_evidence(cwd, baseline_commit=baseline_commit)
         review = review_worker_output(
             task_prompt=task_prompt,
             criteria=criteria,
@@ -3102,6 +3207,7 @@ def watch_agent(
     batch_total: Optional[int] = None,
     auto_review: bool = True,
     task_title: Optional[str] = None,
+    baseline_commit: str = "",
 ) -> Dict[str, Any]:
     """
     背景守護主循環（含即時進度同步、自動代答常規問題、品管驗收與打回重修迴圈）：
@@ -3254,6 +3360,7 @@ def watch_agent(
             batch_id=batch_id,
             batch_total=batch_total,
             elapsed_seconds=elapsed_total,
+            baseline_commit=baseline_commit,
         )
         if outcome["action"] == "retry":
             retries_used += 1
@@ -3353,6 +3460,7 @@ def main():
     sub_watch.add_argument("--criteria", "-c", default=None, help="驗收標準 (Definition of Done)")
     sub_watch.add_argument("--max-retries", type=int, default=3, help="自動打回重修上限 (預設 3 次)")
     sub_watch.add_argument("--baseline-lines", type=int, default=0, help="派發前 JSONL 日誌基準行數")
+    sub_watch.add_argument("--baseline-commit", default="", help="派發前 Git HEAD 基準 Commit SHA")
     sub_watch.add_argument("--batch-id", default=None, help="多任務併發批次 ID")
     sub_watch.add_argument("--batch-total", type=int, default=None, help="該批次總任務數")
     sub_watch.add_argument("--no-review", action="store_true", help="略過品管自動驗收")
@@ -3424,6 +3532,8 @@ def main():
             }
             if getattr(args, "task_title", None):
                 disp_kwargs["task_title"] = args.task_title
+            if getattr(args, "cwd", None):
+                disp_kwargs["cwd"] = args.cwd
             res = dispatch_task(**disp_kwargs)
         else:
             print("❌ dispatch 必須提供 --agent 或 --cwd", file=sys.stderr)
@@ -3491,6 +3601,8 @@ def main():
             "batch_total": args.batch_total,
             "auto_review": not args.no_review,
         }
+        if getattr(args, "baseline_commit", ""):
+            watch_call_kwargs["baseline_commit"] = args.baseline_commit
         if getattr(args, "task_title", None):
             watch_call_kwargs["task_title"] = args.task_title
         res = watch_agent(**watch_call_kwargs)

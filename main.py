@@ -3148,17 +3148,20 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
 
             use_spawn_fallback = bool(target.get("pane_closed") and target_cwd)
             if agent_target and not use_spawn_fallback:
+                followup_cmd = [
+                    sys.executable,
+                    "scripts/herdr_coordinator.py",
+                    "dispatch",
+                    "--agent",
+                    agent_target,
+                    "--prompt",
+                    answer_text,
+                    "--force",
+                ]
+                if target_cwd:
+                    followup_cmd.extend(["--cwd", target_cwd])
                 proc = subprocess.run(
-                    [
-                        sys.executable,
-                        "scripts/herdr_coordinator.py",
-                        "dispatch",
-                        "--agent",
-                        agent_target,
-                        "--prompt",
-                        answer_text,
-                        "--force",
-                    ],
+                    followup_cmd,
                     cwd=str(settings.BASE_DIR),
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
