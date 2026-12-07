@@ -29,6 +29,7 @@ import sys
 import os
 import json
 import argparse
+from datetime import datetime
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -75,6 +76,28 @@ class IOSNotifier:
             print(f"[IOSNotify] ❌ 推播連線失敗: {e}", file=sys.stderr)
             return False
 
+    @staticmethod
+    def _current_local_time() -> datetime:
+        """取得目前本地時間（支援環境變數 IOS_NOTIFY_MOCK_TIME 覆寫方便測試，格式 HH:MM 或 ISO 8601）"""
+        mock_val = os.getenv("IOS_NOTIFY_MOCK_TIME", "").strip()
+        if mock_val:
+            try:
+                if len(mock_val) <= 5 and ":" in mock_val:
+                    parts = mock_val.split(":")
+                    hour = int(parts[0])
+                    minute = int(parts[1])
+                    return datetime.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+                return datetime.fromisoformat(mock_val)
+            except ValueError:
+                pass
+        return datetime.now()
+
+    @classmethod
+    def is_quiet_hours(cls, now: Optional[datetime] = None) -> bool:
+        """判斷是否處於夜間勿擾降級時段 00:00–08:00（含 00:00，不含 08:00）"""
+        current = now or cls._current_local_time()
+        return 0 <= current.hour < 8
+
     def send_critical(
         self,
         title: str,
@@ -83,11 +106,12 @@ class IOSNotifier:
         volume: float = 0.0,
         device: Optional[str] = None,
         tag: Optional[str] = None,
+        force_critical: bool = False,
         **kwargs
     ) -> bool:
         """
         發送 iOS Critical Alert (重要置頂通知)：
-        - 永遠霸佔鎖定畫面最頂端
+        - 永遠霸佔鎖定畫面最頂端（00:00–08:00 夜間預設自動降級為一般標準推播，除非 force_critical=True）
         - 可設 volume: 0.0 達到完全靜音置頂
         - 點擊直達特定 URL 或 App 原生 Deep Link
         - 支援 tag 標籤，日後可透過 clear(tag) 遠端撤回消除
@@ -99,13 +123,22 @@ class IOSNotifier:
             device = kwargs["target_device"]
 
         device = device or self.default_device
+        downgrade_to_standard = self.is_quiet_hours() and not force_critical
+
+        if downgrade_to_standard:
+            sound_payload: Dict[str, Any] = {
+                "name": "default"
+            }
+        else:
+            sound_payload = {
+                "name": "default",
+                "critical": 1,
+                "volume": float(volume)
+            }
+
         nested_data: Dict[str, Any] = {
             "push": {
-                "sound": {
-                    "name": "default",
-                    "critical": 1,
-                    "volume": float(volume)
-                }
+                "sound": sound_payload
             }
         }
         if url:
@@ -119,7 +152,6 @@ class IOSNotifier:
             "data": nested_data
         }
         return self._call_ha_notify(device, payload)
-
     def send_live(
         self,
         tag: str,
@@ -242,9 +274,26 @@ class IOSNotifier:
 # 全域實例便於快捷呼叫
 _client = IOSNotifier()
 
-def send_critical_alert(*args, **kwargs) -> bool:
-    return _client.send_critical(*args, **kwargs)
-
+def send_critical_alert(
+    title: str,
+    message: str,
+    url: Optional[str] = None,
+    volume: float = 0.0,
+    device: Optional[str] = None,
+    tag: Optional[str] = None,
+    force_critical: bool = False,
+    **kwargs
+) -> bool:
+    return _client.send_critical(
+        title=title,
+        message=message,
+        url=url,
+        volume=volume,
+        device=device,
+        tag=tag,
+        force_critical=force_critical,
+        **kwargs
+    )
 def send_live_activity(*args, **kwargs) -> bool:
     return _client.send_live(*args, **kwargs)
 
@@ -271,7 +320,7 @@ def main():
     crit_parser.add_argument("--volume", type=float, default=0.0, help="警報音量 0.0~1.0 (預設 0.0 完全靜音)")
     crit_parser.add_argument("--device", help="目標設備名稱")
     crit_parser.add_argument("--tag", help="唯一識別標籤 ID (用於後續遠端銷掉撤回通知)")
-
+    crit_parser.add_argument("--force-critical", action="store_true", help="強制於夜間 00:00–08:00 突破降級限制發送 Critical Alert")
     # 2. live
     live_parser = subparsers.add_parser("live", help="發送或更新即時動態 (靈動島/進度條/倒數碼表)")
     live_parser.add_argument("--tag", required=True, help="唯一識別標籤 ID (必填)")
@@ -307,7 +356,8 @@ def main():
             url=args.url,
             volume=args.volume,
             device=args.device,
-            tag=args.tag
+            tag=args.tag,
+            force_critical=args.force_critical
         )
         sys.exit(0 if ok else 1)
     elif args.command == "live":

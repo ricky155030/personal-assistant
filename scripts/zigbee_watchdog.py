@@ -83,8 +83,14 @@ def notify_alert(title: str, message: str, critical: bool = False) -> None:
 
     if critical:
         try:
-            from scripts.ios_notify import IOSNotifier
-            IOSNotifier().send_critical(title=title, message=message, volume=0.0, tag="zigbee_watchdog")
+            from scripts.ios_notify import send_critical_alert
+            send_critical_alert(
+                title=title,
+                message=message,
+                volume=0.0,
+                tag="zigbee_watchdog",
+                force_critical=True,
+            )
         except Exception as e:
             print(f"[ZigbeeWatchdog] iOS 通知失敗: {e}", file=sys.stderr)
 

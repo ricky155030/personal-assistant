@@ -239,7 +239,8 @@ class HASmartPatrol:
                 send_critical_alert(
                     title="🔥 離子夾已自動斷電",
                     message="巡檢偵測到出門無人但離子夾仍開著，系統已自動執行安全斷電！",
-                    volume=0.0
+                    volume=0.0,
+                    force_critical=True,
                 )
             except Exception as e:
                 pass
