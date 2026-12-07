@@ -379,26 +379,37 @@ def cmd_run_once(args):
     perform_check(monitor, state)
 
 
+from common.background_task import BaseBackgroundTask, TaskCategory
+
+
+class MomoStockMonitorTask(BaseBackgroundTask):
+    category = TaskCategory.MONITOR
+
+    def __init__(self, interval_sec: int = 120):
+        super().__init__(
+            name="MOMO 補貨監控守護者",
+            category=TaskCategory.MONITOR,
+            interval_sec=max(15, int(interval_sec)),
+            mirror_stdout=True,
+        )
+        self.state: Dict[str, Any] = {}
+        self.monitor: Optional[MomoStockMonitor] = None
+
+    def setup(self) -> None:
+        self.state = load_state()
+        self.monitor = MomoStockMonitor()
+        self.log_info(f"啟動 MOMO 補貨監控守護者 (每 {int(self.interval_sec)} 秒巡檢一次)", stage="init")
+
+    def run_cycle(self) -> None:
+        assert self.monitor is not None
+        perform_check(self.monitor, self.state)
+        self.log_info("完成本輪 MOMO 庫存巡檢", stage="patrol")
+
+
 def cmd_watch(args):
     interval = getattr(args, "interval", 120)
-    print(f"🚀 啟動 MOMO 補貨監控守護者 (每 {interval} 秒巡檢一次)...")
-    state = load_state()
-    monitor = MomoStockMonitor()
-
-    while RUNNING:
-        try:
-            perform_check(monitor, state)
-        except Exception as e:
-            print(f"[MOMOMonitor] ❌ 巡檢迴圈未捕獲異常: {e}", file=sys.stderr)
-
-        # 隨機抖動休息，避免固定頻率特徵
-        jitter = time.time() % 5
-        sleep_time = interval + jitter
-        print(f"⏳ 休息 {int(sleep_time)} 秒後進行下一次檢查...")
-        for _ in range(int(sleep_time)):
-            if not RUNNING:
-                break
-            time.sleep(1)
+    task = MomoStockMonitorTask(interval_sec=interval)
+    return task.run_forever(interval_provider=lambda: task.interval_sec + (time.time() % 5))
 
 
 def main():
@@ -420,7 +431,7 @@ def main():
     elif args.command == "run-once":
         cmd_run_once(args)
     elif args.command == "watch":
-        cmd_watch(args)
+        raise SystemExit(cmd_watch(args))
     else:
         cmd_status(args)
 

@@ -91,6 +91,65 @@ def test_tracked_tasks_and_log_endpoints(tmp_path):
         assert bad_resp.status_code == 404
 
 
+
+def test_jsonl_log_parsing_and_kill_endpoint(tmp_path):
+    tasks_file = tmp_path / "background_tasks.json"
+    logs_dir = tmp_path / "task_logs"
+    logs_dir.mkdir(parents=True)
+    tasks_file.write_text(
+        json.dumps([
+            {
+                "task_id": "task_jsonl_1",
+                "pid": 999993,
+                "name": "Zigbee 橋接器守護巡檢",
+                "script": "scripts/zigbee_watchdog.py",
+                "status": "RUNNING",
+                "category": "daemon",
+                "progress": 42.5,
+                "last_stage": "patrol:healthy",
+                "last_heartbeat_at": "2026-12-08 06:30:00",
+                "started_at": "2026-12-08 06:00:00",
+                "ttl_minutes": 0,
+            }
+        ]),
+        encoding="utf-8",
+    )
+    (logs_dir / "task_jsonl_1.log").write_text(
+        '{"ts":"2026-12-08 06:30:00","level":"INFO","stage":"patrol:healthy","msg":"ok","progress":42.5}\n'
+        "plain legacy line\n",
+        encoding="utf-8",
+    )
+
+    client = TestClient(main.app)
+    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
+         patch.object(tm, "TASK_LOGS_DIR", logs_dir), \
+         patch("main.settings.API_KEY", ""), \
+         patch("task_manager.is_pid_alive", return_value=True), \
+         patch.object(tm.task_manager, "_terminate_process", return_value=True):
+        resp = client.get("/api/tasks/tracked")
+        assert resp.status_code == 200
+        running = resp.json()["running"]
+        assert len(running) == 1
+        assert running[0]["category"] == "daemon"
+        assert running[0]["progress"] == 42.5
+        assert running[0]["last_stage"] == "patrol:healthy"
+
+        log_resp = client.get("/api/tasks/task_jsonl_1/log?tail=50")
+        assert log_resp.status_code == 200
+        log_data = log_resp.json()
+        assert log_data["is_jsonl"] is True
+        assert len(log_data["entries"]) == 2
+        assert log_data["entries"][0]["stage"] == "patrol:healthy"
+        assert log_data["entries"][1]["is_json"] is False
+        assert log_data["entries"][1]["raw"] == "plain legacy line"
+
+        kill_resp = client.post("/api/tasks/task_jsonl_1/kill")
+        assert kill_resp.status_code == 200
+        assert kill_resp.json()["success"] is True
+
+        bad_kill = client.post("/api/tasks/..%2Fetc/kill")
+        assert bad_kill.status_code in (400, 404)
+
 def test_infer_history_source_recognizes_both_task_prefixes():
     assert main._infer_history_source("", ["task_report (task:123)"]) == "background_report"
     assert main._infer_history_source("", ["task_manager (task_123)", "status=成功完成"]) == "background_report"

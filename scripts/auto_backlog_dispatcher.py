@@ -869,6 +869,37 @@ def run_auto_dispatch_cycle(
     }
 
 
+from common.background_task import BaseBackgroundTask, TaskCategory
+
+
+class AutoBacklogDispatcherTask(BaseBackgroundTask):
+    category = TaskCategory.MONITOR
+
+    def __init__(self, interval_sec: int = 300, db_path: Optional[str] = None):
+        super().__init__(
+            name="auto-backlog-dispatch",
+            category=TaskCategory.MONITOR,
+            interval_sec=max(15, int(interval_sec or 300)),
+            mirror_stdout=True,
+        )
+        self.db_path = db_path
+
+    def setup(self) -> None:
+        self.log_info(f"啟動零 Token 自動派工背景巡檢（間隔 {int(self.interval_sec)}s）", stage="init")
+
+    def run_cycle(self) -> Dict[str, Any]:
+        res = run_auto_dispatch_cycle(db_path=self.db_path)
+        if res.get("triggered"):
+            item = res.get("item") or {}
+            self.log_info(
+                f"已自動派工 [{item.get('project')}] {item.get('title')} -> {res.get('agent')} (reason={res.get('reason')})",
+                stage="dispatched",
+            )
+        else:
+            self.log_info(f"略過 ({res.get('reason')})", stage=f"idle:{res.get('reason', 'skip')}")
+        return res
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="零 Token 背景自動派工排程器")
     parser.add_argument("--once", action="store_true", help="執行單次檢查後立即退出")
@@ -881,40 +912,8 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    stop_flag = False
-
-    def _handle_sig(signum, frame):
-        nonlocal stop_flag
-        stop_flag = True
-        print(f"\n[AutoBacklogDispatcher] 收到訊號 {signum}，準備結束背景排程。", flush=True)
-
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-
-    interval_sec = max(15, int(args.interval or 300))
-    print(f"[AutoBacklogDispatcher] 🚀 啟動零 Token 自動派工背景巡檢（間隔 {interval_sec}s）...", flush=True)
-
-    while not stop_flag:
-        try:
-            res = run_auto_dispatch_cycle(db_path=args.db)
-            stamp = datetime.now().strftime("%H:%M:%S")
-            if res.get("triggered"):
-                item = res.get("item") or {}
-                print(
-                    f"[{stamp}] ✅ 已自動派工 [{item.get('project')}] {item.get('title')} -> {res.get('agent')} (reason={res.get('reason')})",
-                    flush=True,
-                )
-            else:
-                print(f"[{stamp}] ⏸️ 略過 ({res.get('reason')})", flush=True)
-        except Exception as ex:
-            print(f"[AutoBacklogDispatcher] ⚠️ 巡檢迴圈異常: {ex}", file=sys.stderr, flush=True)
-
-        for _ in range(interval_sec):
-            if stop_flag:
-                break
-            time.sleep(1)
-
-    return 0
+    task = AutoBacklogDispatcherTask(interval_sec=args.interval, db_path=args.db)
+    return task.run_forever()
 
 
 if __name__ == "__main__":

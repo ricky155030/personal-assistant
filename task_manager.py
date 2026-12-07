@@ -41,6 +41,7 @@ from common.venv_guard import ensure_venv
 ensure_venv()
 
 from config import settings
+from common.background_task import format_jsonl_entry, infer_task_category
 
 TASKS_JSON_PATH = settings.DATA_DIR / "background_tasks.json"
 TASK_LOGS_DIR = settings.DATA_DIR / "task_logs"
@@ -52,8 +53,60 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
 
 
+def _parse_log_line(raw_line: str) -> Dict[str, Any]:
+    """解析單行 JSONL 或舊版純文字日誌為統一結構字典（含 raw 欄位向下相容）"""
+    clean = _strip_ansi(raw_line).rstrip("\r\n")
+    stripped = clean.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict) and ("msg" in obj or "level" in obj):
+                ts = str(obj.get("ts") or "")
+                level = str(obj.get("level") or "INFO").upper()
+                stage = str(obj.get("stage") or "")
+                msg = str(obj.get("msg") or "")
+                progress = obj.get("progress")
+                if progress is not None:
+                    try:
+                        progress = round(max(0.0, min(100.0, float(progress))), 1)
+                    except (TypeError, ValueError):
+                        progress = None
+                return {
+                    "ts": ts,
+                    "level": level,
+                    "stage": stage,
+                    "msg": msg,
+                    "progress": progress,
+                    "heartbeat": bool(obj.get("heartbeat") or level == "HEARTBEAT"),
+                    "is_json": True,
+                    "raw": clean,
+                }
+        except Exception:
+            pass
+
+    low = stripped.lower()
+    inferred_level = "INFO"
+    if any(k in low for k in ("traceback", "error", "failed", "exception", "fatal", "critical")) or "❌" in stripped or "🚨" in stripped:
+        inferred_level = "ERROR"
+    elif "warn" in low or "⚠️" in stripped:
+        inferred_level = "WARN"
+    elif "💓" in stripped or "heartbeat" in low:
+        inferred_level = "HEARTBEAT"
+
+    return {
+        "ts": "",
+        "level": inferred_level,
+        "stage": "",
+        "msg": clean,
+        "progress": None,
+        "heartbeat": inferred_level == "HEARTBEAT",
+        "is_json": False,
+        "raw": clean,
+    }
+
+
 def _extract_clean_log_tail(log_path: Path, max_lines: int = 20, max_chars: int = 1200) -> str:
-    """讀取任務日誌尾端，清除 ANSI 控制碼與空白雜訊"""
+    """讀取任務日誌尾端，清除 ANSI 控制碼與空白雜訊（支援 JSONL 與純文字）"""
     if not log_path.exists():
         return ""
     try:
@@ -63,14 +116,18 @@ def _extract_clean_log_tail(log_path: Path, max_lines: int = 20, max_chars: int 
     cleaned_lines = []
     for line in _strip_ansi(raw).splitlines():
         s = line.rstrip()
-        if s.strip():
+        if not s.strip():
+            continue
+        parsed = _parse_log_line(s)
+        if parsed["is_json"] and parsed["msg"]:
+            prefix = f"[{parsed['level']}] " if parsed["level"] not in ("INFO", "HEARTBEAT") else ""
+            cleaned_lines.append(f"{prefix}{parsed['msg']}")
+        else:
             cleaned_lines.append(s)
     tail = "\n".join(cleaned_lines[-max_lines:])
     if len(tail) > max_chars:
         tail = "...\n" + tail[-max_chars:]
     return tail
-
-
 def _format_duration(seconds: float) -> str:
     secs = max(0, int(round(seconds)))
     mins, rem = divmod(secs, 60)
@@ -327,7 +384,7 @@ def _run_lifecycle_hook(
     })
     try:
         with open(log_path, "a", encoding="utf-8") as log_fp:
-            log_fp.write(f"\n=== 觸發生命週期鉤子: {hook_cmd} ===\n")
+            log_fp.write(format_jsonl_entry(f"觸發生命週期鉤子: {hook_cmd}", level="INFO", stage="hook") + "\n")
             log_fp.flush()
             subprocess.run(hook_cmd, shell=True, cwd=cwd, env=env, stdout=log_fp, stderr=subprocess.STDOUT, timeout=300)
     except Exception as e:
@@ -348,23 +405,30 @@ def _run_wrapped_task(
     on_success_cmd: Optional[str] = None,
     on_fail_cmd: Optional[str] = None,
 ) -> int:
-    """通用背景任務監督包裹器：執行 -> 寫入日誌 -> 通知 -> 記憶同步 -> Hook"""
+    """通用背景任務監督包裹器：執行 -> 寫入單行 JSONL 日誌 -> 通知 -> 記憶同步 -> Hook"""
     log_path = Path(log_file)
     if not log_path.is_absolute():
         log_path = settings.BASE_DIR / log_path
     log_path.parent.mkdir(parents=True, exist_ok=True)
     work_dir = cwd or str(settings.BASE_DIR)
 
+    child_env = os.environ.copy()
+    child_env["ASSISTANT_TASK_ID"] = task_id
+    child_env["ASSISTANT_TASK_LOG"] = str(log_path)
+
     start_ts = time.time()
     returncode: Optional[int] = None
     timed_out = False
 
     with open(log_path, "a", encoding="utf-8") as log_fp:
+        log_fp.write(format_jsonl_entry(f"包裹執行器啟動: {name}", level="INFO", stage="wrapper_start", progress=0.0) + "\n")
+        log_fp.flush()
         if cmd:
             proc = subprocess.Popen(
                 cmd,
                 shell=True,
                 cwd=work_dir,
+                env=child_env,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
             )
@@ -373,11 +437,12 @@ def _run_wrapped_task(
             proc = subprocess.Popen(
                 [sys.executable, "-u", script, *s_args],
                 cwd=work_dir,
+                env=child_env,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
             )
         else:
-            log_fp.write("[TaskManager] ❌ 未提供 cmd 或 script。\n")
+            log_fp.write(format_jsonl_entry("未提供 cmd 或 script。", level="ERROR", stage="wrapper_error") + "\n")
             return 2
 
         try:
@@ -391,10 +456,24 @@ def _run_wrapped_task(
             except subprocess.TimeoutExpired:
                 proc.kill()
             returncode = proc.returncode if proc.returncode is not None else 124
-            log_fp.write(f"\n=== 任務超過 TTL ({ttl_minutes} 分鐘)，已終止 ===\n")
+            log_fp.write(
+                format_jsonl_entry(
+                    f"任務超過 TTL ({ttl_minutes} 分鐘)，已強制終止",
+                    level="WARN",
+                    stage="ttl_expired",
+                ) + "\n"
+            )
 
         elapsed = time.time() - start_ts
-        log_fp.write(f"\n=== 任務結束 (Exit={returncode}, 耗時={_format_duration(elapsed)}) ===\n")
+        end_level = "INFO" if (not timed_out and returncode == 0) else "ERROR"
+        log_fp.write(
+            format_jsonl_entry(
+                f"任務結束 (Exit={returncode}, 耗時={_format_duration(elapsed)})",
+                level=end_level,
+                stage="wrapper_end",
+                progress=100.0 if (not timed_out and returncode == 0) else None,
+            ) + "\n"
+        )
         log_fp.flush()
 
     elapsed = time.time() - start_ts
@@ -427,7 +506,6 @@ def _run_wrapped_task(
         _run_lifecycle_hook(on_fail_cmd, work_dir, task_id, name, returncode, log_path)
 
     return returncode if returncode is not None else 1
-
 def is_pid_alive(pid: int) -> bool:
     """檢查指定 PID 是否仍在運行中 (跨平台支援 macOS / Linux / Windows)"""
     if pid <= 0:
@@ -561,18 +639,26 @@ class TaskManager:
         extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         log_fp = open(log_file_path, "a", encoding="utf-8")
-        log_fp.write(f"=== 任務啟動: {name} (ID: {task_id}) ===\n")
-        log_fp.write(f"時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        log_fp.write(f"目標: {target_label}\n")
-        log_fp.write(f"TTL 壽命限制: {ttl_minutes} 分鐘\n")
-        log_fp.write("=" * 40 + "\n\n")
+        log_fp.write(
+            format_jsonl_entry(
+                f"任務啟動: {name} (ID: {task_id}, 目標: {target_label}, TTL: {ttl_minutes}m)",
+                level="INFO",
+                stage="spawn",
+                progress=0.0,
+            ) + "\n"
+        )
         log_fp.flush()
+
+        child_env = os.environ.copy()
+        child_env["ASSISTANT_TASK_ID"] = task_id
+        child_env["ASSISTANT_TASK_LOG"] = str(log_file_path)
 
         popen_kwargs: Dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": log_fp,
             "stderr": subprocess.STDOUT,
             "cwd": cwd or str(settings.BASE_DIR),
+            "env": child_env,
         }
         if sys.platform == "win32":
             creationflags = 0
@@ -588,6 +674,7 @@ class TaskManager:
         log_fp.close()
 
         rel_log = str(log_file_path.relative_to(settings.BASE_DIR) if log_file_path.is_relative_to(settings.BASE_DIR) else log_file_path)
+        inferred_cat = infer_task_category(name=name, script=target_label, ttl_minutes=ttl_minutes).value
         record = {
             "task_id": task_id,
             "pid": proc.pid,
@@ -597,6 +684,7 @@ class TaskManager:
             "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "ttl_minutes": ttl_minutes,
             "status": "RUNNING",
+            "category": inferred_cat,
         }
         if extra_fields:
             record.update(extra_fields)
@@ -604,7 +692,6 @@ class TaskManager:
         try:
             tasks = self._load_tasks()
         except TaskStoreError:
-            # 損壞時先備份再重建，避免靜默遺失既有狀態
             if TASKS_JSON_PATH.exists():
                 backup = TASKS_JSON_PATH.with_suffix(f".corrupt.{int(time.time())}.json")
                 try:
@@ -657,6 +744,7 @@ class TaskManager:
             "started_at": started_at,
             "ttl_minutes": ttl_minutes,
             "status": "RUNNING",
+            "category": infer_task_category(name=name, script=script, ttl_minutes=ttl_minutes).value,
         }
         if auto_restart:
             record["auto_restart"] = True
@@ -665,7 +753,6 @@ class TaskManager:
         tasks.append(record)
         self._save_tasks(tasks)
         return {"success": True, "task_id": task_id, "pid": pid}
-
     def spawn(
         self,
         name: str,
@@ -889,7 +976,7 @@ class TaskManager:
             log_path = settings.BASE_DIR / matched.get("log_file", "")
             if log_path.exists():
                 with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(f"\n=== 任務已被手動終止 (時間: {matched['finished_at']}) ===\n")
+                    f.write(format_jsonl_entry(f"任務已被手動終止 (時間: {matched['finished_at']})", level="WARN", stage="killed") + "\n")
         except Exception:
             pass
 
@@ -900,7 +987,6 @@ class TaskManager:
             "name": matched["name"],
             "message": f"已成功終止任務「{matched['name']}」（PID: {pid}）"
         }
-
     def kill_all(self) -> List[Dict[str, Any]]:
         """終止所有正在運行的背景任務"""
         running = self.list_tasks(include_finished=False)
@@ -1012,18 +1098,18 @@ class TaskManager:
                 "task_id": tid,
                 "name": item.get("name", tid),
                 "status": item.get("status", "FAILED"),
+                "category": item.get("category") or infer_task_category(name=item.get("name", ""), script=item.get("script", "")).value,
                 "started_at": item.get("started_at", ""),
                 "finished_at": item.get("finished_at", ""),
                 "log_file": item.get("log_file", f"data/task_logs/{tid}.log"),
                 "exit_code": item.get("exit_code"),
             }
-        merged = sorted(by_id.values(), key=lambda x: x.get("started_at", ""), reverse=True)[:max_keep]
         try:
+            merged = sorted(by_id.values(), key=lambda x: x.get("started_at", ""), reverse=True)[:max_keep]
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as e:
             print(f"[TaskManager] 寫入 failed_tasks.json 異常: {e}", file=sys.stderr)
-
     def list_failed_tasks(self, limit: int = 30) -> List[dict]:
         """回傳最近失敗/異常任務清單（不含成功任務）"""
         path = self._failed_tasks_path()
@@ -1038,7 +1124,7 @@ class TaskManager:
             return []
 
     def get_task_log(self, task_id: str, tail_lines: int = 200) -> Dict[str, Any]:
-        """安全讀取指定任務的日誌尾部與檔案中繼資訊"""
+        """安全讀取指定任務的日誌尾部與檔案中繼資訊（支援單行 JSONL 與舊純文字相容解析）"""
         safe_id = os.path.basename(task_id or "").strip()
         if not safe_id or safe_id != task_id or ".." in safe_id:
             return {"exists": False, "error": "invalid_task_id"}
@@ -1052,6 +1138,7 @@ class TaskManager:
             total_lines = len(all_lines)
             limit = max(10, min(int(tail_lines or 200), 2000))
             sliced = all_lines[-limit:]
+            entries = [_parse_log_line(line) for line in sliced if line.strip()]
             return {
                 "exists": True,
                 "task_id": safe_id,
@@ -1059,11 +1146,12 @@ class TaskManager:
                 "total_lines": total_lines,
                 "tail_lines": len(sliced),
                 "truncated": total_lines > len(sliced),
+                "is_jsonl": any(e.get("is_json") for e in entries),
+                "entries": entries,
                 "content": "\n".join(sliced),
             }
         except Exception as e:
             return {"exists": False, "error": str(e)}
-
     def _clean_old_logs(self, days: int = 30, max_file_bytes: int = 5 * 1024 * 1024):
         """清除超過 N 天的舊任務日誌，並將超過單檔上限的日誌截斷保留最新尾部"""
         try:

@@ -1,16 +1,32 @@
 import SwiftUI
 
-/// 背景任務追蹤專屬面板：以原生清單呈現進行中與近期失敗的背景任務，點擊可檢視即時日誌。
+/// 背景任務追蹤專屬面板：依任務分類（常駐守護 / 定期輪詢 / 一次性派工 / 建置 CI）分組呈現進行中與近期異常任務，支援進度階段檢視、JSONL 結構化日誌與手動終止。
 struct BackgroundTasksSheetView: View {
     @ObservedObject var coordinator: VoiceSessionCoordinator
     @Environment(\.dismiss) private var dismiss
     @State private var trackedTasks: MacMiniAPIClient.TrackedTasksResponse? = nil
     @State private var selectedTaskForLog: MacMiniAPIClient.TrackedTaskItem? = nil
+    @State private var taskPendingKill: MacMiniAPIClient.TrackedTaskItem? = nil
+    @State private var killingTaskIds: Set<String> = []
     @State private var isLoading: Bool = true
 
     private var snap: QuotaSnapshot {
         coordinator.quotaSnapshot ?? QuotaSnapshot()
     }
+
+    private struct CategoryGroupMeta {
+        let key: String
+        let title: String
+        let icon: String
+        let tint: Color
+    }
+
+    private let categoryGroups: [CategoryGroupMeta] = [
+        CategoryGroupMeta(key: "daemon", title: "常駐守護", icon: "shield.lefthalf.filled", tint: .green),
+        CategoryGroupMeta(key: "monitor", title: "定期輪詢", icon: "antenna.radiowaves.left.and.right", tint: .cyan),
+        CategoryGroupMeta(key: "worker", title: "一次性派工", icon: "cpu", tint: .indigo),
+        CategoryGroupMeta(key: "ci", title: "建置與 CI 追蹤", icon: "hammer.fill", tint: .orange),
+    ]
 
     var body: some View {
         let runningItems = trackedTasks?.running ?? []
@@ -31,9 +47,20 @@ struct BackgroundTasksSheetView: View {
                 } else {
                     List {
                         if !runningItems.isEmpty {
-                            Section("進行中 (\(activeCount))") {
-                                ForEach(runningItems) { item in
-                                    trackedTaskRow(item: item, isError: false)
+                            ForEach(categoryGroups, id: \.key) { group in
+                                let matched = runningItems.filter { $0.normalizedCategory == group.key }
+                                if !matched.isEmpty {
+                                    Section {
+                                        ForEach(matched) { item in
+                                            trackedTaskRow(item: item, isError: false, accentColor: group.tint)
+                                        }
+                                    } header: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: group.icon)
+                                                .foregroundColor(group.tint)
+                                            Text("\(group.title) (\(matched.count))")
+                                        }
+                                    }
                                 }
                             }
                         } else if !snap.activeTaskNames.isEmpty {
@@ -55,7 +82,7 @@ struct BackgroundTasksSheetView: View {
                         if !failedItems.isEmpty {
                             Section("近期失敗 / 異常（點擊查看日誌）") {
                                 ForEach(failedItems.prefix(15)) { item in
-                                    trackedTaskRow(item: item, isError: true)
+                                    trackedTaskRow(item: item, isError: true, accentColor: .red)
                                 }
                             }
                         }
@@ -90,6 +117,24 @@ struct BackgroundTasksSheetView: View {
             .task {
                 await reload()
             }
+            .confirmationDialog(
+                "確定要終止此背景任務？",
+                isPresented: Binding(
+                    get: { taskPendingKill != nil },
+                    set: { if !$0 { taskPendingKill = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: taskPendingKill
+            ) { target in
+                Button("終止「\(target.name)」", role: .destructive) {
+                    Task { await performKill(target) }
+                }
+                Button("取消", role: .cancel) {
+                    taskPendingKill = nil
+                }
+            } message: { target in
+                Text("任務 ID：\(target.task_id)\n終止後將立即結束對應背景進程。")
+            }
             .sheet(item: $selectedTaskForLog) { task in
                 TaskLogViewerSheet(task: task, coordinator: coordinator) {
                     selectedTaskForLog = nil
@@ -108,31 +153,90 @@ struct BackgroundTasksSheetView: View {
         isLoading = false
     }
 
-    private func trackedTaskRow(item: MacMiniAPIClient.TrackedTaskItem, isError: Bool) -> some View {
-        Button {
-            selectedTaskForLog = item
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: isError ? "exclamationmark.triangle.fill" : "circle.fill")
-                    .font(.system(size: isError ? 12 : 7))
-                    .foregroundColor(isError ? .red : .green)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.name)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
-                    Text("\(item.status) · \(item.started_at ?? item.task_id)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
-            }
-            .contentShape(Rectangle())
+    private func performKill(_ item: MacMiniAPIClient.TrackedTaskItem) async {
+        killingTaskIds.insert(item.task_id)
+        let ok = await coordinator.apiClient.killTrackedTask(taskId: item.task_id)
+        killingTaskIds.remove(item.task_id)
+        taskPendingKill = nil
+        if ok {
+            await reload()
         }
-        .buttonStyle(.plain)
+    }
+
+    private func trackedTaskRow(item: MacMiniAPIClient.TrackedTaskItem, isError: Bool, accentColor: Color) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                selectedTaskForLog = item
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "circle.fill")
+                        .font(.system(size: isError ? 12 : 8))
+                        .foregroundColor(isError ? .red : accentColor)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(item.name)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(.primary)
+                                .lineLimit(2)
+                            if let stage = item.last_stage, !stage.isEmpty {
+                                Text(stage)
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(accentColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(accentColor.opacity(0.15))
+                                    .cornerRadius(5)
+                            }
+                        }
+                        if let pct = item.progress, pct >= 0 {
+                            HStack(spacing: 6) {
+                                ProgressView(value: min(100.0, max(0.0, pct)), total: 100.0)
+                                    .tint(accentColor)
+                                Text("\(Int(pct.rounded()))%")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        let subTime = (item.last_heartbeat_at?.isEmpty == false ? "心跳 \(item.last_heartbeat_at!)" : nil) ?? item.started_at ?? item.task_id
+                        Text("\(item.status) · \(subTime)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !isError && item.status == "RUNNING" {
+                Button {
+                    taskPendingKill = item
+                } label: {
+                    if killingTaskIds.contains(item.task_id) {
+                        ProgressView().scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(.red.opacity(0.85))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(killingTaskIds.contains(item.task_id))
+                .accessibilityLabel("終止任務")
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !isError && item.status == "RUNNING" {
+                Button(role: .destructive) {
+                    taskPendingKill = item
+                } label: {
+                    Label("終止", systemImage: "stop.fill")
+                }
+            }
+        }
     }
 }

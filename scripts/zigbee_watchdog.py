@@ -253,6 +253,31 @@ def check_and_heal_once(state_ctx: Dict[str, Any], cfg: Optional[Dict[str, str]]
         state_ctx["alert_sent"] = True
     return "heal_failed"
 
+from common.background_task import BaseBackgroundTask, TaskCategory
+
+
+class ZigbeeWatchdogTask(BaseBackgroundTask):
+    category = TaskCategory.DAEMON
+
+    def __init__(self, interval_sec: int = 300):
+        super().__init__(
+            name="Zigbee 橋接器守護巡檢",
+            category=TaskCategory.DAEMON,
+            interval_sec=max(30, int(interval_sec)),
+            mirror_stdout=True,
+        )
+        self.state_ctx: Dict[str, Any] = {"alert_sent": False}
+
+    def setup(self) -> None:
+        self.log_info(f"啟動 Zigbee2MQTT 守護巡檢（間隔 {int(self.interval_sec)}s）", stage="init")
+
+    def run_cycle(self) -> str:
+        res = check_and_heal_once(self.state_ctx)
+        level = "WARN" if res in ("ha_unreachable", "ssh_failed", "heal_failed", "usb_missing") else "INFO"
+        self.logger.emit(f"Zigbee2MQTT 巡檢結果: {res}", level=level, stage=f"patrol:{res}")
+        self.heartbeat(stage=f"patrol:{res}", emit_log=False)
+        return res
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Zigbee2MQTT 橋接器自動巡檢與自愈守護")
@@ -260,17 +285,10 @@ def main() -> int:
     parser.add_argument("--interval", type=int, default=300, help="巡檢間隔秒數（預設 300 秒）")
     args = parser.parse_args()
 
-    state_ctx: Dict[str, Any] = {"alert_sent": False}
+    task = ZigbeeWatchdogTask(interval_sec=args.interval)
     if args.once:
-        res = check_and_heal_once(state_ctx)
-        print(f"[ZigbeeWatchdog] 單次檢查結果: {res}")
-        return 0
-
-    print(f"[ZigbeeWatchdog] 🚀 啟動 Zigbee2MQTT 守護巡檢（間隔 {args.interval}s）")
-    while True:
-        res = check_and_heal_once(state_ctx)
-        print(f"[ZigbeeWatchdog] 巡檢結果: {res}")
-        time.sleep(max(30, args.interval))
+        return task.run_once()
+    return task.run_forever()
 
 
 if __name__ == "__main__":

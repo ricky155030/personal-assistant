@@ -746,31 +746,39 @@ def cmd_run_once(args):
     print("\n✅ 單次巡檢完成！可執行 status 指令檢視最新狀態。")
 
 
+from common.background_task import BaseBackgroundTask, TaskCategory
+
+
+class CoupangTrackerTask(BaseBackgroundTask):
+    category = TaskCategory.MONITOR
+
+    def __init__(self, interval_sec: int = 360):
+        super().__init__(
+            name="酷澎雙軌價格守護神",
+            category=TaskCategory.MONITOR,
+            interval_sec=max(60, int(interval_sec or 360)),
+            mirror_stdout=True,
+        )
+        self.tracker: Optional[CoupangPriceTracker] = None
+
+    def setup(self) -> None:
+        self.tracker = CoupangPriceTracker()
+        self.log_info(f"啟動酷澎價格守護神常駐監控 (間隔基準: {int(self.interval_sec)} 秒)", stage="init")
+
+    def run_cycle(self) -> None:
+        assert self.tracker is not None
+        state = load_state()
+        perform_check(self.tracker, state)
+        self.log_info("雙軌巡檢完畢", stage="patrol")
+
+    def teardown(self) -> None:
+        self.log_info("酷澎常駐守護神已安全終止。", stage="shutdown")
+
+
 def cmd_watch(args):
     interval = args.interval or 360
-    print(f"🚀 啟動酷澎價格守護神常駐監控 (間隔基準: {interval} 秒)")
-    tracker = CoupangPriceTracker()
-
-    while RUNNING:
-        try:
-            state = load_state()
-            perform_check(tracker, state)
-        except Exception as e:
-            print(f"⚠️ 巡檢時發生非致命例外: {e}", file=sys.stderr)
-
-        if not RUNNING:
-            break
-
-        jitter = random.randint(-15, 15)
-        sleep_sec = max(60, interval + jitter)
-        print(f"⏳ 雙軌巡檢完畢，休息 {sleep_sec} 秒後進行下一次檢查...")
-        for _ in range(sleep_sec):
-            if not RUNNING:
-                break
-            time.sleep(1)
-
-    print("🏁 酷澎常駐守護神已安全終止。")
-
+    task = CoupangTrackerTask(interval_sec=interval)
+    return task.run_forever(interval_provider=lambda: max(60, int(task.interval_sec) + random.randint(-15, 15)))
 
 def main():
     parser = argparse.ArgumentParser(description="酷澎雙軌價格追蹤器 CLI")

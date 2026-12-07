@@ -2313,7 +2313,7 @@ async def receive_ios_share(
 
 @app.get("/api/tasks/tracked")
 def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
-    """回傳進行中與最近失敗/異常背景任務清單（過濾掉成功的已完成任務）"""
+    """回傳進行中與最近失敗/異常背景任務清單（過濾掉成功的已完成任務，含任務分類與進度）"""
     from task_manager import task_manager
     running = task_manager.list_tasks(include_finished=False)
     failed = task_manager.list_failed_tasks(limit=30)
@@ -2321,8 +2321,14 @@ def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
         "running": [
             {
                 "task_id": t.get("task_id", ""),
+                "pid": t.get("pid"),
                 "name": t.get("name", ""),
+                "script": t.get("script", ""),
                 "status": t.get("status", "RUNNING"),
+                "category": t.get("category", "worker"),
+                "progress": t.get("progress"),
+                "last_stage": t.get("last_stage", ""),
+                "last_heartbeat_at": t.get("last_heartbeat_at", ""),
                 "started_at": t.get("started_at", ""),
                 "finished_at": t.get("finished_at", ""),
                 "ttl_minutes": t.get("ttl_minutes", 0),
@@ -2334,13 +2340,31 @@ def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
     }
 
 
+@app.post("/api/tasks/{task_id}/kill")
+def kill_tracked_task_endpoint(
+    task_id: str,
+    _authorized: bool = Depends(verify_token),
+):
+    """手動終止指定背景任務"""
+    from task_manager import task_manager
+    safe_id = os.path.basename(task_id or "").strip()
+    if not safe_id or safe_id != task_id or ".." in safe_id:
+        raise HTTPException(status_code=400, detail="invalid_task_id")
+    res = task_manager.kill_task(safe_id)
+    if not res.get("success"):
+        err = str(res.get("error", "kill_failed"))
+        code = 404 if "找不到" in err else 400
+        raise HTTPException(status_code=code, detail=err)
+    return res
+
+
 @app.get("/api/tasks/{task_id}/log")
 def get_task_log_endpoint(
     task_id: str,
     tail: int = 200,
     _authorized: bool = Depends(verify_token),
 ):
-    """安全讀取指定背景任務的日誌尾部內容"""
+    """安全讀取指定背景任務的日誌尾部內容（支援 JSONL 結構化條目與舊純文字）"""
     from task_manager import task_manager
     res = task_manager.get_task_log(task_id, tail_lines=tail)
     if not res.get("exists"):
@@ -2348,7 +2372,6 @@ def get_task_log_endpoint(
         code = 400 if err == "invalid_task_id" else 404
         raise HTTPException(status_code=code, detail=err)
     return res
-
 
 @app.get("/api/status")
 @app.get("/api/usage")

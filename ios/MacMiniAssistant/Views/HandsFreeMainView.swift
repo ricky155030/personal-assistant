@@ -4684,10 +4684,34 @@ struct TaskLogViewerSheet: View {
     @State private var isLoading = true
     @State private var errorsOnly = false
     @State private var wrapLines = true
+    @State private var showRawMode = false
     @State private var tailCount = 200
     @State private var selectableTextItem: SelectableTextItem? = nil
 
+    private var structuredEntries: [MacMiniAPIClient.TaskLogEntry] {
+        let all = logResp?.entries ?? []
+        if !errorsOnly { return all }
+        return all.filter { entry in
+            let lvl = entry.level.uppercased()
+            if lvl == "ERROR" || lvl == "WARN" || lvl == "WARNING" { return true }
+            let low = entry.msg.lowercased()
+            return low.contains("error") || low.contains("fail") || low.contains("exception")
+                || low.contains("traceback") || entry.msg.contains("❌") || entry.msg.contains("⚠️") || entry.msg.contains("🚨")
+        }
+    }
+
     private var displayedLines: [String] {
+        if !structuredEntries.isEmpty && !showRawMode {
+            return structuredEntries.map { entry in
+                var parts: [String] = []
+                if !entry.ts.isEmpty { parts.append("[\(entry.ts)]") }
+                parts.append("[\(entry.level)]")
+                if !entry.stage.isEmpty { parts.append("(\(entry.stage))") }
+                if let pct = entry.progress { parts.append("\(Int(pct.rounded()))%") }
+                parts.append(entry.msg)
+                return parts.joined(separator: " ")
+            }
+        }
         let all = (logResp?.content ?? "").components(separatedBy: "\n")
         if !errorsOnly { return all }
         return all.filter { line in
@@ -4698,18 +4722,26 @@ struct TaskLogViewerSheet: View {
         }
     }
 
-    private func lineColor(_ line: String) -> Color {
-        let low = line.lowercased()
-        if low.contains("error") || low.contains("fail") || low.contains("traceback") || line.contains("❌") || line.contains("🚨") {
+    private func levelTint(_ level: String, fallbackText: String = "") -> Color {
+        let up = level.uppercased()
+        if up == "ERROR" { return Color(red: 1.0, green: 0.45, blue: 0.45) }
+        if up == "WARN" || up == "WARNING" { return .orange }
+        if up == "HEARTBEAT" { return .cyan.opacity(0.85) }
+        let low = fallbackText.lowercased()
+        if low.contains("error") || low.contains("fail") || low.contains("traceback") || fallbackText.contains("❌") || fallbackText.contains("🚨") {
             return Color(red: 1.0, green: 0.45, blue: 0.45)
         }
-        if low.contains("warn") || line.contains("⚠️") {
+        if low.contains("warn") || fallbackText.contains("⚠️") {
             return .orange
         }
-        if line.contains("✅") || low.contains("success") || low.contains("healthy") {
+        if fallbackText.contains("✅") || low.contains("success") || low.contains("healthy") {
             return Color(red: 0.45, green: 0.90, blue: 0.55)
         }
-        return Color(white: 0.86)
+        return Color(white: 0.88)
+    }
+
+    private func lineColor(_ line: String) -> Color {
+        levelTint("", fallbackText: line)
     }
 
     var body: some View {
@@ -4737,8 +4769,21 @@ struct TaskLogViewerSheet: View {
                         Text("ID: \(task.task_id)  ·  開始: \(task.started_at ?? "-")")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
+                        if let stage = task.last_stage, !stage.isEmpty {
+                            HStack(spacing: 8) {
+                                Text("階段：\(stage)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.cyan)
+                                if let pct = task.progress, pct >= 0 {
+                                    Text("進度：\(Int(pct.rounded()))%")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.green)
+                                }
+                            }
+                        }
                         if let resp = logResp {
-                            Text("共 \(resp.total_lines) 行 · 顯示最後 \(resp.tail_lines) 行 · \(ByteCountFormatter.string(fromByteCount: Int64(resp.file_size_bytes), countStyle: .file))")
+                            let fmtTag = (resp.is_jsonl == true) ? " · JSONL" : ""
+                            Text("共 \(resp.total_lines) 行 · 顯示最後 \(resp.tail_lines) 行 · \(ByteCountFormatter.string(fromByteCount: Int64(resp.file_size_bytes), countStyle: .file))\(fmtTag)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -4747,38 +4792,45 @@ struct TaskLogViewerSheet: View {
                     .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.06)))
 
                     // 控制列
-                    HStack(spacing: 10) {
-                        Toggle("只看異常", isOn: $errorsOnly)
-                            .toggleStyle(.button)
-                            .font(.caption)
-                            .tint(.orange)
-                        Toggle("自動換行", isOn: $wrapLines)
-                            .toggleStyle(.button)
-                            .font(.caption)
-                            .tint(.cyan)
-                        Button {
-                            selectableTextItem = SelectableTextItem(
-                                title: task.name,
-                                text: displayedLines.joined(separator: "\n")
-                            )
-                        } label: {
-                            Label("選取文字", systemImage: "selection.pin.in.out")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.cyan)
-                        }
-                        .disabled(displayedLines.isEmpty)
-                        Spacer()
-                        if logResp?.truncated == true && tailCount < 600 {
-                            Button("載入更多") {
-                                tailCount = 600
-                                Task {
-                                    isLoading = true
-                                    logResp = await coordinator.apiClient.fetchTaskLog(taskId: task.task_id, tail: tailCount)
-                                    isLoading = false
-                                }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Toggle("只看異常", isOn: $errorsOnly)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                                .tint(.orange)
+                            Toggle("自動換行", isOn: $wrapLines)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                                .tint(.cyan)
+                            if !(logResp?.entries ?? []).isEmpty {
+                                Toggle("原始文本", isOn: $showRawMode)
+                                    .toggleStyle(.button)
+                                    .font(.caption)
+                                    .tint(.purple)
                             }
-                            .font(.caption.bold())
-                            .foregroundColor(.cyan)
+                            Button {
+                                selectableTextItem = SelectableTextItem(
+                                    title: task.name,
+                                    text: displayedLines.joined(separator: "\n")
+                                )
+                            } label: {
+                                Label("選取文字", systemImage: "selection.pin.in.out")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.cyan)
+                            }
+                            .disabled(displayedLines.isEmpty)
+                            if logResp?.truncated == true && tailCount < 600 {
+                                Button("載入更多") {
+                                    tailCount = 600
+                                    Task {
+                                        isLoading = true
+                                        logResp = await coordinator.apiClient.fetchTaskLog(taskId: task.task_id, tail: tailCount)
+                                        isLoading = false
+                                    }
+                                }
+                                .font(.caption.bold())
+                                .foregroundColor(.cyan)
+                            }
                         }
                     }
 
@@ -4793,6 +4845,49 @@ struct TaskLogViewerSheet: View {
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                         Spacer()
+                    } else if !structuredEntries.isEmpty && !showRawMode {
+                        ScrollView(wrapLines ? .vertical : [.vertical, .horizontal]) {
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(structuredEntries.enumerated()), id: \.offset) { _, entry in
+                                    let tint = levelTint(entry.level, fallbackText: entry.msg)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            if !entry.ts.isEmpty {
+                                                Text(entry.ts)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundColor(.secondary)
+                                            }
+                                            Text(entry.level)
+                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                .foregroundColor(tint)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(tint.opacity(0.16))
+                                                .cornerRadius(4)
+                                            if !entry.stage.isEmpty {
+                                                Text(entry.stage)
+                                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                                    .foregroundColor(.cyan)
+                                            }
+                                            if let pct = entry.progress {
+                                                Text("\(Int(pct.rounded()))%")
+                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                    .foregroundColor(.green)
+                                            }
+                                        }
+                                        Text(entry.msg.isEmpty ? (entry.raw ?? "") : entry.msg)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(tint)
+                                            .fixedSize(horizontal: !wrapLines, vertical: true)
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.45)))
                     } else {
                         ScrollView(wrapLines ? .vertical : [.vertical, .horizontal]) {
                             LazyVStack(alignment: .leading, spacing: 4) {

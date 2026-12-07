@@ -1033,6 +1033,141 @@ def cmd_scan(group_input: str, criteria: Optional[str], max_posts: int, notify: 
     return 0
 
 
+from common.background_task import BaseBackgroundTask, TaskCategory
+
+
+class FBGroupMonitorTask(BaseBackgroundTask):
+    category = TaskCategory.MONITOR
+
+    def __init__(
+        self,
+        group_input: str,
+        criteria: str,
+        interval_sec: int = 60,
+        max_posts: int = 8,
+        alias_name: Optional[str] = None,
+    ):
+        self.group_key, self.chrono_url = resolve_group_url(group_input, alias_name=alias_name)
+        super().__init__(
+            name=f"FB社團監控: {self.group_key}",
+            category=TaskCategory.MONITOR,
+            interval_sec=max(10, int(interval_sec or 60)),
+            mirror_stdout=True,
+        )
+        self.criteria = criteria
+        self.max_posts = max_posts
+        self.login_alert_sent = False
+        self.cycle = 0
+        self.store: Dict[str, Any] = {}
+        self.group_store: Dict[str, Any] = {}
+        self.group_title: str = self.group_key
+
+    def setup(self) -> None:
+        self.log_info(
+            f"啟動 FB 社團智慧監控 (社團={self.group_key}, 間隔={int(self.interval_sec)}s)",
+            stage="init",
+        )
+        self.store = load_seen_store()
+        self.group_store = self.store.setdefault(self.group_key, {"seen_ids": [], "seen_hashes": []})
+        self.group_title = self.group_store.get("group_title") or self.group_key
+
+        is_first_baseline = self.group_key not in self.store or not self.store[self.group_key].get("seen_hashes")
+        if is_first_baseline:
+            self.log_info("首次啟動：執行首輪社團掃描以建立基準線...", stage="baseline")
+            init_data = fetch_group_posts(self.group_key, self.chrono_url, max_posts=self.max_posts)
+            if init_data.get("posts"):
+                b_posts = init_data["posts"]
+                mark_posts_seen(self.group_store, b_posts, is_baseline=True)
+                save_seen_store(self.store)
+                self.group_title = init_data.get("title") or self.group_title
+                self.log_info(f"已將 {len(b_posts)} 篇既有貼文寫入基準線快取。", stage="baseline")
+
+    def run_cycle(self) -> None:
+        self.cycle += 1
+        now_dt = datetime.now()
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        t_start = time.time()
+
+        data = fetch_group_posts(self.group_key, self.chrono_url, max_posts=self.max_posts)
+        status = data.get("status")
+        if status == "NOT_LOGGED_IN":
+            self.log_warn("偵測到 Facebook 登入過期或尚未登入", stage="auth_required")
+            if not self.login_alert_sent:
+                attempted = auto_login_fb()
+                if attempted:
+                    send_telegram_alert(
+                        "🔐 <b>【FB 社團監控】自動登入已觸發</b>\n"
+                        "偵測到 Facebook 登入過期，系統已自動從 .env 填入帳號密碼並送出！\n"
+                        "若您的 Facebook 有啟用雙重驗證 (2FA)，請在手機或 Mac 上點選<b>「核可登入」</b>即可恢復巡檢。"
+                    )
+                else:
+                    send_telegram_alert(
+                        "⚠️ <b>【FB 社團監控提醒】</b>\n"
+                        "偵測到 <code>Chrome-Assistant</code> 尚未登入 Facebook 或 Session 已過期。\n"
+                        "請在 Mac mini 的 Chrome-Assistant 視窗登入一次，監控將自動恢復運作！"
+                    )
+                self.login_alert_sent = True
+            return
+
+        self.login_alert_sent = False
+        posts = data.get("posts", [])
+        self.group_title = data.get("title") or self.group_title
+        unseen_posts = [p for p in posts if not is_post_seen(self.group_store, p)]
+        elapsed = time.time() - t_start
+
+        if not unseen_posts:
+            self.log_info(
+                f"[第 {self.cycle} 輪] 首頁共 {len(posts)} 篇貼文，無新貼文（耗時 {elapsed:.1f}s，0 Token 待機中）。",
+                stage="patrol:idle",
+            )
+            record_poll_summary(
+                self.group_store, self.cycle, len(posts), 0, 0,
+                self.group_title, self.criteria, elapsed_sec=elapsed
+            )
+            save_seen_store(self.store)
+            return
+
+        self.log_info(
+            f"[第 {self.cycle} 輪] 發現 {len(unseen_posts)} 篇新貼文！呼叫無狀態 LLM ({settings.STATELESS_ENGINE}) 進行視覺＋語意審核...",
+            stage="patrol:evaluating",
+        )
+        t_llm_start = time.time()
+        eval_results = evaluate_posts_with_llm(unseen_posts, self.criteria)
+        llm_time = time.time() - t_llm_start
+
+        eval_map = {}
+        if eval_results is not None:
+            eval_map = {item.get("post_id"): item for item in eval_results if isinstance(item, dict)}
+
+        matched_count = 0
+        for p in unseen_posts:
+            ev = eval_map.get(p["post_id"], {})
+            is_match = bool(ev.get("matched"))
+            reason = ev.get("reason", "")
+            self.log_info(
+                f"貼文 [{p['post_id']}] 作者:{p.get('author')} | 命中:{is_match} | 原因:{reason}",
+                stage="patrol:evaluating",
+            )
+            if is_match:
+                matched_count += 1
+                now_notify = datetime.now()
+                msg_html = format_match_notification(self.group_title, self.criteria, p, ev, now_dt=now_notify)
+                send_telegram_alert(msg_html)
+                send_live_activity_alert(self.group_title, p, ev, now_dt=now_notify)
+
+        total_elapsed = time.time() - t_start
+        mark_posts_seen(self.group_store, unseen_posts, eval_map=eval_map, is_baseline=False, llm_elapsed_sec=llm_time)
+        record_poll_summary(
+            self.group_store, self.cycle, len(posts), len(unseen_posts), matched_count,
+            self.group_title, self.criteria, elapsed_sec=total_elapsed, llm_elapsed_sec=llm_time
+        )
+        save_seen_store(self.store)
+        self.log_info(
+            f"[第 {self.cycle} 輪] 判讀完成：共命中 {matched_count}/{len(unseen_posts)} 篇（總耗時 {total_elapsed:.1f}s）。",
+            stage="patrol:matched" if matched_count > 0 else "patrol:done",
+        )
+
+
 def cmd_watch(
     group_input: str,
     criteria: str,
@@ -1041,124 +1176,16 @@ def cmd_watch(
     check_latest_on_start: int = 1,
     alias_name: Optional[str] = None
 ) -> int:
-    group_key, chrono_url = resolve_group_url(group_input, alias_name=alias_name)
-    print(f"=== 🚀 啟動 FB 社團智慧監控 ===")
-    print(f"• 社團代號: {group_key}")
-    print(f"• 監控網址: {chrono_url}")
-    print(f"• 篩選條件: {criteria}")
-    print(f"• 巡檢間隔: 每 {interval_sec} 秒巡檢一次")
-    print("=" * 40, flush=True)
-
-    login_alert_sent = False
-    cycle = 0
-
-    # 載入快取
-    store = load_seen_store()
-    group_store = store.setdefault(group_key, {"seen_ids": [], "seen_hashes": []})
-    group_title = group_store.get("group_title") or group_key
-
-    # 首次啟動：若為全新社團快取，先做一次基準線掃描，將畫面舊文登記為已讀
-    is_first_baseline = group_key not in store or not store[group_key].get("seen_hashes")
-    if is_first_baseline:
-        print(f"[FBMonitor] 📌 首次啟動：執行首輪社團掃描以建立基準線...", flush=True)
-        init_data = fetch_group_posts(group_key, chrono_url, max_posts=max_posts)
-        if init_data.get("posts"):
-            b_posts = init_data["posts"]
-            mark_posts_seen(group_store, b_posts, is_baseline=True)
-            save_seen_store(store)
-            group_title = init_data.get("title") or group_title
-            print(f"[FBMonitor] ✅ 已將 {len(b_posts)} 篇既有貼文寫入基準線快取。", flush=True)
-
-    while True:
-        cycle += 1
-        now_dt = datetime.now()
-        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-        t_start = time.time()
-
-        try:
-            data = fetch_group_posts(group_key, chrono_url, max_posts=max_posts)
-            status = data.get("status")
-            if status == "NOT_LOGGED_IN":
-                if not login_alert_sent:
-                    attempted = auto_login_fb()
-                    if attempted:
-                        send_telegram_alert(
-                            "🔐 <b>【FB 社團監控】自動登入已觸發</b>\n"
-                            "偵測到 Facebook 登入過期，系統已自動從 .env 填入帳號密碼並送出！\n"
-                            "若您的 Facebook 有啟用雙重驗證 (2FA)，請在手機或 Mac 上點選<b>「核可登入」</b>即可恢復巡檢。"
-                        )
-                    else:
-                        send_telegram_alert(
-                            "⚠️ <b>【FB 社團監控提醒】</b>\n"
-                            "偵測到 <code>Chrome-Assistant</code> 尚未登入 Facebook 或 Session 已過期。\n"
-                            "請在 Mac mini 的 Chrome-Assistant 視窗登入一次，監控將自動恢復運作！"
-                        )
-                    login_alert_sent = True
-            else:
-                login_alert_sent = False
-                posts = data.get("posts", [])
-                group_title = data.get("title") or group_title
-                unseen_posts = [p for p in posts if not is_post_seen(group_store, p)]
-                elapsed = time.time() - t_start
-
-                if not unseen_posts:
-                    print(
-                        f"[{now_str}] 🔄 [第 {cycle} 輪] 首頁共 {len(posts)} 篇貼文，無新貼文（耗時 {elapsed:.1f}s，0 Token 待機中）。",
-                        flush=True
-                    )
-                    record_poll_summary(
-                        group_store, cycle, len(posts), 0, 0,
-                        group_title, criteria, elapsed_sec=elapsed
-                    )
-                    save_seen_store(store)
-                else:
-                    print(
-                        f"[{now_str}] 🌟 [第 {cycle} 輪] 發現 {len(unseen_posts)} 篇新貼文！呼叫無狀態 LLM ({settings.STATELESS_ENGINE}) 進行視覺＋語意審核...",
-                        flush=True
-                    )
-                    t_llm_start = time.time()
-                    eval_results = evaluate_posts_with_llm(unseen_posts, criteria)
-                    llm_time = time.time() - t_llm_start
-
-                    eval_map = {}
-                    if eval_results is not None:
-                        eval_map = {item.get("post_id"): item for item in eval_results if isinstance(item, dict)}
-
-                    matched_count = 0
-                    for p in unseen_posts:
-                        ev = eval_map.get(p["post_id"], {})
-                        is_match = bool(ev.get("matched"))
-                        reason = ev.get("reason", "")
-                        print(
-                            f"  -> 貼文 [{p['post_id']}] 作者:{p.get('author')} | 命中:{is_match} | 原因:{reason}",
-                            flush=True
-                        )
-                        if is_match:
-                            matched_count += 1
-                            now_notify = datetime.now()
-                            msg_html = format_match_notification(group_title, criteria, p, ev, now_dt=now_notify)
-                            send_telegram_alert(msg_html)
-                            send_live_activity_alert(group_title, p, ev, now_dt=now_notify)
-
-                    total_elapsed = time.time() - t_start
-                    mark_posts_seen(group_store, unseen_posts, eval_map=eval_map, is_baseline=False, llm_elapsed_sec=llm_time)
-                    record_poll_summary(
-                        group_store, cycle, len(posts), len(unseen_posts), matched_count,
-                        group_title, criteria, elapsed_sec=total_elapsed, llm_elapsed_sec=llm_time
-                    )
-                    save_seen_store(store)
-                    print(
-                        f"[{now_str}] 🎯 [第 {cycle} 輪] 判讀完成：共命中 {matched_count}/{len(unseen_posts)} 篇（總耗時 {total_elapsed:.1f}s）。",
-                        flush=True
-                    )
-        except Exception as e:
-            print(f"[{now_str}] ⚠️ [第 {cycle} 輪] 巡檢異常: {e}", file=sys.stderr, flush=True)
-
-        # 擬真抖動睡眠 (預設 60 秒 ± 15%)
-        jitter = random.uniform(-0.15, 0.15) * interval_sec
-        sleep_sec = max(10, int(interval_sec + jitter))
-        time.sleep(sleep_sec)
-
+    task = FBGroupMonitorTask(
+        group_input=group_input,
+        criteria=criteria,
+        interval_sec=interval_sec,
+        max_posts=max_posts,
+        alias_name=alias_name,
+    )
+    return task.run_forever(
+        interval_provider=lambda: max(10, int(task.interval_sec + random.uniform(-0.15, 0.15) * task.interval_sec))
+    )
 
 def format_time_ago(time_str: str) -> str:
     """計算時間字串距今多久（口語化顯示）"""

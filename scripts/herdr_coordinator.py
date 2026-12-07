@@ -3383,6 +3383,9 @@ def watch_agent(
     2. 提問辨識：偵測到提問且處於 idle/blocked，先嘗試自動代答常規問題，無法代答才進 Action Queue
     3. 完工辨識：由 working 轉為 idle/done 且無提問 ➔ 讀取 JSONL 驗收（不通過最多打回 max_retries 次）
     """
+    from common.background_task import StructuredTaskLogger
+    task_logger = StructuredTaskLogger(mirror_stdout=True)
+
     start_time = time.time()
     round_started_time = start_time
     has_seen_working = False
@@ -3394,26 +3397,29 @@ def watch_agent(
     current_baseline = baseline_lines
 
     display_title = resolve_agent_display_name(agent, custom_name=name)
-    print(f"[HerdrCoordinator] 👀 開始守護 【{display_title}】 (輪詢間隔: {interval}s, 重修上限: {max_retries})...")
+    task_logger.info(f"開始守護 【{display_title}】 (輪詢間隔: {interval}s, 重修上限: {max_retries})", stage="watch:init", progress=0.0)
 
     while True:
         iteration += 1
         if max_iterations is not None and iteration > max_iterations:
+            task_logger.warn(f"達到最大輪詢次數 ({max_iterations})，結束守護", stage="watch:max_iterations")
             return {"status": "max_iterations_reached", "agent": agent}
 
         if timeout is not None and (time.time() - start_time) > timeout:
-            print(f"[HerdrCoordinator] ⚠️ 守護超時 ({timeout}s)，自動退出。")
+            task_logger.warn(f"守護超時 ({timeout}s)，自動退出。", stage="watch:timeout")
             return {"status": "timeout", "agent": agent}
 
         agent_info = get_herdr_agent(agent)
         if not agent_info:
-            print(f"[HerdrCoordinator] ⚠️ 找不到 Agent [{agent}]，等待重試...")
+            task_logger.warn(f"找不到 Agent [{agent}]，等待重試...", stage="watch:missing_agent")
             time.sleep(interval)
             continue
 
         agent_status = agent_info.get("agent_status", "unknown")
         visible_text = read_herdr_agent_visible(agent, lines=100)
         elapsed_total = int(time.time() - round_started_time)
+        if iteration == 1 or iteration % 10 == 0:
+            task_logger.heartbeat(f"守護 【{display_title}】 狀態={agent_status} (第 {iteration} 輪)", stage=f"watch:{agent_status}")
 
         if agent_status == "working":
             has_seen_working = True

@@ -655,17 +655,60 @@ public final class MacMiniAPIClient {
 
     public struct TrackedTaskItem: Codable, Identifiable, Equatable {
         public let task_id: String
+        public let pid: Int?
         public let name: String
+        public let script: String?
         public let status: String
+        public let category: String?
+        public let progress: Double?
+        public let last_stage: String?
+        public let last_heartbeat_at: String?
         public let started_at: String?
         public let finished_at: String?
+        public let ttl_minutes: Int?
         public let exit_code: Int?
         public var id: String { task_id }
+
+        public var normalizedCategory: String {
+            let raw = (category ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ["daemon", "monitor", "worker", "ci"].contains(raw) {
+                return raw
+            }
+            let combined = "\(name) \(script ?? "")".lowercased()
+            if combined.contains("ci ") || combined.contains("gh run") || combined.contains("reload") || combined.contains("build") {
+                return "ci"
+            }
+            if combined.contains("watchdog") || combined.contains("patrol") || combined.contains("守護") {
+                return "daemon"
+            }
+            if combined.contains("monitor") || combined.contains("tracker") || combined.contains("dispatcher") || combined.contains("巡檢") || combined.contains("監控") {
+                return "monitor"
+            }
+            if ttl_minutes == 0 {
+                return "daemon"
+            }
+            return "worker"
+        }
     }
 
     public struct TrackedTasksResponse: Codable {
         public let running: [TrackedTaskItem]
         public let failed: [TrackedTaskItem]
+    }
+
+    public struct TaskLogEntry: Codable, Identifiable, Equatable {
+        public let ts: String
+        public let level: String
+        public let stage: String
+        public let msg: String
+        public let progress: Double?
+        public let heartbeat: Bool?
+        public let is_json: Bool?
+        public let raw: String?
+
+        public var id: String {
+            "\(ts)|\(level)|\(stage)|\(msg)|\(raw ?? "")"
+        }
     }
 
     public struct TaskLogResponse: Codable {
@@ -674,6 +717,8 @@ public final class MacMiniAPIClient {
         public let total_lines: Int
         public let tail_lines: Int
         public let truncated: Bool
+        public let is_jsonl: Bool?
+        public let entries: [TaskLogEntry]?
         public let content: String
     }
 
@@ -714,6 +759,24 @@ public final class MacMiniAPIClient {
         }
     }
 
+    public func killTrackedTask(taskId: String) async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let encoded = taskId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(cleanBase)/api/tasks/\(encoded)/kill") else {
+            return false
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse else { return false }
+            return (200...299).contains(httpResp.statusCode)
+        } catch {
+            return false
+        }
+    }
     public func fetchHistoryImageData(filename: String) async -> Data? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let encoded = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),

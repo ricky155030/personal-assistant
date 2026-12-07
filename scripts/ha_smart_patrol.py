@@ -313,60 +313,81 @@ def main():
                 print("✅ 全屋無人，但所有目標設備本已關閉，無需動作。")
 
     elif args.command == "watch":
-        print(f"=== 🚀 啟動 HA 智慧離家差量巡檢守護進程 ===")
-        print(f"• 檢測週期: 每 {args.interval} 秒")
-        print(f"• 無人緩衝: {args.debounce} 秒 (連續無人滿 {args.debounce//60} 分鐘才觸發)")
-        print(f"• 巡檢範圍: 14 處電燈、3 台電視 (已排除離子夾)")
-        print(f"• 排除保護: 冷氣空調、除濕機、新風機")
-        print(f"==========================================")
+        from common.background_task import BaseBackgroundTask, TaskCategory
 
-        not_home_since: Optional[float] = None
-        handled_for_this_away_session = False
+        class HASmartPatrolTask(BaseBackgroundTask):
+            category = TaskCategory.DAEMON
 
-        while True:
-            try:
-                states = patrol._get_all_states()
-                if states:
-                    is_nobody, pres_details = patrol.check_presence(states)
-                    now_ts = time.time()
+            def __init__(self, patrol_engine: HASmartPatrol, interval_sec: int, debounce_sec: int):
+                super().__init__(
+                    name="HA智慧離家巡檢守護者",
+                    category=TaskCategory.DAEMON,
+                    interval_sec=max(10, int(interval_sec)),
+                    mirror_stdout=True,
+                )
+                self.patrol = patrol_engine
+                self.debounce_sec = max(30, int(debounce_sec))
+                self.not_home_since: Optional[float] = None
+                self.handled_for_this_away_session = False
 
-                    if is_nobody:
-                        if not_home_since is None:
-                            not_home_since = now_ts
-                            print(f"[{datetime.now().strftime('%H:%M:%S')}] 📍 偵測到全屋無人，開始計時緩衝 5 分鐘... ({', '.join(pres_details)})")
+            def setup(self) -> None:
+                self.log_info(
+                    f"啟動 HA 智慧離家差量巡檢守護進程（週期 {int(self.interval_sec)}s，緩衝 {self.debounce_sec}s）",
+                    stage="init",
+                )
 
-                        elapsed_away = now_ts - not_home_since
-                        if elapsed_away >= args.debounce:
-                            if not handled_for_this_away_session:
-                                # 緩衝滿 5 分鐘，進行精準差量掃描
-                                active = patrol.find_active_devices(states)
-                                total_active = len(active["lights"]) + len(active["media"]) + len(active["safety"])
+            def run_cycle(self) -> None:
+                states = self.patrol._get_all_states()
+                if not states:
+                    self.log_warn("無法取得 Home Assistant 狀態列表，略過本輪", stage="patrol:unreachable")
+                    return
 
-                                if total_active > 0:
-                                    print(f"[{datetime.now().strftime('%H:%M:%S')}] 🚨 連續無人已達 {int(elapsed_away//60)} 分鐘，發現 {total_active} 項設備未關，執行精準差量關閉！")
-                                    has_safety = len(active["safety"]) > 0
-                                    turned = patrol.execute_turn_off_delta(active)
-                                    patrol.send_telegram_report(turned, has_safety)
-                                    print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ 關閉完成並已推播報備: {turned}")
-                                else:
-                                    print(f"[{datetime.now().strftime('%H:%M:%S')}] ✨ 全屋無人但設備早已全數關閉，安然無恙。")
+                is_nobody, pres_details = self.patrol.check_presence(states)
+                now_ts = time.time()
 
-                                # 標記此段離家期間已處理，避免後續重複打擾
-                                handled_for_this_away_session = True
-                    else:
-                        # 有人回到家，重置離家狀態
-                        if not_home_since is not None:
-                            print(f"[{datetime.now().strftime('%H:%M:%S')}] 🟢 歡迎回家 ({', '.join(pres_details)})，巡檢重置進入待命狀態。", flush=True)
-                        not_home_since = None
-                        handled_for_this_away_session = False
-                    # 每輪心跳：供 TaskManager 健康度判定，避免靜默超時誤殺
-                    away_info = f"已無人{int((now_ts - not_home_since)//60)}分鐘" if not_home_since is not None else "有人在家"
-                    print(f"[{datetime.now().strftime('%H:%M:%S')}] 💓 待命心跳：{away_info}，{', '.join(pres_details)}", flush=True)
+                if is_nobody:
+                    if self.not_home_since is None:
+                        self.not_home_since = now_ts
+                        self.log_info(
+                            f"偵測到全屋無人，開始計時緩衝 {self.debounce_sec // 60} 分鐘... ({', '.join(pres_details)})",
+                            stage="patrol:away_debounce",
+                        )
 
-            except Exception as loop_err:
-                print(f"[SmartPatrol] ⚠️ 巡檢異常: {loop_err}", file=sys.stderr)
+                    elapsed_away = now_ts - self.not_home_since
+                    if elapsed_away >= self.debounce_sec and not self.handled_for_this_away_session:
+                        active = self.patrol.find_active_devices(states)
+                        total_active = len(active["lights"]) + len(active["media"]) + len(active["safety"])
+                        if total_active > 0:
+                            self.log_warn(
+                                f"連續無人已達 {int(elapsed_away // 60)} 分鐘，發現 {total_active} 項設備未關，執行精準差量關閉！",
+                                stage="patrol:turning_off",
+                            )
+                            has_safety = len(active["safety"]) > 0
+                            turned = self.patrol.execute_turn_off_delta(active)
+                            self.patrol.send_telegram_report(turned, has_safety)
+                            self.log_info(f"關閉完成並已推播報備: {turned}", stage="patrol:away_handled")
+                        else:
+                            self.log_info("全屋無人但設備早已全數關閉，安然無恙。", stage="patrol:away_clean")
+                        self.handled_for_this_away_session = True
+                else:
+                    if self.not_home_since is not None:
+                        self.log_info(
+                            f"歡迎回家 ({', '.join(pres_details)})，巡檢重置進入待命狀態。",
+                            stage="patrol:home",
+                        )
+                    self.not_home_since = None
+                    self.handled_for_this_away_session = False
 
-            time.sleep(args.interval)
+                away_info = (
+                    f"已無人{int((now_ts - self.not_home_since) // 60)}分鐘"
+                    if self.not_home_since is not None
+                    else "有人在家"
+                )
+                stage_name = "patrol:away" if self.not_home_since is not None else "patrol:home"
+                self.log_info(f"待命心跳：{away_info}，{', '.join(pres_details)}", stage=stage_name)
+
+        task = HASmartPatrolTask(patrol_engine=patrol, interval_sec=args.interval, debounce_sec=args.debounce)
+        raise SystemExit(task.run_forever())
 
 
 if __name__ == "__main__":
