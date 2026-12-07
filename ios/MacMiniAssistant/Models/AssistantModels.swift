@@ -1656,3 +1656,69 @@ public struct BrainContextSnapshot: Codable, Equatable, Sendable {
         case selectedItem = "selected_item"
     }
 }
+
+// MARK: - 對話佇列狀態模型 (Conversation Queue)
+public struct ConversationQueueTurnItem: Codable, Identifiable, Equatable, Sendable {
+    public let turnId: String
+    public let timestamp: String
+    public let query: String
+    public let status: String
+    public let client: String?
+    public let thought: String?
+    public let tools: [String]?
+    public let reply: String?
+    public let level: String?
+
+    public var id: String { turnId }
+
+    public var currentToolSummary: String? {
+        guard let tools, let last = tools.last, !last.isEmpty else { return nil }
+        return last
+    }
+
+    public var clientDisplayName: String {
+        switch (client ?? "").lowercased() {
+        case "ios-voice", "ios": return "iPhone App"
+        case "watch": return "Apple Watch"
+        case "homepod": return "HomePod"
+        case "telegram": return "Telegram"
+        case "share": return "分享擴充"
+        case "background", "system": return "背景事件"
+        default:
+            if let c = client, !c.isEmpty { return c }
+            return "對話請求"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case turnId = "turn_id"
+        case timestamp
+        case query
+        case status
+        case client
+        case thought
+        case tools
+        case reply
+        case level
+    }
+}
+
+public struct ConversationQueueSnapshot: Codable, Equatable, Sendable {
+    public let activeTurn: ConversationQueueTurnItem?
+    public let pendingQueue: [ConversationQueueTurnItem]
+
+    public static let empty = ConversationQueueSnapshot(activeTurn: nil, pendingQueue: [])
+
+    public var totalCount: Int {
+        (activeTurn != nil ? 1 : 0) + pendingQueue.count
+    }
+
+    public var isEmpty: Bool {
+        activeTurn == nil && pendingQueue.isEmpty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case activeTurn = "active_turn"
+        case pendingQueue = "pending_queue"
+    }
+}

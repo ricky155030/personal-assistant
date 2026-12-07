@@ -166,6 +166,7 @@ struct HandsFreeMainView: View {
     @State private var showQuickPromptDrawer: Bool = false
     @State private var showBacklogDrawer: Bool = false
     @State private var showBackgroundTasksSheet: Bool = false
+    @State private var showConversationQueueSheet: Bool = false
     @State private var quickPrompts: [QuickPromptPreset] = QuickPromptStore.loadPresets()
     @State private var showSettings: Bool = false
     @State private var showSearchSheet: Bool = false
@@ -351,6 +352,11 @@ struct HandsFreeMainView: View {
         }
         .sheet(isPresented: $showBackgroundTasksSheet) {
             BackgroundTasksSheetView(coordinator: coordinator)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showConversationQueueSheet) {
+            ConversationQueueSheetView(coordinator: coordinator)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -2126,10 +2132,49 @@ struct HandsFreeMainView: View {
                             .liquidGlass(in: Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        if !coordinator.conversationQueue.isEmpty {
+                            let queueCount = coordinator.conversationQueue.totalCount
+                            Button(action: {
+                                haptic.impactOccurred()
+                                isInputFocused = false
+                                showConversationQueueSheet = true
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "list.bullet.indent")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.cyan)
+                                    Text("對話佇列")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.9)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text("\(queueCount)")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .foregroundColor(.cyan)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .background(
+                                            Capsule()
+                                                .fill(Color.cyan.opacity(0.18))
+                                                .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 0.8))
+                                        )
+                                        .monospacedDigit()
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: 34)
+                                .liquidGlass(in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .transition(.scale(scale: 0.88).combined(with: .opacity))
+                        }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 2)
                 }
+                .animation(.easeInOut(duration: 0.2), value: coordinator.conversationQueue.totalCount)
             }
 
             // 若有附加圖片（支援單張與多張），於輸入列上方顯示橫向縮圖預覽列
@@ -6928,5 +6973,221 @@ struct BrainContextDetailSheetView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - 對話佇列管理面板 (Conversation Queue Sheet)
+struct ConversationQueueSheetView: View {
+    @ObservedObject var coordinator: VoiceSessionCoordinator
+    @Environment(\.dismiss) private var dismiss
+    @State private var isRefreshing: Bool = false
+    @State private var busyTurnIds: Set<String> = []
+    @State private var isClearingAll: Bool = false
+
+    private var queue: ConversationQueueSnapshot {
+        coordinator.conversationQueue
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if queue.isEmpty {
+                    ContentUnavailableView(
+                        "目前無排隊對話",
+                        systemImage: "checkmark.circle",
+                        description: Text("大腦目前處於閒置狀態，沒有執行中或排隊等待的對話回合。")
+                    )
+                } else {
+                    List {
+                        if let active = queue.activeTurn {
+                            Section("執行中") {
+                                activeTurnRow(active)
+                            }
+                        }
+
+                        if !queue.pendingQueue.isEmpty {
+                            Section {
+                                ForEach(Array(queue.pendingQueue.enumerated()), id: \.element.id) { index, item in
+                                    pendingTurnRow(item, position: index + 1)
+                                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                            Button(role: .destructive) {
+                                                Task { await cancelTurn(item.turnId) }
+                                            } label: {
+                                                Label("取消", systemImage: "trash")
+                                            }
+                                        }
+                                }
+                            } header: {
+                                HStack {
+                                    Text("排隊等待中 (\(queue.pendingQueue.count))")
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        Task { await clearAllPending() }
+                                    } label: {
+                                        if isClearingAll {
+                                            ProgressView().scaleEffect(0.7)
+                                        } else {
+                                            Text("清空排隊")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                    }
+                                    .disabled(isClearingAll)
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .refreshable {
+                        await reload()
+                    }
+                }
+            }
+            .navigationTitle("對話佇列")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await reload() }
+                    } label: {
+                        if isRefreshing {
+                            ProgressView().scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(isRefreshing)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                        .bold()
+                }
+            }
+            .task {
+                await reload()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func activeTurnRow(_ item: ConversationQueueTurnItem) -> some View {
+        let isBusy = busyTurnIds.contains(item.turnId)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.cyan)
+                    .frame(width: 8, height: 8)
+                Text(item.clientDisplayName)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.cyan)
+                Text("#\(item.turnId)")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(role: .destructive) {
+                    Task { await cancelTurn(item.turnId) }
+                } label: {
+                    if isBusy {
+                        ProgressView().scaleEffect(0.7)
+                    } else {
+                        Label("中斷", systemImage: "stop.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(isBusy)
+            }
+
+            Text(item.query.trimmingCharacters(in: .whitespacesAndNewlines))
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(.primary)
+                .lineLimit(3)
+
+            if let toolSummary = item.currentToolSummary {
+                HStack(spacing: 6) {
+                    Image(systemName: "wrench.and.screwdriver.fill")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                    Text(toolSummary)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.orange.opacity(0.12)))
+            } else {
+                Text("大腦思考整合中…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func pendingTurnRow(_ item: ConversationQueueTurnItem, position: Int) -> some View {
+        let isBusy = busyTurnIds.contains(item.turnId)
+        return HStack(spacing: 10) {
+            Text("#\(position)")
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundColor(.cyan)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(Color.cyan.opacity(0.16)))
+                .monospacedDigit()
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.clientDisplayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    Text(item.turnId)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary.opacity(0.8))
+                }
+                Text(item.query.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .font(.system(size: 14))
+                    .foregroundColor(.primary)
+                    .lineLimit(2)
+            }
+
+            Spacer()
+
+            Button(role: .destructive) {
+                Task { await cancelTurn(item.turnId) }
+            } label: {
+                if isBusy {
+                    ProgressView().scaleEffect(0.75)
+                } else {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(isBusy)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func reload() async {
+        isRefreshing = true
+        if let snap = await coordinator.apiClient.fetchVoiceChatQueue() {
+            coordinator.conversationQueue = snap
+        }
+        isRefreshing = false
+    }
+
+    private func cancelTurn(_ turnId: String) async {
+        busyTurnIds.insert(turnId)
+        _ = await coordinator.apiClient.cancelQueueTurn(turnId: turnId)
+        await reload()
+        busyTurnIds.remove(turnId)
+    }
+
+    private func clearAllPending() async {
+        isClearingAll = true
+        _ = await coordinator.apiClient.clearPendingQueue()
+        await reload()
+        isClearingAll = false
     }
 }

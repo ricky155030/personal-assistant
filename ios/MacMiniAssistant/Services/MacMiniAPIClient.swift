@@ -1335,4 +1335,56 @@ public final class MacMiniAPIClient {
             return nil
         }
     }
+
+    // MARK: - 對話佇列查詢與管理 (/api/voice-chat/queue)
+
+    public func fetchVoiceChatQueue() async -> ConversationQueueSnapshot? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/voice-chat/queue") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 4.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(ConversationQueueSnapshot.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    public func cancelQueueTurn(turnId: String) async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let encodedId = turnId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? turnId
+        guard let url = URL(string: "\(cleanBase)/api/voice-chat/queue/\(encodedId)") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 5.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse else { return false }
+            return (200...299).contains(httpResp.statusCode)
+        } catch {
+            return false
+        }
+    }
+
+    public func clearPendingQueue() async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/voice-chat/queue") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 5.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse else { return false }
+            return (200...299).contains(httpResp.statusCode)
+        } catch {
+            return false
+        }
+    }
 }

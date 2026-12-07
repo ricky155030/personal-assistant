@@ -151,6 +151,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
     @Published public var textInput: String = ""
     @Published public var currentStreamingText: String = ""
     @Published public var currentToolStatus: String? = nil
+    @Published public var conversationQueue: ConversationQueueSnapshot = .empty
     @Published public var speakToolStatusEnabled: Bool = {
         if UserDefaults.standard.object(forKey: "macmini_speak_tool_status_enabled") == nil {
             return true
@@ -623,6 +624,9 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 if let snap = await apiClient.fetchQuotaStatus(forceRefresh: false) {
                     self.quotaSnapshot = snap
                 }
+                if let qSnap = await apiClient.fetchVoiceChatQueue() {
+                    self.conversationQueue = qSnap
+                }
             }
             AppGroupStore.shared.updateSnapshot(
                 isReachable: ok,
@@ -662,6 +666,17 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     gatewayQuotas: widgetGateways
                 )
                 WidgetCenter.shared.reloadAllTimelines()
+            }
+            if let qSnap = await apiClient.fetchVoiceChatQueue() {
+                self.conversationQueue = qSnap
+            }
+        }
+    }
+
+    public func refreshConversationQueue() {
+        Task {
+            if let qSnap = await apiClient.fetchVoiceChatQueue() {
+                self.conversationQueue = qSnap
             }
         }
     }
@@ -1978,6 +1993,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
 
         beginBackgroundExecutionTask()
         speechPlayer.startBackgroundKeepAlive()
+        refreshConversationQueue()
 
         let imgsData = effectiveImagesData
         let docsData = attachedFiles
@@ -2027,7 +2043,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
     private func handleSSEEvent(_ event: SSEEvent, assistantMessageId: UUID, speakThisTurn: Bool) {
         switch event {
         case .queued, .cancelled:
-            break
+            self.refreshConversationQueue()
 
         case .thoughtDelta(let delta):
             if let idx = self.messages.firstIndex(where: { $0.id == assistantMessageId }) {
@@ -2092,6 +2108,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 }
             }
             self.refreshQuotaStatus(force: false)
+            self.refreshConversationQueue()
             if speakThisTurn {
                 self.speechPlayer.markGenerationFinished()
             } else {
@@ -2108,6 +2125,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
             }
             self.syncCurrentSessionToHistory()
             self.refreshQuotaStatus(force: false)
+            self.refreshConversationQueue()
             if speakThisTurn {
                 self.speechPlayer.handleStreamInterruption(currentText: self.currentStreamingText)
             } else {
