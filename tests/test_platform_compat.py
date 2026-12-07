@@ -8,6 +8,7 @@ import time
 import tempfile
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
@@ -22,10 +23,9 @@ spec.loader.exec_module(br)
 detect_chrome_bin = br.detect_chrome_bin
 get_default_profile_dir = br.get_default_profile_dir
 CDP_LOCK_FILE = br.CDP_LOCK_FILE
-
-from task_manager import task_manager, is_pid_alive
+import task_manager as tm
+from task_manager import is_pid_alive
 from scripts.setup_wizard import run_doctor_all
-
 
 def test_browser_relay_cross_platform_config():
     """驗證 Browser-Relay 路徑解析與鎖檔設定具備跨平台彈性"""
@@ -38,10 +38,12 @@ def test_browser_relay_cross_platform_config():
     assert Path(tempfile.gettempdir()) in CDP_LOCK_FILE.parents or CDP_LOCK_FILE.parent == Path(tempfile.gettempdir()), "CDP lock file 必須位於系統暫存目錄"
 
 
-def test_task_manager_lifecycle():
+def test_task_manager_lifecycle(tmp_path):
     """驗證 TaskManager 跨平台 Spawn、PID 偵測、日誌輸出與 Process Termination"""
-    # 建立臨時背景腳本
-    dummy_script = Path(tempfile.gettempdir()) / "test_dummy_worker.py"
+    # 建立隔離的測試資料目錄與臨時背景腳本，避免污染正式 data/background_tasks.json
+    isolated_tasks_json = tmp_path / "background_tasks.json"
+    isolated_logs_dir = tmp_path / "task_logs"
+    dummy_script = tmp_path / "test_dummy_worker.py"
     dummy_script.write_text(
         "import time\n"
         "print('Worker started!')\n"
@@ -51,39 +53,44 @@ def test_task_manager_lifecycle():
         encoding="utf-8"
     )
 
-    try:
-        # 1. 啟動背景任務
-        spawn_res = task_manager.spawn(
-            name="test_cross_platform_worker",
-            script=str(dummy_script),
-            ttl_minutes=1
-        )
-        assert spawn_res["success"] is True, f"Spawn 失敗: {spawn_res}"
-        task_id = spawn_res["task_id"]
-        pid = spawn_res["pid"]
+    pid = None
+    with patch.object(tm, "TASKS_JSON_PATH", isolated_tasks_json), \
+         patch.object(tm, "TASK_LOGS_DIR", isolated_logs_dir):
+        mgr = tm.TaskManager()
+        try:
+            # 1. 啟動背景任務
+            spawn_res = mgr.spawn(
+                name="test_cross_platform_worker",
+                script=str(dummy_script),
+                ttl_minutes=1
+            )
+            assert spawn_res["success"] is True, f"Spawn 失敗: {spawn_res}"
+            task_id = spawn_res["task_id"]
+            pid = spawn_res["pid"]
 
-        # 等待進程拉起
-        time.sleep(0.5)
+            # 等待進程拉起
+            time.sleep(0.5)
 
-        # 2. 驗證 PID 活著
-        assert is_pid_alive(pid) is True, f"進程 PID {pid} 應該存活"
+            # 2. 驗證 PID 活著
+            assert is_pid_alive(pid) is True, f"進程 PID {pid} 應該存活"
 
-        # 3. 驗證 list_tasks
-        running_tasks = task_manager.list_tasks(include_finished=False)
-        found = any(t["task_id"] == task_id for t in running_tasks)
-        assert found is True, f"任務 {task_id} 應存在於運行列表中"
+            # 3. 驗證 list_tasks
+            running_tasks = mgr.list_tasks(include_finished=False)
+            found = any(t["task_id"] == task_id for t in running_tasks)
+            assert found is True, f"任務 {task_id} 應存在於運行列表中"
 
-        # 4. 驗證 Kill
-        kill_res = task_manager.kill_task(task_id)
-        assert kill_res["success"] is True, f"Kill 失敗: {kill_res}"
+            # 4. 驗證 Kill
+            kill_res = mgr.kill_task(task_id)
+            assert kill_res["success"] is True, f"Kill 失敗: {kill_res}"
 
-        # 等待進程終止
-        time.sleep(0.5)
-        assert is_pid_alive(pid) is False, f"進程 PID {pid} 應已被終止"
-
-    finally:
-        dummy_script.unlink(missing_ok=True)
-
+            # 等待進程終止
+            time.sleep(0.5)
+            assert is_pid_alive(pid) is False, f"進程 PID {pid} 應已被終止"
+            assert isolated_tasks_json.exists(), "隔離目錄應寫入測試 background_tasks.json"
+        finally:
+            if pid and is_pid_alive(pid):
+                mgr._terminate_process(pid)
+            dummy_script.unlink(missing_ok=True)
 
 def test_skills_doctor():
     """驗證 setup_wizard doctor 模組檢驗能夠在任何平台執行無拋錯"""
@@ -214,7 +221,8 @@ if __name__ == "__main__":
     print("🧪 正在執行跨平台相容性測試...")
     test_browser_relay_cross_platform_config()
     print("  ✓ test_browser_relay_cross_platform_config 通過")
-    test_task_manager_lifecycle()
+    with tempfile.TemporaryDirectory() as _tmp_dir:
+        test_task_manager_lifecycle(Path(_tmp_dir))
     print("  ✓ test_task_manager_lifecycle 通過")
     test_skills_doctor()
     print("  ✓ test_skills_doctor 通過")
