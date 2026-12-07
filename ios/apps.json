@@ -13,10 +13,19 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.14",
+          "buildVersion": "264",
+          "date": "2026-12-07T07:08:56Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.14/MacMiniAssistant.ipa",
+          "size": 6045871,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.13",
-          "buildVersion": "262",
-          "date": "2026-12-07T04:14:27Z",
-          "localizedDescription": "精簡 Backlog 卡片操作列，待整理與討論中階段移除完成與封存按鈕",
+          "buildVersion": "263",
+          "date": "2026-12-07T07:08:50Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.13/MacMiniAssistant.ipa",
           "size": 6045870,
           "minOSVersion": "17.0"
@@ -91,15 +100,6 @@
           "localizedDescription": "新增對話氣泡長按「帶入編輯」按鈕",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.5/MacMiniAssistant.ipa",
           "size": 5765260,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.4",
-          "buildVersion": "247",
-          "date": "2026-12-05T09:22:39Z",
-          "localizedDescription": "驗證自動派工控制面板與置頂優先編譯",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.4/MacMiniAssistant.ipa",
-          "size": 5763063,
           "minOSVersion": "17.0"
         }
       ]
