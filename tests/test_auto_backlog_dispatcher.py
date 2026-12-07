@@ -320,3 +320,148 @@ def test_nightly_draft_preserves_existing_context_on_invalid_or_incomplete_spec(
     assert preserved["status"] == "pending"
     assert preserved["title"] == "防止純文字覆寫既有規格"
     assert preserved["context"] == original_context
+
+
+def test_spawn_nightly_draft_agent_uses_plain_chinese_labels_and_truncation(tmp_path: Path):
+    long_title = "優化夜間自動草擬督工卡片標題顯示與長度截斷保護機制測試標題"
+    calls = []
+
+    def fake_spawn_and_dispatch(**kwargs):
+        calls.append(kwargs)
+        return {"success": True, "agent": kwargs["name"]}
+
+    with patch("scripts.herdr_coordinator.spawn_and_dispatch", side_effect=fake_spawn_and_dispatch):
+        disp._spawn_nightly_draft_agent(
+            "track_a",
+            "prompt-a",
+            tmp_path,
+            item_id="35364abcdef",
+            item_title=f"  {long_title}  ",
+        )
+        disp._spawn_nightly_draft_agent("track_a", "prompt-a-legacy", tmp_path, item_id="abc12345")
+        disp._spawn_nightly_draft_agent("track_b", "prompt-b", tmp_path)
+        disp._spawn_nightly_draft_agent("track_c", "prompt-c", tmp_path)
+
+    assert len(calls) == 4
+
+    c_a = calls[0]
+    assert c_a["label"] == "draft-35364a"
+    assert c_a["task_title"] == f"夜間規格草擬 · 補齊提案：{long_title[:28]}"
+    assert c_a["name"] == f"夜間草擬 · 補齊提案：{long_title[:18]}"
+    assert "track_" not in c_a["task_title"]
+    assert "track_" not in c_a["name"]
+
+    c_a_legacy = calls[1]
+    assert c_a_legacy["label"] == "draft-abc123"
+    assert c_a_legacy["task_title"] == "夜間規格草擬 · 補齊提案：未命名提案"
+    assert c_a_legacy["name"] == "夜間草擬 · 補齊提案：未命名提案"
+
+    c_b = calls[2]
+    assert c_b["label"] == "draft-track-b"
+    assert c_b["task_title"] == "夜間規格草擬 · 系統內省巡檢"
+    assert c_b["name"] == "夜間草擬 · 系統內省巡檢"
+    assert "track_" not in c_b["task_title"]
+    assert "track_" not in c_b["name"]
+
+    c_c = calls[3]
+    assert c_c["label"] == "draft-track-c"
+    assert c_c["task_title"] == "夜間規格草擬 · 外部標竿調研"
+    assert c_c["name"] == "夜間草擬 · 外部標竿調研"
+    assert "track_" not in c_c["task_title"]
+    assert "track_" not in c_c["name"]
+
+
+def test_run_nightly_draft_cycle_passes_item_title_and_plain_labels_across_tracks(tmp_path: Path):
+    db_file = tmp_path / "backlog.db"
+    long_title = "建立跨專案自動巡檢與夜間草擬標題白話化機制"
+    item = store.add_backlog_item(
+        title=long_title,
+        project="general",
+        context="待補齊脈絡",
+        db_path=db_file,
+    )
+    night_now = datetime(2026, 12, 7, 2, 0, tzinfo=timezone(timedelta(hours=8)))
+    store.update_auto_dispatch_config(
+        {
+            "enabled": True,
+            "nightly_draft_enabled": True,
+            "nightly_track_cursor": 0,
+            "last_user_chat_at": (night_now - timedelta(minutes=60)).isoformat(),
+        },
+        db_path=db_file,
+    )
+
+    spawn_calls = []
+
+    def fake_spawn_and_dispatch(**kwargs):
+        spawn_calls.append(kwargs)
+        return {"success": True, "agent": kwargs["name"]}
+
+    with patch.object(disp.settings, "DATA_DIR", tmp_path), patch.object(
+        disp.settings, "BASE_DIR", tmp_path
+    ), patch("scripts.herdr_coordinator.spawn_and_dispatch", side_effect=fake_spawn_and_dispatch):
+        res_a = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_now,
+            quota_service=FakeQuota(90.0, 90.0),
+            live_agents=[],
+        )
+        assert res_a["triggered"] is True
+        assert res_a["track"] == "track_a"
+
+        # Clear active draft & pending item so next cycles hit track_b and track_c
+        store.update_backlog_item(item["id"], status="refining", db_path=db_file)
+        store.update_auto_dispatch_config(
+            {
+                "active_draft_mode": "",
+                "active_draft_item_id": "",
+                "active_draft_agent": "",
+                "active_draft_output_path": "",
+                "last_draft_finish_at": (night_now - timedelta(minutes=60)).isoformat(),
+            },
+            db_path=db_file,
+        )
+        res_b = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_now + timedelta(minutes=30),
+            quota_service=FakeQuota(90.0, 90.0),
+            live_agents=[],
+        )
+        assert res_b["triggered"] is True
+        assert res_b["track"] == "track_b"
+
+        store.update_auto_dispatch_config(
+            {
+                "active_draft_mode": "",
+                "active_draft_item_id": "",
+                "active_draft_agent": "",
+                "active_draft_output_path": "",
+                "last_draft_finish_at": (night_now - timedelta(minutes=60)).isoformat(),
+            },
+            db_path=db_file,
+        )
+        res_c = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            now=night_now + timedelta(minutes=60),
+            quota_service=FakeQuota(90.0, 90.0),
+            live_agents=[],
+        )
+        assert res_c["triggered"] is True
+        assert res_c["track"] == "track_c"
+
+    assert len(spawn_calls) == 3
+    assert spawn_calls[0]["label"] == f"draft-{item['id'][:6]}"
+    assert spawn_calls[0]["task_title"] == f"夜間規格草擬 · 補齊提案：{long_title[:28]}"
+    assert spawn_calls[0]["name"] == f"夜間草擬 · 補齊提案：{long_title[:18]}"
+
+    assert spawn_calls[1]["label"] == "draft-track-b"
+    assert spawn_calls[1]["task_title"] == "夜間規格草擬 · 系統內省巡檢"
+    assert spawn_calls[1]["name"] == "夜間草擬 · 系統內省巡檢"
+
+    assert spawn_calls[2]["label"] == "draft-track-c"
+    assert spawn_calls[2]["task_title"] == "夜間規格草擬 · 外部標竿調研"
+    assert spawn_calls[2]["name"] == "夜間草擬 · 外部標竿調研"
+
+    for call in spawn_calls:
+        assert "track_" not in call["task_title"]
+        assert "track_" not in call["name"]

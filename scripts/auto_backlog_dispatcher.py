@@ -577,17 +577,39 @@ def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
         use_worktree=True,
         worktree_slug=f"backlog-{item['id'][:6]}",
     )
-def _spawn_nightly_draft_agent(track: str, prompt: str, cwd: Path, item_id: str = "") -> Dict[str, Any]:
+def _format_nightly_draft_labels(track: str, item_title: str = "") -> tuple[str, str]:
+    """Return (name, task_title) in plain Chinese for a nightly draft track."""
+    if track == "track_a":
+        clean_title = " ".join((item_title or "").split()).strip() or "未命名提案"
+        return (
+            f"夜間草擬 · 補齊提案：{clean_title[:18]}",
+            f"夜間規格草擬 · 補齊提案：{clean_title[:28]}",
+        )
+    track_labels = {
+        "track_b": ("夜間草擬 · 系統內省巡檢", "夜間規格草擬 · 系統內省巡檢"),
+        "track_c": ("夜間草擬 · 外部標竿調研", "夜間規格草擬 · 外部標竿調研"),
+    }
+    return track_labels.get(track, ("夜間草擬 · 規格草擬", "夜間規格草擬 · 規格草擬"))
+
+
+def _spawn_nightly_draft_agent(
+    track: str,
+    prompt: str,
+    cwd: Path,
+    item_id: str = "",
+    item_title: str = "",
+) -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch
 
     tag_suffix = item_id[:6] if item_id else track.replace("_", "-")
+    name, task_title = _format_nightly_draft_labels(track, item_title=item_title)
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
         label=f"draft-{tag_suffix}",
         kind="omp",
-        name=f"夜間草擬 · {track}",
-        task_title=f"夜間唯讀規格草擬 ({track})",
+        name=name,
+        task_title=task_title,
         auto_review=False,
         max_retries=0,
     )
@@ -647,6 +669,7 @@ def _run_nightly_draft_cycle(
         track = "track_a"
         cwd = resolve_project_cwd(pending_item.get("project", "general")) or settings.BASE_DIR.resolve()
         target_item_id = str(pending_item.get("id") or "")
+        target_item_title = str(pending_item.get("title") or "").strip()
         output_file_path = (draft_dir / f"{target_item_id or f'track_a_{stamp_slug}'}.json").resolve()
         output_file_path.unlink(missing_ok=True)
         prompt = build_nightly_draft_prompt(
@@ -668,6 +691,7 @@ def _run_nightly_draft_cycle(
         track = "track_b" if (cursor % 2 == 0) else "track_c"
         cwd = settings.BASE_DIR.resolve()
         target_item_id = ""
+        target_item_title = ""
         output_file_path = (draft_dir / f"{track}_{stamp_slug}.json").resolve()
         output_file_path.unlink(missing_ok=True)
         prompt = build_nightly_draft_prompt(
@@ -682,7 +706,13 @@ def _run_nightly_draft_cycle(
         if draft_dispatcher_fn is not None:
             disp_res = draft_dispatcher_fn(track, prompt, cwd, pending_item)
         else:
-            disp_res = _spawn_nightly_draft_agent(track, prompt, cwd, item_id=target_item_id)
+            disp_res = _spawn_nightly_draft_agent(
+                track,
+                prompt,
+                cwd,
+                item_id=target_item_id,
+                item_title=target_item_title,
+            )
     except Exception as ex:
         disp_res = {"success": False, "error": str(ex)}
 
