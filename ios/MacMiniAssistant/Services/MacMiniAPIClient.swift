@@ -856,6 +856,57 @@ public final class MacMiniAPIClient {
             return false
         }
     }
+
+    public func deleteFailedTask(taskId: String) async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let encoded = taskId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(cleanBase)/api/tasks/failed/\(encoded)") else {
+            return false
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse,
+                  (200...299).contains(httpResp.statusCode) else {
+                return false
+            }
+            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = root["ok"] as? Bool {
+                return ok
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public func clearFailedTasks() async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/tasks/failed") else {
+            return false
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse,
+                  (200...299).contains(httpResp.statusCode) else {
+                return false
+            }
+            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = root["ok"] as? Bool {
+                return ok
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
     public func fetchHistoryImageData(filename: String) async -> Data? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let encoded = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),

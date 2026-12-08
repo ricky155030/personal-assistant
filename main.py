@@ -2459,6 +2459,28 @@ def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
     }
 
 
+@app.delete("/api/tasks/failed")
+def clear_failed_tasks_endpoint(_authorized: bool = Depends(verify_token)):
+    """清空所有近期失敗/異常背景任務紀錄並標記防復活"""
+    from task_manager import task_manager
+    deleted_count = task_manager.clear_failed_tasks()
+    return {"ok": True, "deleted_count": deleted_count}
+
+
+@app.delete("/api/tasks/failed/{task_id}")
+def delete_failed_task_endpoint(
+    task_id: str,
+    _authorized: bool = Depends(verify_token),
+):
+    """單筆移除指定失敗/異常背景任務紀錄（冪等且標記 dismissed_failed）"""
+    from task_manager import task_manager
+    safe_id = os.path.basename(task_id or "").strip()
+    if not safe_id or safe_id != task_id or ".." in safe_id:
+        raise HTTPException(status_code=400, detail="invalid_task_id")
+    deleted = task_manager.delete_failed_task(safe_id)
+    return {"ok": True, "deleted": deleted}
+
+
 @app.post("/api/tasks/{task_id}/kill")
 def kill_tracked_task_endpoint(
     task_id: str,

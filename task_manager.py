@@ -981,8 +981,11 @@ class TaskManager:
         abnormal_statuses = {"FAILED", "TTL_EXPIRED", "HEARTBEAT_TIMEOUT", "RESTARTED"}
         failed_candidates = [
             t for t in updated_tasks
-            if t.get("status") in abnormal_statuses
-            or (t.get("exit_code") is not None and t.get("exit_code") != 0)
+            if not t.get("dismissed_failed")
+            and (
+                t.get("status") in abnormal_statuses
+                or (t.get("exit_code") is not None and t.get("exit_code") != 0)
+            )
         ]
         if failed_candidates:
             self._record_failed_tasks(failed_candidates)
@@ -1157,6 +1160,8 @@ class TaskManager:
             existing = []
         by_id = {str(t.get("task_id", "")): t for t in existing if isinstance(t, dict) and t.get("task_id")}
         for item in items:
+            if item.get("dismissed_failed"):
+                continue
             tid = str(item.get("task_id", ""))
             if not tid:
                 continue
@@ -1188,6 +1193,66 @@ class TaskManager:
             return data[:max(1, limit)]
         except Exception:
             return []
+
+    def _mark_tasks_dismissed_failed(self, task_ids: Optional[set] = None) -> None:
+        """將 background_tasks.json 中指定（或全部）任務標記 dismissed_failed=True，防止下次掃描重複歸檔。"""
+        try:
+            tasks = self._load_tasks()
+        except TaskStoreError:
+            return
+        changed = False
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("task_id", ""))
+            if task_ids is None or tid in task_ids:
+                if not t.get("dismissed_failed"):
+                    t["dismissed_failed"] = True
+                    changed = True
+        if changed:
+            self._save_tasks(tasks)
+
+    def delete_failed_task(self, task_id: str) -> bool:
+        """從 failed_tasks.json 移除指定失敗紀錄，並於 background_tasks.json 標記 dismissed_failed。"""
+        safe_id = os.path.basename(task_id or "").strip()
+        if not safe_id or safe_id != task_id or ".." in safe_id:
+            return False
+        path = self._failed_tasks_path()
+        deleted = False
+        try:
+            if path.exists():
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(existing, list):
+                    filtered = [
+                        t for t in existing
+                        if not (isinstance(t, dict) and str(t.get("task_id", "")) == safe_id)
+                    ]
+                    if len(filtered) != len(existing):
+                        deleted = True
+                        path.write_text(json.dumps(filtered, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"[TaskManager] 刪除 failed_tasks.json 紀錄異常: {e}", file=sys.stderr)
+        self._mark_tasks_dismissed_failed({safe_id})
+        return deleted
+
+    def clear_failed_tasks(self) -> int:
+        """清空所有 failed_tasks.json 失敗紀錄，並將現有任務標記 dismissed_failed 防止復活。"""
+        path = self._failed_tasks_path()
+        deleted_count = 0
+        known_ids: set = set()
+        try:
+            if path.exists():
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(existing, list):
+                    deleted_count = len(existing)
+                    for t in existing:
+                        if isinstance(t, dict) and t.get("task_id"):
+                            known_ids.add(str(t["task_id"]))
+                path.write_text("[]", encoding="utf-8")
+        except Exception as e:
+            print(f"[TaskManager] 清空 failed_tasks.json 異常: {e}", file=sys.stderr)
+        self._mark_tasks_dismissed_failed(known_ids if known_ids else None)
+        return deleted_count
 
     def get_task_log(self, task_id: str, tail_lines: int = 200) -> Dict[str, Any]:
         """安全讀取指定任務的日誌尾部與檔案中繼資訊（支援單行 JSONL 與舊純文字相容解析）"""

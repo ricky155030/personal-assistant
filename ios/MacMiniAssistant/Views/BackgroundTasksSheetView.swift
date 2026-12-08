@@ -8,8 +8,10 @@ struct BackgroundTasksSheetView: View {
     @State private var selectedTaskForLog: MacMiniAPIClient.TrackedTaskItem? = nil
     @State private var taskPendingKill: MacMiniAPIClient.TrackedTaskItem? = nil
     @State private var killingTaskIds: Set<String> = []
+    @State private var deletingFailedTaskIds: Set<String> = []
+    @State private var isConfirmingClearFailed: Bool = false
+    @State private var isClearingFailed: Bool = false
     @State private var isLoading: Bool = true
-
     private var snap: QuotaSnapshot {
         coordinator.quotaSnapshot ?? QuotaSnapshot()
     }
@@ -80,9 +82,28 @@ struct BackgroundTasksSheetView: View {
                         }
 
                         if !failedItems.isEmpty {
-                            Section("近期失敗 / 異常（點擊查看日誌）") {
+                            Section {
                                 ForEach(failedItems.prefix(15)) { item in
                                     trackedTaskRow(item: item, isError: true, accentColor: .red)
+                                }
+                            } header: {
+                                HStack {
+                                    Text("近期失敗 / 異常（點擊查看日誌）")
+                                    Spacer()
+                                    Button {
+                                        isConfirmingClearFailed = true
+                                    } label: {
+                                        if isClearingFailed {
+                                            ProgressView().scaleEffect(0.65)
+                                        } else {
+                                            Text("清空")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(.red)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isClearingFailed)
+                                    .textCase(nil)
                                 }
                             }
                         }
@@ -135,6 +156,20 @@ struct BackgroundTasksSheetView: View {
             } message: { target in
                 Text("任務 ID：\(target.task_id)\n終止後將立即結束對應背景進程。")
             }
+            .confirmationDialog(
+                "確定要清空所有近期失敗紀錄？",
+                isPresented: $isConfirmingClearFailed,
+                titleVisibility: .visible
+            ) {
+                Button("清空全部失敗紀錄（\(failedItems.count) 筆）", role: .destructive) {
+                    Task { await performClearFailed() }
+                }
+                Button("取消", role: .cancel) {
+                    isConfirmingClearFailed = false
+                }
+            } message: {
+                Text("清空後將移除面板上的近期失敗與異常紀錄，且不會在下次輪詢時重複出現。")
+            }
             .sheet(item: $selectedTaskForLog) { task in
                 TaskLogViewerSheet(task: task, coordinator: coordinator) {
                     selectedTaskForLog = nil
@@ -160,6 +195,33 @@ struct BackgroundTasksSheetView: View {
         taskPendingKill = nil
         if ok {
             await reload()
+        }
+    }
+
+    private func performDeleteFailed(_ item: MacMiniAPIClient.TrackedTaskItem) async {
+        let previous = trackedTasks
+        deletingFailedTaskIds.insert(item.task_id)
+        if let current = trackedTasks {
+            let remaining = current.failed.filter { $0.task_id != item.task_id }
+            trackedTasks = MacMiniAPIClient.TrackedTasksResponse(running: current.running, failed: remaining)
+        }
+        let ok = await coordinator.apiClient.deleteFailedTask(taskId: item.task_id)
+        deletingFailedTaskIds.remove(item.task_id)
+        if !ok {
+            trackedTasks = previous
+        }
+    }
+
+    private func performClearFailed() async {
+        let previous = trackedTasks
+        isClearingFailed = true
+        if let current = trackedTasks {
+            trackedTasks = MacMiniAPIClient.TrackedTasksResponse(running: current.running, failed: [])
+        }
+        let ok = await coordinator.apiClient.clearFailedTasks()
+        isClearingFailed = false
+        if !ok {
+            trackedTasks = previous
         }
     }
 
@@ -236,6 +298,13 @@ struct BackgroundTasksSheetView: View {
                 } label: {
                     Label("終止", systemImage: "stop.fill")
                 }
+            } else if isError {
+                Button(role: .destructive) {
+                    Task { await performDeleteFailed(item) }
+                } label: {
+                    Label("刪除", systemImage: "trash")
+                }
+                .disabled(deletingFailedTaskIds.contains(item.task_id))
             }
         }
     }

@@ -154,3 +154,94 @@ def test_infer_history_source_recognizes_both_task_prefixes():
     assert main._infer_history_source("", ["task_report (task:123)"]) == "background_report"
     assert main._infer_history_source("", ["task_manager (task_123)", "status=成功完成"]) == "background_report"
     assert main._infer_history_source("", ["herdr_coordinator (w16:p1)"]) == "background_report"
+
+
+def test_delete_and_clear_failed_tasks_prevent_resurrection(tmp_path):
+    tasks_file = tmp_path / "background_tasks.json"
+    logs_dir = tmp_path / "task_logs"
+    logs_dir.mkdir(parents=True)
+
+    tasks_file.write_text(
+        json.dumps([
+            {
+                "task_id": "task_fail_1",
+                "pid": 999981,
+                "name": "Fail One",
+                "status": "FAILED",
+                "exit_code": 1,
+                "started_at": "2026-12-08 10:00:00",
+                "log_file": "data/task_logs/task_fail_1.log",
+            },
+            {
+                "task_id": "task_fail_2",
+                "pid": 999982,
+                "name": "Fail Two",
+                "status": "TTL_EXPIRED",
+                "started_at": "2026-12-08 10:05:00",
+                "log_file": "data/task_logs/task_fail_2.log",
+            },
+        ]),
+        encoding="utf-8",
+    )
+    # 模擬一筆已從 background_tasks.json 修剪掉、僅留存在 failed_tasks.json 的歷史失敗紀錄
+    failed_file = tmp_path / "failed_tasks.json"
+    failed_file.write_text(
+        json.dumps([
+            {
+                "task_id": "task_pruned_old",
+                "name": "Pruned Old Fail",
+                "status": "FAILED",
+                "started_at": "2026-12-01 09:00:00",
+            }
+        ]),
+        encoding="utf-8",
+    )
+
+    mgr = tm.TaskManager()
+    client = TestClient(main.app)
+    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
+         patch.object(tm, "TASK_LOGS_DIR", logs_dir), \
+         patch.object(tm, "task_manager", mgr), \
+         patch("main.settings.API_KEY", ""):
+        # 1. 首次掃描歸檔 task_fail_1 與 task_fail_2，連同既有 task_pruned_old 共 3 筆
+        mgr.list_tasks(include_finished=True)
+        assert len(mgr.list_failed_tasks()) == 3
+
+        # 2. 非法 task_id 攔截
+        bad_del = client.delete("/api/tasks/failed/..%2Fsecret")
+        assert bad_del.status_code in (400, 404)
+
+        # 3. 單筆刪除已修剪的歷史失敗紀錄（不應建立第三份忽略檔，且不影響 background_tasks.json）
+        del_pruned = client.delete("/api/tasks/failed/task_pruned_old")
+        assert del_pruned.status_code == 200
+        assert del_pruned.json() == {"ok": True, "deleted": True}
+        assert list(tmp_path.glob("*.json")) and len(list(tmp_path.glob("*.json"))) == 2
+
+        # 4. 單筆刪除仍在 background_tasks.json 中的失敗任務
+        del_one = client.delete("/api/tasks/failed/task_fail_1")
+        assert del_one.status_code == 200
+        assert del_one.json() == {"ok": True, "deleted": True}
+
+        # 5. 不存在 ID 冪等刪除
+        del_again = client.delete("/api/tasks/failed/task_fail_1")
+        assert del_again.status_code == 200
+        assert del_again.json() == {"ok": True, "deleted": False}
+
+        # 6. 再次執行 list_tasks() 与直接呼叫 _record_failed_tasks()，task_fail_1 不得復活
+        mgr.list_tasks(include_finished=True)
+        saved_tasks = json.loads(tasks_file.read_text(encoding="utf-8"))
+        t1_record = next(t for t in saved_tasks if t["task_id"] == "task_fail_1")
+        assert t1_record.get("dismissed_failed") is True
+        mgr._record_failed_tasks(saved_tasks)
+        remaining_ids = [t["task_id"] for t in mgr.list_failed_tasks()]
+        assert remaining_ids == ["task_fail_2"]
+
+        # 7. 批次清空所有失敗紀錄
+        clear_resp = client.delete("/api/tasks/failed")
+        assert clear_resp.status_code == 200
+        assert clear_resp.json() == {"ok": True, "deleted_count": 1}
+        assert mgr.list_failed_tasks() == []
+
+        # 8. 清空後再次輪詢 list_tasks()，task_fail_2 亦不得復活
+        mgr.list_tasks(include_finished=True)
+        assert mgr.list_failed_tasks() == []
