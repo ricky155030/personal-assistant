@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.26",
+          "buildVersion": "291",
+          "date": "2026-12-08T03:37:56Z",
+          "localizedDescription": "優化 Herdr 派工督工卡片操作列（新增任務 ID 膠囊、帶入主對話討論與底部中止按鈕），並升級 Backlog 支援建立/修改雙時間排序及移除已派工狀態",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.26/MacMiniAssistant.ipa",
+          "size": 6399582,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.25",
           "buildVersion": "290",
           "date": "2026-12-08T01:46:41Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "verify cumulative elapsed time",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.17/MacMiniAssistant.ipa",
           "size": 6053600,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.16",
-          "buildVersion": "269",
-          "date": "2026-12-07T07:39:07Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.16/MacMiniAssistant.ipa",
-          "size": 6045871,
           "minOSVersion": "17.0"
         }
       ]
