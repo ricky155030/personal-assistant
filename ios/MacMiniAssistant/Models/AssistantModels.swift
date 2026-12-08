@@ -1105,6 +1105,10 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         status == "completed"
     }
 
+    public var isNeedsAttention: Bool {
+        status == "failed" || status == "needs_attention"
+    }
+
     public var isArchived: Bool {
         status == "archived"
     }
@@ -1119,6 +1123,7 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         switch status {
         case "archived": return "已結案歸檔"
         case "waiting_decision": return "待您決策"
+        case "failed", "needs_attention": return "待處理"
         case "completed": return "完工待檢閱"
         case "retrying": return "重修 \(retryCount)/\(maxRetries)"
         default: return "執行中"

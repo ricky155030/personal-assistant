@@ -5730,6 +5730,9 @@ private struct PendingActionsSheetView: View {
         if item.isWaitingDecision {
             return ("待您決策", .orange)
         }
+        if item.isNeedsAttention {
+            return ("待處理", Color(red: 1.0, green: 0.36, blue: 0.24))
+        }
         if item.isCompleted {
             return ("完工待檢閱", .cyan)
         }
@@ -5753,7 +5756,7 @@ private struct PendingActionsSheetView: View {
         if isHistoryTab || item.isArchived {
             return false
         }
-        return item.isWaitingDecision || item.isRetrying
+        return item.isWaitingDecision || item.isRetrying || item.isNeedsAttention
     }
 
     private func toggleCardExpansion(_ item: PendingActionItem, isHistoryTab: Bool) {

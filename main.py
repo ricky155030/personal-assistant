@@ -457,7 +457,7 @@ def _inject_herdr_action_citations(user_query: str) -> str:
     return f"{text}\n\n【系統自動補齊派工任務完整脈絡】\n{joined}"
 
 def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
-    """回傳 (需主人注意的決策/完工待檢閱數, 執行中工人數)"""
+    """回傳 (需主人注意的決策/完工待檢閱/待處理數, 執行中工人數)"""
     attention = 0
     working = 0
     for x in items:
@@ -465,6 +465,7 @@ def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
         if st in ("working", "retrying"):
             working += 1
         else:
+            # waiting_decision / completed / failed / needs_attention 皆計入需主人注意
             attention += 1
     return attention, working
 
@@ -631,7 +632,7 @@ def _upsert_pending_action(
             "ephemeral": bool(ephemeral) if ephemeral is not None else bool((existing or {}).get("ephemeral", False)),
             "cwd": (cwd or "").strip() or ((existing or {}).get("cwd") or ""),
             "watch_task_id": (watch_task_id or "").strip() or ((existing or {}).get("watch_task_id") or ""),
-            "reject_reason": (reject_reason or "").strip() if effective_status == "retrying" or (reject_reason or "").strip() else ("" if effective_status in ("completed", "working") else ((existing or {}).get("reject_reason") or "")),
+            "reject_reason": (reject_reason or "").strip() if effective_status in ("retrying", "failed", "needs_attention") or (reject_reason or "").strip() else ("" if effective_status in ("completed", "working") else ((existing or {}).get("reject_reason") or "")),
             "round_no": round_no,
             "rounds": rounds,
             "session_id": (session_id or "").strip() or ((existing or {}).get("session_id") or ""),

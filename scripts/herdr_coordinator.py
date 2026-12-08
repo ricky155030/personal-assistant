@@ -505,24 +505,72 @@ def merge_and_cleanup_worktree(
     )
     ahead = int((rev_cnt.stdout or "0").strip() or "0")
     if ahead > 0:
-        merge_proc = subprocess.run(
-            ["git", "merge", "--ff-only", branch_name],
+        allowed_dirty_files = {
+            "ios/MacMiniAssistant.xcodeproj/project.pbxproj",
+            "ios/MacMiniAssistant/Info.plist",
+            "ios/MacMiniAssistantShare/Info.plist",
+            "ios/MacMiniAssistantWidget/Info.plist",
+            "ios/apps.json",
+            "static/apps.json",
+            "ios/project.yml",
+        }
+        repo_status = subprocess.run(
+            ["git", "status", "--porcelain"],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
-            timeout=20.0,
+            timeout=10.0,
         )
-        if merge_proc.returncode != 0:
-            err = (merge_proc.stderr or merge_proc.stdout or "ff_merge_failed").strip()[:600]
-            return {
-                "success": False,
-                "conflict": True,
-                "error": f"merge_failed: {err}",
-                "branch_name": branch_name,
-                "worktree_cwd": str(wt_path),
-                "changed_files": changed_files,
-            }
+        dirty_paths: List[str] = []
+        for raw_line in (repo_status.stdout or "").splitlines():
+            if len(raw_line) < 4:
+                continue
+            path_part = raw_line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            path_part = path_part.strip('"')
+            if path_part:
+                dirty_paths.append(path_part)
 
+        stashed_ios_version = False
+        if dirty_paths and all(p in allowed_dirty_files for p in dirty_paths):
+            stash_proc = subprocess.run(
+                ["git", "stash", "push", "-u", "-m", "herdr-auto-stash-ios-version", "--", *dirty_paths],
+                cwd=str(repo_path),
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            if stash_proc.returncode == 0 and "No local changes to save" not in (stash_proc.stdout or ""):
+                stashed_ios_version = True
+
+        try:
+            merge_proc = subprocess.run(
+                ["git", "merge", "--ff-only", branch_name],
+                cwd=str(repo_path),
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+            )
+            if merge_proc.returncode != 0:
+                err = (merge_proc.stderr or merge_proc.stdout or "ff_merge_failed").strip()[:600]
+                return {
+                    "success": False,
+                    "conflict": True,
+                    "error": f"merge_failed: {err}",
+                    "branch_name": branch_name,
+                    "worktree_cwd": str(wt_path),
+                    "changed_files": changed_files,
+                }
+        finally:
+            if stashed_ios_version:
+                subprocess.run(
+                    ["git", "stash", "pop"],
+                    cwd=str(repo_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
     # 4. 合併確認完成後立即移除 Worktree 與刪除暫存分支釋放空間
     subprocess.run(
         ["git", "worktree", "remove", "--force", str(wt_path)],
@@ -3152,6 +3200,9 @@ def _finalize_watch_completion(
     ctx_meta = extract_session_context_metadata(agent=agent, agent_info=agent_info)
 
     merge_conflict_alert = ""
+    final_status = "completed"
+    final_live_preview = "✅ 驗收通過，等待主人檢閱或續派"
+    final_reject_reason = ""
     if auto_review and task_prompt:
         cwd = agent_info.get("cwd") or agent_info.get("foreground_cwd")
         git_evidence = collect_workspace_evidence(cwd, baseline_commit=baseline_commit)
@@ -3204,6 +3255,9 @@ def _finalize_watch_completion(
             return {"action": "retry", "new_baseline": new_baseline, "reject_reason": feedback.strip()[:300]}
 
         if verdict == "REJECT":
+            final_status = "needs_attention"
+            final_reject_reason = feedback.strip()[:300]
+            final_live_preview = f"⚠️ 已達最大重修次數 ({max_retries} 次) 仍未通過驗收，請主人介入"
             final_text = f"⚠️ 已達最大重修次數 ({max_retries} 次) 仍未完全通過驗收：\n{feedback}\n\n最後摘要：\n{reviewed_summary}"
         else:
             final_text = reviewed_summary
@@ -3222,6 +3276,9 @@ def _finalize_watch_completion(
                     )
                     if not merge_res.get("success"):
                         merge_conflict_alert = str(merge_res.get("error") or "worktree rebase conflict")
+                        final_status = "needs_attention"
+                        final_reject_reason = merge_conflict_alert[:300]
+                        final_live_preview = f"⚠️ Worktree 自動合流衝突，已保留分支 `{br_name}` 請主人介入"
                         final_text = f"⚠️ 驗收通過但 Worktree 自動 Rebase 合併發生衝突，已保留分支 `{br_name}` 請主人介入：\n{merge_conflict_alert}\n\n{final_text}"
                     else:
                         run_project_aware_post_pipeline(
@@ -3239,23 +3296,24 @@ def _finalize_watch_completion(
             title=workspace_label,
             question_text=final_text,
             options=[],
-            status="completed",
+            status=final_status,
             task_prompt=task_prompt,
             summary=final_text,
             elapsed_seconds=elapsed_seconds,
             tool_count=len(tool_calls),
             tool_calls=tool_calls[-8:],
-            live_preview="✅ 驗收通過，等待主人檢閱或續派",
+            live_preview=final_live_preview,
             terminal_tail=terminal_tail,
             retry_count=retries_used,
             max_retries=max_retries,
+            reject_reason=final_reject_reason,
             session_id=ctx_meta["session_id"],
             model_name=ctx_meta["model_name"],
             thinking_level=ctx_meta["thinking_level"],
             context_tokens=ctx_meta["context_tokens"],
         )
     notify_completion(agent, final_text, name=name, agent_info=agent_info)
-    is_task_error = final_text.lstrip().startswith("⚠️")
+    is_task_error = final_status != "completed" or final_text.lstrip().startswith("⚠️")
     batch_entry: Optional[Dict[str, Any]] = None
     batch_all_done = False
     if batch_id:
@@ -3263,7 +3321,7 @@ def _finalize_watch_completion(
             batch_id=batch_id,
             agent=agent,
             display_title=display_title,
-            status="completed",
+            status=final_status,
             summary=final_text,
             batch_total=batch_total,
         )
@@ -3310,7 +3368,7 @@ def _finalize_watch_completion(
     return {
         "action": "done",
         "result": {
-            "status": "completed",
+            "status": final_status,
             "agent": agent,
             "summary": final_text,
             "retries_used": retries_used,

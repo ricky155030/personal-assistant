@@ -2483,3 +2483,105 @@ def test_watch_agent_retry_spawns_fresh_stateless_review_agent_from_baseline(tmp
     assert "還原 test_mod.py" in mock_submit.call_args.args[1]
     # 僅在最終通過時向主大腦彙報精簡摘要
     mock_brain_report.assert_called_once()
+
+
+def test_merge_and_cleanup_worktree_auto_stashes_ios_version_files_and_blocks_code_dirty(tmp_path):
+    """主倉庫僅有 iOS 版號或軟體源未提交異動時應自動 stash push/pop 合流；若有業務程式碼髒檔則維持安全攔截。"""
+    import subprocess
+    from scripts.herdr_coordinator import create_task_worktree, merge_and_cleanup_worktree
+
+    repo = tmp_path / "ios-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True)
+
+    (repo / ".gitignore").write_text(".worktrees/\n", encoding="utf-8")
+    (repo / "ios" / "MacMiniAssistant").mkdir(parents=True)
+    (repo / "static").mkdir(parents=True)
+    (repo / "ios" / "apps.json").write_text('{"version": "1.0.0"}\n', encoding="utf-8")
+    (repo / "static" / "apps.json").write_text('{"version": "1.0.0"}\n', encoding="utf-8")
+    (repo / "ios" / "MacMiniAssistant" / "Info.plist").write_text("<plist>1</plist>\n", encoding="utf-8")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # 1. 建立隔離 worktree 並修改業務程式
+    wt1 = create_task_worktree(str(repo), "ios-version-stash")
+    assert wt1["success"] is True
+    wt1_path = Path(wt1["worktree_cwd"])
+    (wt1_path / "feature.py").write_text("ok = True\n", encoding="utf-8")
+
+    # 在主倉庫製造僅限 iOS 版號 / apps.json 的未提交異動
+    (repo / "ios" / "apps.json").write_text('{"version": "1.0.1"}\n', encoding="utf-8")
+    (repo / "static" / "apps.json").write_text('{"version": "1.0.1"}\n', encoding="utf-8")
+    (repo / "ios" / "MacMiniAssistant" / "Info.plist").write_text("<plist>2</plist>\n", encoding="utf-8")
+
+    merged = merge_and_cleanup_worktree(
+        worktree_cwd=str(wt1_path),
+        repo_cwd=str(repo),
+        branch_name=wt1["branch_name"],
+        commit_message="feat: add feature with dirty ios version",
+    )
+    assert merged["success"] is True
+    assert (repo / "feature.py").read_text(encoding="utf-8") == "ok = True\n"
+    # 確認 stash pop 已還原主倉庫的版號未提交異動
+    assert (repo / "ios" / "apps.json").read_text(encoding="utf-8") == '{"version": "1.0.1"}\n'
+    assert (repo / "static" / "apps.json").read_text(encoding="utf-8") == '{"version": "1.0.1"}\n'
+
+    # 2. 若主倉庫存在業務程式碼髒檔（app.py），不觸發自動 stash，無碰撞時快進合併仍保留本地髒檔
+    wt2 = create_task_worktree(str(repo), "keep-code-dirty-without-stash")
+    assert wt2["success"] is True
+    wt2_path = Path(wt2["worktree_cwd"])
+    (wt2_path / "other.py").write_text("y = 2\n", encoding="utf-8")
+    (repo / "app.py").write_text("x = 999\n", encoding="utf-8")
+
+    kept = merge_and_cleanup_worktree(
+        worktree_cwd=str(wt2_path),
+        repo_cwd=str(repo),
+        branch_name=wt2["branch_name"],
+    )
+    assert kept["success"] is True
+    assert (repo / "other.py").read_text(encoding="utf-8") == "y = 2\n"
+    assert (repo / "app.py").read_text(encoding="utf-8") == "x = 999\n"
+
+def test_watch_agent_max_retries_failure_sets_needs_attention_and_counts(tmp_path):
+    """重修達上限仍 REJECT 時，應寫入 needs_attention 狀態、警示 live_preview，並計入 attention。"""
+    import main as app_main
+    from scripts.herdr_coordinator import _finalize_watch_completion
+
+    agent_info = {"agent": "omp-fail", "pane_id": "w9:p1", "cwd": str(tmp_path), "agent_status": "idle"}
+    pushed_payloads = []
+
+    with patch("scripts.herdr_coordinator.read_session_turns", return_value={"tool_calls": ["edit"], "total_lines": 10}), \
+         patch("scripts.herdr_coordinator.extract_completion_summary", return_value="嘗試修改但測試仍失敗"), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "REJECT", "summary": "仍缺測試", "feedback": "pytest 失敗"}), \
+         patch("scripts.herdr_coordinator._push_pending_action", side_effect=lambda **kw: pushed_payloads.append(kw)), \
+         patch("scripts.herdr_coordinator.notify_completion"), \
+         patch("scripts.herdr_coordinator.record_task_to_history_and_memory"), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report"):
+        outcome = _finalize_watch_completion(
+            agent="omp-fail",
+            visible_text="done",
+            agent_info=agent_info,
+            name="修復失敗測試",
+            task_prompt="修復某功能",
+            criteria="pytest pass",
+            baseline_lines=0,
+            retries_used=3,
+            max_retries=3,
+            auto_review=True,
+            batch_id=None,
+            batch_total=None,
+        )
+
+    assert outcome["action"] == "done"
+    assert outcome["result"]["status"] == "needs_attention"
+    assert len(pushed_payloads) == 1
+    assert pushed_payloads[0]["status"] == "needs_attention"
+    assert "已達最大重修次數" in pushed_payloads[0]["live_preview"]
+
+    attention, working = app_main._compute_action_counts([{"status": pushed_payloads[0]["status"]}])
+    assert attention == 1
+    assert working == 0
