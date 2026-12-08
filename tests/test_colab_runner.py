@@ -167,6 +167,8 @@ def test_execute_job_always_stops_vm_and_delivers_to_assistant_app_only(tmp_path
     in_img.write_bytes(b"fake-jpg-bytes")
     script = tmp_path / "job.py"
     script.write_text("print('hi')\n", encoding="utf-8")
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
 
     job_dir = tmp_path / "job_state"
     job_dir.mkdir()
@@ -185,7 +187,7 @@ def test_execute_job_always_stops_vm_and_delivers_to_assistant_app_only(tmp_path
                 "auth": "adc",
                 "generate_gallery": True,
                 "task_prompt": "測試把臉修小",
-                "colab_bin": "/usr/local/bin/colab",
+                "colab_bin": str(tmp_path / "colab"),
             }
         ),
         encoding="utf-8",
@@ -249,6 +251,8 @@ def test_execute_job_always_stops_vm_and_delivers_to_assistant_app_only(tmp_path
 def test_execute_job_guarantees_vm_stop_even_when_remote_script_fails(tmp_path):
     script = tmp_path / "bad_job.py"
     script.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
 
     job_dir = tmp_path / "job_fail"
     job_dir.mkdir()
@@ -266,7 +270,7 @@ def test_execute_job_guarantees_vm_stop_even_when_remote_script_fails(tmp_path):
                 "timeout_sec": 300,
                 "auth": "oauth2",
                 "generate_gallery": True,
-                "colab_bin": "/usr/local/bin/colab",
+                "colab_bin": str(tmp_path / "colab"),
             }
         ),
         encoding="utf-8",
