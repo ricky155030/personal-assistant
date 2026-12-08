@@ -5732,21 +5732,6 @@ private struct PendingActionsSheetView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if item.isWorking && !isHistoryTab {
-                        Button(action: {
-                            submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
-                        }) {
-                            Text("中止")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.red.opacity(0.95))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(Color.red.opacity(0.16)))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isBusy)
-                    }
-
                     Button(action: {
                         toggleCardExpansion(item, isHistoryTab: isHistoryTab)
                     }) {
@@ -6207,32 +6192,82 @@ private struct PendingActionsSheetView: View {
                 }
             }
 
-            // 9. 卡片底部全寬操作按鈕（結案關窗 / 結案歸檔 / 歸檔 / 刪除）
+            // 9. 卡片底部操作列（執行中平行並排「中止」與「歸檔」；其餘狀態為全寬操作按鈕）
             let isCompletedPrimary = item.isCompleted && !isHistoryTab
             let archiveTitle = isHistoryTab
                 ? "刪除紀錄"
                 : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
-            Button(action: {
-                submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
-            }) {
-                HStack(spacing: 6) {
-                    Text(archiveTitle)
-                        .font(.system(size: 13, weight: .bold))
-                }
-                .foregroundColor(isCompletedPrimary ? .cyan : .white.opacity(0.75))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isCompletedPrimary ? Color.cyan.opacity(0.18) : Color.white.opacity(0.06))
-                        .overlay(
+            if item.isWorking && !isHistoryTab {
+                HStack(spacing: 8) {
+                    Button(action: {
+                        submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
+                    }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 12))
+                            Text("中止")
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundColor(.red.opacity(0.95))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(isCompletedPrimary ? Color.cyan.opacity(0.45) : Color.white.opacity(0.12), lineWidth: 1)
+                                .fill(Color.red.opacity(0.16))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(Color.red.opacity(0.42), lineWidth: 1)
+                                )
                         )
-                )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+
+                    Button(action: {
+                        submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: false)
+                    }) {
+                        HStack(spacing: 6) {
+                            Text(archiveTitle)
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+            } else {
+                Button(action: {
+                    submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
+                }) {
+                    HStack(spacing: 6) {
+                        Text(archiveTitle)
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    .foregroundColor(isCompletedPrimary ? .cyan : .white.opacity(0.75))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isCompletedPrimary ? Color.cyan.opacity(0.18) : Color.white.opacity(0.06))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isCompletedPrimary ? Color.cyan.opacity(0.45) : Color.white.opacity(0.12), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
             }
-            .buttonStyle(.plain)
-            .disabled(isBusy)
         }
         .padding(14)
         .background(
