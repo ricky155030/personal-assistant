@@ -190,6 +190,7 @@ struct HandsFreeMainView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var quotedMessage: ChatMessage? = nil
     @State private var discussingBacklogItem: BacklogItem? = nil
+    @State private var discussingActionItem: PendingActionItem? = nil
     @State private var readingBacklogSpecItem: BacklogItem? = nil
     @State private var herdrProjects: [HerdrProjectInfo] = []
     @State private var showMentionPicker: Bool = false
@@ -397,6 +398,16 @@ struct HandsFreeMainView: View {
                                 )
                             }
                         }
+                    }
+                },
+                onDiscussAction: { item in
+                    haptic.impactOccurred()
+                    quotedMessage = nil
+                    discussingBacklogItem = nil
+                    discussingActionItem = item
+                    showPendingActionsSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        isInputFocused = true
                     }
                     return ok
                 }
@@ -2307,6 +2318,73 @@ struct HandsFreeMainView: View {
                                 .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
                         )
                 )
+            if let actionItem = discussingActionItem {
+                HStack(spacing: 8) {
+                    Rectangle()
+                        .fill(Color.orange)
+                        .frame(width: 3)
+                        .cornerRadius(2)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            if !actionItem.shortId.isEmpty {
+                                Text("#\(actionItem.shortId)")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(0.18))
+                                    .clipShape(Capsule())
+                            }
+
+                            Text(actionItem.displayStatusLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.cyan.opacity(0.16))
+                                .clipShape(Capsule())
+
+                            if !actionItem.agent.isEmpty {
+                                Text("@\(actionItem.agent)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.8))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.white.opacity(0.1))
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        Text(actionItem.displayTaskTitle)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    Button(action: {
+                        haptic.impactOccurred()
+                        discussingActionItem = nil
+                    }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(Color(white: 0.55))
+                    }
+                    .accessibilityLabel("取消引用派工任務")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.orange.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.orange.opacity(0.32), lineWidth: 1)
+                        )
+                )
+            }
             }
 
             if coordinator.isFetchingLocation || coordinator.pendingLocationLabel != nil || !coordinator.pendingFiles.isEmpty {
@@ -2577,8 +2655,8 @@ struct HandsFreeMainView: View {
                         || !coordinator.pendingImagesData.isEmpty
                         || coordinator.pendingImageData != nil
                         || !coordinator.pendingFiles.isEmpty
-                        || coordinator.pendingLocationLabel != nil
-                        || discussingBacklogItem != nil {
+                        || discussingBacklogItem != nil
+                        || discussingActionItem != nil {
                         // 有文字或已附加照片時：顯示藍色 ↑ 送出按鈕（若輸入框含 @已知專案，自動夾帶專案路徑與派工討論標記送交主大腦）
                         Button(action: {
                             haptic.impactOccurred()
@@ -2625,6 +2703,14 @@ struct HandsFreeMainView: View {
                                     }
                                 }
                                 discussingBacklogItem = nil
+                            if let actionItem = discussingActionItem {
+                                let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let shortTag = actionItem.shortId.isEmpty ? actionItem.id : actionItem.shortId
+                                let agentTag = actionItem.agent.isEmpty ? "" : "｜代理: @\(actionItem.agent)"
+                                let header = "[引用派工 #\(shortTag)]（ID: \(actionItem.id)｜狀態: \(actionItem.displayStatusLabel)\(agentTag)｜標題：\(actionItem.displayTaskTitle)）"
+                                coordinator.textInput = userText.isEmpty ? header : "\(header)\n\(userText)"
+                                discussingActionItem = nil
+                            }
                             }
                             let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
                             let mentionedProjects = matchedHerdrProjects(in: userText)
@@ -5422,6 +5508,7 @@ private struct PendingActionsSheetView: View {
     @Binding var subagents: [ActiveSubagentItem]
     let onRefresh: () async -> Void
     let onResolve: (PendingActionItem, String, Bool, String?) async -> Bool
+    let onDiscussAction: (PendingActionItem) -> Void
 
     private enum HubTab: String, CaseIterable {
         case active = "active"
@@ -5440,6 +5527,7 @@ private struct PendingActionsSheetView: View {
     @State private var selectedSubagentForLog: ActiveSubagentItem? = nil
     @State private var selectableTextItem: SelectableTextItem? = nil
     @State private var isRefreshing: Bool = false
+    @State private var copiedActionId: String? = nil
 
     var body: some View {
         NavigationStack {
@@ -5744,78 +5832,107 @@ private struct PendingActionsSheetView: View {
                     .buttonStyle(.plain)
                 }
 
-                Button(action: {
-                    toggleCardExpansion(item, isHistoryTab: isHistoryTab)
-                }) {
-                    HStack(spacing: 6) {
-                        Text(st.label)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(st.color)
+                HStack(spacing: 6) {
+                    if !item.shortId.isEmpty {
+                        let isCopied = (copiedActionId == item.id)
+                        Button(action: {
+                            UIPasteboard.general.string = item.id
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            copiedActionId = item.id
+                            let targetId = item.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                if copiedActionId == targetId {
+                                    copiedActionId = nil
+                                }
+                            }
+                        }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: isCopied ? "checkmark" : "number")
+                                    .font(.system(size: 9, weight: .bold))
+                                Text(isCopied ? "已複製" : "#\(item.shortId)")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            }
+                            .foregroundColor(isCopied ? .green : .white.opacity(0.88))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(Capsule().fill(st.color.opacity(0.16)))
+                            .background(Capsule().fill(isCopied ? Color.green.opacity(0.18) : Color.white.opacity(0.1)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("複製完整派工編號 \(item.id)")
+                    }
 
-                        if item.roundNo > 1 {
-                            Text("第 \(item.roundNo) 輪")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.cyan)
-                                .padding(.horizontal, 6)
+                    Button(action: {
+                        toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                    }) {
+                        HStack(spacing: 6) {
+                            Text(st.label)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(st.color)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                        }
+                                .background(Capsule().fill(st.color.opacity(0.16)))
 
-                        if !timeLabel.isEmpty {
-                            HStack(spacing: 3) {
-                                Image(systemName: "clock")
-                                    .font(.system(size: 9.5))
-                                Text(timeLabel)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            if item.roundNo > 1 {
+                                Text("第 \(item.roundNo) 輪")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
                             }
-                            .foregroundColor(.white.opacity(0.6))
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
 
-                        if !item.isWorking {
-                            let totalElapsedStr = formatElapsed(item.effectiveElapsedSeconds)
-                            if !totalElapsedStr.isEmpty {
+                            if !timeLabel.isEmpty {
                                 HStack(spacing: 3) {
-                                    Image(systemName: "timer")
+                                    Image(systemName: "clock")
                                         .font(.system(size: 9.5))
-                                    Text(totalElapsedStr)
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    Text(timeLabel)
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                 }
-                                .foregroundColor(.cyan.opacity(0.85))
+                                .foregroundColor(.white.opacity(0.6))
                                 .fixedSize(horizontal: true, vertical: false)
                             }
-                        }
 
-                        if (isHistoryTab || item.isArchived || item.isCompleted) && item.toolCount > 0 {
-                            HStack(spacing: 3) {
-                                Image(systemName: "wrench.and.screwdriver")
-                                    .font(.system(size: 9))
-                                Text("\(item.toolCount) 次")
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            if !item.isWorking {
+                                let totalElapsedStr = formatElapsed(item.effectiveElapsedSeconds)
+                                if !totalElapsedStr.isEmpty {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "timer")
+                                            .font(.system(size: 9.5))
+                                        Text(totalElapsedStr)
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    }
+                                    .foregroundColor(.cyan.opacity(0.85))
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
                             }
-                            .foregroundColor(.white.opacity(0.62))
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
 
-                        if showWorkspaceSubtitle {
-                            HStack(spacing: 3) {
-                                Image(systemName: "terminal")
-                                    .font(.system(size: 9))
-                                Text(workspaceSubtitle)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                            if (isHistoryTab || item.isArchived || item.isCompleted) && item.toolCount > 0 {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "wrench.and.screwdriver")
+                                        .font(.system(size: 9))
+                                    Text("\(item.toolCount) 次")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                }
+                                .foregroundColor(.white.opacity(0.62))
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            .foregroundColor(.white.opacity(0.55))
+
+                            if showWorkspaceSubtitle {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "terminal")
+                                        .font(.system(size: 9))
+                                    Text(workspaceSubtitle)
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .foregroundColor(.white.opacity(0.55))
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-            }
 
             // 1.5 模型 / 思考強度 / Token / Session ID 自動換行規格膠囊列（防截斷）
             if hasMetaPills {
@@ -6192,13 +6309,37 @@ private struct PendingActionsSheetView: View {
                 }
             }
 
-            // 9. 卡片底部操作列（執行中平行並排「中止」與「歸檔」；其餘狀態為全寬操作按鈕）
+            // 9. 卡片底部操作列（帶入討論 + 執行中「中止」＋ 結案關窗 / 結案歸檔 / 歸檔 / 刪除）
             let isCompletedPrimary = item.isCompleted && !isHistoryTab
             let archiveTitle = isHistoryTab
                 ? "刪除紀錄"
                 : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
-            if item.isWorking && !isHistoryTab {
-                HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button(action: {
+                    onDiscussAction(item)
+                }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("帶入討論")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.orange.opacity(0.15))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(Color.orange.opacity(0.4), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
+
+                if item.isWorking && !isHistoryTab {
                     Button(action: {
                         submit(item: item, answer: "", dismiss: false, actionMode: "abort", isFromHistory: false)
                     }) {
@@ -6222,30 +6363,8 @@ private struct PendingActionsSheetView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isBusy)
-
-                    Button(action: {
-                        submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: false)
-                    }) {
-                        HStack(spacing: 6) {
-                            Text(archiveTitle)
-                                .font(.system(size: 13, weight: .bold))
-                        }
-                        .foregroundColor(.white.opacity(0.75))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
                 }
-            } else {
+
                 Button(action: {
                     submit(item: item, answer: "", dismiss: true, actionMode: nil, isFromHistory: isHistoryTab)
                 }) {
@@ -6268,7 +6387,6 @@ private struct PendingActionsSheetView: View {
                 .buttonStyle(.plain)
                 .disabled(isBusy)
             }
-        }
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)

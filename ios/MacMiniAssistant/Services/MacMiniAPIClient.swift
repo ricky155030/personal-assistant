@@ -1041,6 +1041,27 @@ public final class MacMiniAPIClient {
         return payload.actions
     }
 
+    /// 查詢單筆 Herdr 派工任務詳情（支援完整 act_<ts>_<6hex> 或末 6 碼短碼）
+    public func fetchPendingAction(id: String) async -> PendingActionItem? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let encodedId = id.trimmingCharacters(in: .whitespacesAndNewlines).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        guard !encodedId.isEmpty, let url = URL(string: "\(cleanBase)/api/actions/pending/\(encodedId)") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(PendingActionDetailResponse.self, from: data)
+            return decoded.action
+        } catch {
+            return nil
+        }
+    }
+
     /// 取得目前正在工作中的 agy 子代理清單（已結束者不回傳）
     public func fetchActiveSubagents() async -> [ActiveSubagentItem] {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

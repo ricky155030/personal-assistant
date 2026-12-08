@@ -1108,6 +1108,22 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public var isArchived: Bool {
         status == "archived"
     }
+
+    public var shortId: String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return String(trimmed.suffix(6))
+    }
+
+    public var displayStatusLabel: String {
+        switch status {
+        case "archived": return "已結案歸檔"
+        case "waiting_decision": return "待您決策"
+        case "completed": return "完工待檢閱"
+        case "retrying": return "重修 \(retryCount)/\(maxRetries)"
+        default: return "執行中"
+        }
+    }
     public var displayTaskTitle: String {
         let trimmedTitle = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedTitle.isEmpty {
@@ -1264,6 +1280,11 @@ public struct PendingActionsResponse: Codable, Sendable {
     public let working_count: Int?
     public let history: [PendingActionItem]?
     public let dispatched_to: String?
+}
+
+public struct PendingActionDetailResponse: Codable, Sendable {
+    public let status: String?
+    public let action: PendingActionItem
 }
 
 public struct ArtifactItem: Codable, Identifiable, Equatable, Sendable {
