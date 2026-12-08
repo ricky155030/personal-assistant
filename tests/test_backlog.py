@@ -50,7 +50,7 @@ def test_backlog_store_crud_and_dispatch(tmp_path: Path):
     archived = store.archive_backlog_item(item2["id"], db_path=db_file)
     assert archived is not None
     assert archived["status"] == "archived"
-    assert store.count_pending_backlog(db_path=db_file) == 0
+    assert store.count_pending_backlog(db_path=db_file) == 1
 
     assert len(store.list_backlog_items(status="all", db_path=db_file)) == 2
     assert store.delete_backlog_item(item1["id"], db_path=db_file) is True

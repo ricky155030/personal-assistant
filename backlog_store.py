@@ -120,6 +120,7 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "id": row["id"],
         "title": row["title"],
         "project": row["project"],
+        "source_query": row["source_query"] if "source_query" in keys else "",
         "context": row["context"],
         "status": "ready" if str(row["status"] or "").strip().lower() == "dispatched" else row["status"],
         "dispatch_task_id": row["dispatch_task_id"],

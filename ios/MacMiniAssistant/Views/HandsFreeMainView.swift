@@ -399,6 +399,7 @@ struct HandsFreeMainView: View {
                             }
                         }
                     }
+                    return ok
                 },
                 onDiscussAction: { item in
                     haptic.impactOccurred()
@@ -409,7 +410,6 @@ struct HandsFreeMainView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                         isInputFocused = true
                     }
-                    return ok
                 }
             )
             .presentationDetents([.medium, .large])
@@ -2318,6 +2318,7 @@ struct HandsFreeMainView: View {
                                 .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
                         )
                 )
+            }
             if let actionItem = discussingActionItem {
                 HStack(spacing: 8) {
                     Rectangle()
@@ -2384,7 +2385,6 @@ struct HandsFreeMainView: View {
                                 .stroke(Color.orange.opacity(0.32), lineWidth: 1)
                         )
                 )
-            }
             }
 
             if coordinator.isFetchingLocation || coordinator.pendingLocationLabel != nil || !coordinator.pendingFiles.isEmpty {
@@ -2703,6 +2703,7 @@ struct HandsFreeMainView: View {
                                     }
                                 }
                                 discussingBacklogItem = nil
+                            }
                             if let actionItem = discussingActionItem {
                                 let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let shortTag = actionItem.shortId.isEmpty ? actionItem.id : actionItem.shortId
@@ -2710,7 +2711,6 @@ struct HandsFreeMainView: View {
                                 let header = "[引用派工 #\(shortTag)]（ID: \(actionItem.id)｜狀態: \(actionItem.displayStatusLabel)\(agentTag)｜標題：\(actionItem.displayTaskTitle)）"
                                 coordinator.textInput = userText.isEmpty ? header : "\(header)\n\(userText)"
                                 discussingActionItem = nil
-                            }
                             }
                             let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
                             let mentionedProjects = matchedHerdrProjects(in: userText)
@@ -5933,6 +5933,7 @@ private struct PendingActionsSheetView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
 
             // 1.5 模型 / 思考強度 / Token / Session ID 自動換行規格膠囊列（防截斷）
             if hasMetaPills {
@@ -6387,6 +6388,7 @@ private struct PendingActionsSheetView: View {
                 .buttonStyle(.plain)
                 .disabled(isBusy)
             }
+        }
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
