@@ -30,7 +30,7 @@ import subprocess
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 
 try:
     import fcntl as _fcntl
@@ -614,17 +614,37 @@ class TaskStoreError(Exception):
 
 
 class TaskManager:
-    def __init__(self):
-        TASK_LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        if not TASKS_JSON_PATH.exists():
-            self._save_tasks([])
+    def __init__(
+        self,
+        tasks_json_path: Optional[Union[Path, str]] = None,
+        task_logs_dir: Optional[Union[Path, str]] = None,
+    ):
+        self._tasks_json_path: Optional[Path] = Path(tasks_json_path) if tasks_json_path is not None else None
+        self._task_logs_dir: Optional[Path] = Path(task_logs_dir) if task_logs_dir is not None else None
 
+    @property
+    def tasks_json_path(self) -> Path:
+        custom = getattr(self, "_tasks_json_path", None)
+        return custom if custom is not None else TASKS_JSON_PATH
+
+    @tasks_json_path.setter
+    def tasks_json_path(self, value: Optional[Union[Path, str]]) -> None:
+        self._tasks_json_path = Path(value) if value is not None else None
+
+    @property
+    def task_logs_dir(self) -> Path:
+        custom = getattr(self, "_task_logs_dir", None)
+        return custom if custom is not None else TASK_LOGS_DIR
+
+    @task_logs_dir.setter
+    def task_logs_dir(self, value: Optional[Union[Path, str]]) -> None:
+        self._task_logs_dir = Path(value) if value is not None else None
     def _load_tasks(self) -> List[Dict[str, Any]]:
         with _TASK_JSON_LOCK:
-            if not TASKS_JSON_PATH.exists():
+            if not self.tasks_json_path.exists():
                 return []
             try:
-                with open(TASKS_JSON_PATH, "r", encoding="utf-8") as f:
+                with open(self.tasks_json_path, "r", encoding="utf-8") as f:
                     if _fcntl is not None:
                         _fcntl.flock(f.fileno(), _fcntl.LOCK_SH)
                     try:
@@ -649,15 +669,15 @@ class TaskManager:
             tmp_path: Optional[Path] = None
             lock_fp = None
             try:
-                TASKS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+                self.tasks_json_path.parent.mkdir(parents=True, exist_ok=True)
                 if _fcntl is not None:
-                    lock_path = TASKS_JSON_PATH.with_suffix(".lock")
+                    lock_path = self.tasks_json_path.with_suffix(".lock")
                     lock_fp = open(lock_path, "a+", encoding="utf-8")
                     _fcntl.flock(lock_fp.fileno(), _fcntl.LOCK_EX)
                 with tempfile.NamedTemporaryFile(
                     mode="w",
                     encoding="utf-8",
-                    dir=str(TASKS_JSON_PATH.parent),
+                    dir=str(self.tasks_json_path.parent),
                     prefix=".tasks_",
                     suffix=".tmp",
                     delete=False,
@@ -666,7 +686,7 @@ class TaskManager:
                     json.dump(tasks, tmp, ensure_ascii=False, indent=2)
                     tmp.flush()
                     os.fsync(tmp.fileno())
-                os.replace(tmp_path, TASKS_JSON_PATH)
+                os.replace(tmp_path, self.tasks_json_path)
                 tmp_path = None
             except Exception as e:
                 print(f"[TaskManager] 儲存 tasks.json 失敗: {e}", file=sys.stderr)
@@ -688,7 +708,7 @@ class TaskManager:
         base = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         candidate = base
         idx = 1
-        while (TASK_LOGS_DIR / f"{candidate}.log").exists():
+        while (self.task_logs_dir / f"{candidate}.log").exists():
             candidate = f"{base}_{idx}"
             idx += 1
         return candidate
@@ -704,6 +724,7 @@ class TaskManager:
         cwd: Optional[str] = None,
         extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        log_file_path.parent.mkdir(parents=True, exist_ok=True)
         log_fp = open(log_file_path, "a", encoding="utf-8")
         log_fp.write(
             format_jsonl_entry(
@@ -758,10 +779,10 @@ class TaskManager:
         try:
             tasks = self._load_tasks()
         except TaskStoreError:
-            if TASKS_JSON_PATH.exists():
-                backup = TASKS_JSON_PATH.with_suffix(f".corrupt.{int(time.time())}.json")
+            if self.tasks_json_path.exists():
+                backup = self.tasks_json_path.with_suffix(f".corrupt.{int(time.time())}.json")
                 try:
-                    TASKS_JSON_PATH.replace(backup)
+                    self.tasks_json_path.replace(backup)
                 except Exception:
                     pass
             tasks = []
@@ -847,7 +868,7 @@ class TaskManager:
             }
 
         task_id = self._generate_task_id()
-        log_file_path = TASK_LOGS_DIR / f"{task_id}.log"
+        log_file_path = self.task_logs_dir / f"{task_id}.log"
         target_label = str(script_path.relative_to(settings.BASE_DIR) if script_path.is_relative_to(settings.BASE_DIR) else script_path)
 
         use_wrapper = bool(notify or sync_memory or on_success_cmd or on_fail_cmd)
@@ -912,7 +933,7 @@ class TaskManager:
             return {"success": False, "error": "cmd 不可為空"}
 
         task_id = self._generate_task_id()
-        log_file_path = TASK_LOGS_DIR / f"{task_id}.log"
+        log_file_path = self.task_logs_dir / f"{task_id}.log"
         work_dir = cwd or str(settings.BASE_DIR)
 
         wrap_cmd = [
@@ -1042,7 +1063,8 @@ class TaskManager:
 
         # 記錄至日誌檔
         try:
-            log_path = settings.BASE_DIR / matched.get("log_file", "")
+            raw_log_file = matched.get("log_file", "")
+            log_path = Path(raw_log_file) if Path(raw_log_file).is_absolute() else settings.BASE_DIR / raw_log_file
             if log_path.exists():
                 with open(log_path, "a", encoding="utf-8") as f:
                     f.write(format_jsonl_entry(f"任務已被手動終止 (時間: {matched['finished_at']})", level="WARN", stage="killed") + "\n")
@@ -1082,7 +1104,8 @@ class TaskManager:
         if not matched:
             return {"success": False, "error": f"找不到任務：{target}"}
 
-        log_path = settings.BASE_DIR / matched.get("log_file", "")
+        raw_log_file = matched.get("log_file", "")
+        log_path = Path(raw_log_file) if Path(raw_log_file).is_absolute() else settings.BASE_DIR / raw_log_file
         if not log_path.exists():
             return {"success": False, "error": f"日誌檔案不存在: {log_path}"}
 
@@ -1147,7 +1170,7 @@ class TaskManager:
             return False
 
     def _failed_tasks_path(self) -> Path:
-        return TASKS_JSON_PATH.parent / "failed_tasks.json"
+        return self.tasks_json_path.parent / "failed_tasks.json"
 
     def _record_failed_tasks(self, items: List[dict], max_keep: int = 50):
         """將異常結束/失敗/超時/重啟任務寫入 failed_tasks.json，供 App 追蹤"""
@@ -1259,8 +1282,8 @@ class TaskManager:
         safe_id = os.path.basename(task_id or "").strip()
         if not safe_id or safe_id != task_id or ".." in safe_id:
             return {"exists": False, "error": "invalid_task_id"}
-        log_path = (TASK_LOGS_DIR / f"{safe_id}.log").resolve()
-        if log_path.parent != TASK_LOGS_DIR.resolve() or not log_path.exists():
+        log_path = (self.task_logs_dir / f"{safe_id}.log").resolve()
+        if log_path.parent != self.task_logs_dir.resolve() or not log_path.exists():
             return {"exists": False, "error": "not_found"}
         try:
             size_bytes = log_path.stat().st_size
@@ -1288,7 +1311,7 @@ class TaskManager:
         try:
             cutoff = datetime.now() - timedelta(days=days)
             keep_tail_bytes = max(512 * 1024, max_file_bytes // 2)
-            for f in TASK_LOGS_DIR.glob("task_*.log"):
+            for f in self.task_logs_dir.glob("task_*.log"):
                 st = f.stat()
                 if st.st_mtime < cutoff.timestamp():
                     f.unlink(missing_ok=True)

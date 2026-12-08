@@ -8,7 +8,6 @@ import time
 import tempfile
 import importlib.util
 from pathlib import Path
-from unittest.mock import patch
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
@@ -39,10 +38,22 @@ def test_browser_relay_cross_platform_config():
 
 
 def test_task_manager_lifecycle(tmp_path):
-    """驗證 TaskManager 跨平台 Spawn、PID 偵測、日誌輸出與 Process Termination"""
-    # 建立隔離的測試資料目錄與臨時背景腳本，避免污染正式 data/background_tasks.json
-    isolated_tasks_json = tmp_path / "background_tasks.json"
-    isolated_logs_dir = tmp_path / "task_logs"
+    """驗證 TaskManager 建構子依賴注入、延遲建目錄、跨平台 Spawn、PID 偵測與 Process Termination"""
+    # 1. 驗證預設建構子與自訂路徑建構子（含 str 轉 Path）及延遲建目錄 (Lazy Mkdir)
+    default_mgr = tm.TaskManager()
+    assert default_mgr.tasks_json_path == tm.TASKS_JSON_PATH
+    assert default_mgr.task_logs_dir == tm.TASK_LOGS_DIR
+
+    isolated_tasks_json = tmp_path / "nested" / "background_tasks.json"
+    isolated_logs_dir = tmp_path / "nested" / "task_logs"
+    mgr = tm.TaskManager(tasks_json_path=str(isolated_tasks_json), task_logs_dir=str(isolated_logs_dir))
+    assert mgr.tasks_json_path == isolated_tasks_json
+    assert mgr.task_logs_dir == isolated_logs_dir
+    assert not isolated_tasks_json.exists(), "__init__ 不應預先建立 background_tasks.json"
+    assert not isolated_logs_dir.exists(), "__init__ 不應預先建立 task_logs 目錄"
+    assert mgr.list_tasks(include_finished=True) == []
+    assert not isolated_logs_dir.exists(), "唯讀查詢空任務清單不應建立 task_logs 目錄"
+
     dummy_script = tmp_path / "test_dummy_worker.py"
     dummy_script.write_text(
         "import time\n"
@@ -54,44 +65,43 @@ def test_task_manager_lifecycle(tmp_path):
     )
 
     pid = None
-    with patch.object(tm, "TASKS_JSON_PATH", isolated_tasks_json), \
-         patch.object(tm, "TASK_LOGS_DIR", isolated_logs_dir):
-        mgr = tm.TaskManager()
-        try:
-            # 1. 啟動背景任務
-            spawn_res = mgr.spawn(
-                name="test_cross_platform_worker",
-                script=str(dummy_script),
-                ttl_minutes=1
-            )
-            assert spawn_res["success"] is True, f"Spawn 失敗: {spawn_res}"
-            task_id = spawn_res["task_id"]
-            pid = spawn_res["pid"]
+    try:
+        # 2. 啟動背景任務（此時才延遲建立目錄與狀態檔）
+        spawn_res = mgr.spawn(
+            name="test_cross_platform_worker",
+            script=str(dummy_script),
+            ttl_minutes=1
+        )
+        assert spawn_res["success"] is True, f"Spawn 失敗: {spawn_res}"
+        task_id = spawn_res["task_id"]
+        pid = spawn_res["pid"]
+        assert isolated_logs_dir.exists(), "spawn 時應自動建立 task_logs 目錄"
+        assert isolated_tasks_json.exists(), "spawn 時應自動建立 background_tasks.json"
 
-            # 等待進程拉起
-            time.sleep(0.5)
+        # 等待進程拉起
+        time.sleep(0.5)
 
-            # 2. 驗證 PID 活著
-            assert is_pid_alive(pid) is True, f"進程 PID {pid} 應該存活"
+        # 3. 驗證 PID 活著
+        assert is_pid_alive(pid) is True, f"進程 PID {pid} 應該存活"
 
-            # 3. 驗證 list_tasks
-            running_tasks = mgr.list_tasks(include_finished=False)
-            found = any(t["task_id"] == task_id for t in running_tasks)
-            assert found is True, f"任務 {task_id} 應存在於運行列表中"
+        # 4. 驗證 list_tasks 與 get_log
+        running_tasks = mgr.list_tasks(include_finished=False)
+        found = any(t["task_id"] == task_id for t in running_tasks)
+        assert found is True, f"任務 {task_id} 應存在於運行列表中"
+        log_res = mgr.get_log(task_id)
+        assert log_res["success"] is True
 
-            # 4. 驗證 Kill
-            kill_res = mgr.kill_task(task_id)
-            assert kill_res["success"] is True, f"Kill 失敗: {kill_res}"
+        # 5. 驗證 Kill
+        kill_res = mgr.kill_task(task_id)
+        assert kill_res["success"] is True, f"Kill 失敗: {kill_res}"
 
-            # 等待進程終止
-            time.sleep(0.5)
-            assert is_pid_alive(pid) is False, f"進程 PID {pid} 應已被終止"
-            assert isolated_tasks_json.exists(), "隔離目錄應寫入測試 background_tasks.json"
-        finally:
-            if pid and is_pid_alive(pid):
-                mgr._terminate_process(pid)
-            dummy_script.unlink(missing_ok=True)
-
+        # 等待進程終止
+        time.sleep(0.5)
+        assert is_pid_alive(pid) is False, f"進程 PID {pid} 應已被終止"
+    finally:
+        if pid and is_pid_alive(pid):
+            mgr._terminate_process(pid)
+        dummy_script.unlink(missing_ok=True)
 def test_skills_doctor():
     """驗證 setup_wizard doctor 模組檢驗能夠在任何平台執行無拋錯"""
     report = run_doctor_all()
