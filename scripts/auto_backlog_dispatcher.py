@@ -562,7 +562,7 @@ def reconcile_active_auto_dispatch(
 def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch
 
-    prompt = build_dispatch_prompt(item)
+    prompt = build_dispatch_prompt(item, include_context=True)
     project_name = (item.get("project") or "general").strip() or "general"
     canonical_title = (item.get("title") or "Backlog 任務").strip()
     criteria_text = (item.get("context") or "").strip() or None

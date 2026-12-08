@@ -723,10 +723,11 @@ def test_title_single_source_of_truth_and_immutability(tmp_path, monkeypatch):
         summarize_task_title,
     )
 
-    # 1. Backlog 模板前綴應被乾淨剝除，萃取出純標題
-    backlog_prompt = "請執行 Backlog 提案任務（專案：`@personal-assistant-prod`）：**修復督工卡片標題錯亂**\n\n【背景脈絡與定案規格】\n細節"
+    # 1. Backlog 模板前綴（含新版帶提案 ID 格式與舊版格式）應被乾淨剝除，萃取出純標題
+    backlog_prompt = "請執行 Backlog 提案任務（專案：`@personal-assistant-prod`）：[deadbeef1234] **修復督工卡片標題錯亂**\n- 提案 ID：`deadbeef1234`\n- 嚴禁在主對話直接修改業務程式碼或自行實作，必須立即調用 `herdr-coordinator` 技能。"
     assert summarize_task_title(backlog_prompt) == "修復督工卡片標題錯亂"
-
+    legacy_backlog_prompt = "請執行 Backlog 提案任務（專案：`@personal-assistant-prod`）：**修復督工卡片標題錯亂**\n\n【背景脈絡與定案規格】\n細節"
+    assert summarize_task_title(legacy_backlog_prompt) == "修復督工卡片標題錯亂"
     # 2. explicit_task_title 優先於 LLM 與 custom_name
     with patch("scripts.herdr_coordinator._refine_via_local_gateway", return_value={"task_title": "LLM 猜測標題", "task_summary": "- 重點"}):
         refined = refine_task_requirement_for_action_queue(

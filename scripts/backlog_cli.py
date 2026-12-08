@@ -19,6 +19,7 @@ from backlog_store import (
     add_backlog_item,
     archive_backlog_item,
     count_pending_backlog,
+    get_backlog_item,
     list_backlog_items,
     update_backlog_item,
 )
@@ -39,6 +40,9 @@ def main() -> int:
     p_list.add_argument("--status", default="pending", help="狀態過濾（pending/refining/ready/completed/archived/all）")
     p_list.add_argument("--limit", type=int, default=50, help="回傳筆數上限")
     p_list.add_argument("--json", action="store_true", help="以 JSON 格式輸出")
+    p_get = subparsers.add_parser("get", help="依 ID 查詢單筆 Backlog 提案完整規格")
+    p_get.add_argument("item_id", help="提案 ID")
+    p_get.add_argument("--json", action="store_true", help="以 JSON 格式輸出")
 
     p_done = subparsers.add_parser("done", help="標記提案為已完成 (completed)")
     p_done.add_argument("item_id", help="提案 ID")
@@ -75,6 +79,20 @@ def main() -> int:
             else:
                 for it in items:
                     print(f"[{it['id']}] ({it['status']}) @{it['project']} — {it['title']}")
+        return 0
+    if args.command == "get":
+        item = get_backlog_item(args.item_id, db_path=args.db)
+        if not item:
+            print(f"找不到提案 ID: {args.item_id}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"status": "ok", "item": item}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[{item['id']}] ({item['status']}) @{item['project']} — {item['title']}")
+            if item.get("context"):
+                print(f"\n{item['context']}")
+            if item.get("source_query"):
+                print(f"\n【原始討論觸發】\n{item['source_query']}")
         return 0
 
     if args.command == "done":

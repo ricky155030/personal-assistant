@@ -44,9 +44,20 @@ def test_backlog_store_crud_and_dispatch(tmp_path: Path):
     assert store.count_pending_backlog(db_path=db_file) == 2
     prompt = store.build_dispatch_prompt(dispatched)
     assert "@market-ticker" in prompt
+    assert dispatched["id"] in prompt
     assert "重構行情快取鎖機制" in prompt
-    assert "高併發輪詢時需避免阻塞主執行緒" in prompt
+    assert "herdr-coordinator" in prompt
+    assert "嚴禁在主對話直接修改業務程式碼" in prompt
+    assert "高併發輪詢時需避免阻塞主執行緒" not in prompt
+    assert "行情更新偶發延遲" not in prompt
 
+    worker_prompt = store.build_dispatch_prompt(dispatched, include_context=True)
+    assert worker_prompt == store.build_worker_prompt(dispatched)
+    assert dispatched["id"] in worker_prompt
+    assert "@market-ticker" in worker_prompt
+    assert "重構行情快取鎖機制" in worker_prompt
+    assert "高併發輪詢時需避免阻塞主執行緒" in worker_prompt
+    assert "行情更新偶發延遲" in worker_prompt
     archived = store.archive_backlog_item(item2["id"], db_path=db_file)
     assert archived is not None
     assert archived["status"] == "archived"
@@ -150,6 +161,31 @@ def test_backlog_cli_workflow(tmp_path: Path):
     )
     assert "@personal-assistant" in out_list
     item_id = out_list.split("]")[0].lstrip("[")
+    out_get = subprocess.check_output(
+        [sys.executable, str(script), "--db", str(db_file), "get", item_id],
+        text=True,
+    )
+    assert item_id in out_get
+    assert "@personal-assistant" in out_get
+    assert "清理過期暫存影像" in out_get
+    assert "每日凌晨自動清理 7 天前截圖" in out_get
+
+    import json as _json
+    out_get_json = subprocess.check_output(
+        [sys.executable, str(script), "--db", str(db_file), "get", item_id, "--json"],
+        text=True,
+    )
+    parsed_get = _json.loads(out_get_json)
+    assert parsed_get["status"] == "ok"
+    assert parsed_get["item"]["id"] == item_id
+    assert parsed_get["item"]["context"] == "每日凌晨自動清理 7 天前截圖"
+
+    res_missing = subprocess.run(
+        [sys.executable, str(script), "--db", str(db_file), "get", "nonexistent-id"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_missing.returncode != 0
 
     subprocess.check_call(
         [sys.executable, str(script), "--db", str(db_file), "done", item_id]
@@ -195,11 +231,16 @@ def test_backlog_tri_state_lifecycle_and_counts(tmp_path: Path):
     assert [it["id"] for it in store.list_backlog_items(status="refining", db_path=db_file)] == [it_refining["id"]]
     assert [it["id"] for it in store.list_backlog_items(status="ready", db_path=db_file)] == [it_ready["id"]]
 
-    # build_dispatch_prompt 保留結構化標題
+    # build_dispatch_prompt 預設回傳精簡 ID 路由提示詞，include_context=True 保留完整規格
     prompt = store.build_dispatch_prompt(u_ready)
-    assert "## 目標" in prompt
-    assert "完成規格收斂與驗收條件" in prompt
+    assert u_ready["id"] in prompt
+    assert "herdr-coordinator" in prompt
+    assert "## 目標" not in prompt
+    assert "完成規格收斂與驗收條件" not in prompt
 
+    full_prompt = store.build_dispatch_prompt(u_ready, include_context=True)
+    assert "## 目標" in full_prompt
+    assert "完成規格收斂與驗收條件" in full_prompt
     # 派工後維持 ready 狀態且仍計入活躍計數，僅完工後才轉為 completed 並扣除
     dispatched_tri = store.mark_backlog_dispatched(it_ready["id"], task_id="herdr-tri", db_path=db_file)
     assert dispatched_tri is not None
@@ -808,7 +849,8 @@ def test_extract_verify_commands_and_worktree_dispatch_wiring(tmp_path: Path):
     assert mock_spawn.call_args.kwargs["use_worktree"] is True
     assert mock_spawn.call_args.kwargs["worktree_slug"] == "backlog-abcdef"
     assert "## 驗收標準 (DoD)" in (mock_spawn.call_args.kwargs["criteria"] or "")
-
+    assert "## 驗收標準 (DoD)" in (mock_spawn.call_args.kwargs["prompt"] or "")
+    assert "abcdef123456" in (mock_spawn.call_args.kwargs["prompt"] or "")
 
 def test_backlog_dual_timestamp_sorting_modes(tmp_path: Path):
     import sqlite3

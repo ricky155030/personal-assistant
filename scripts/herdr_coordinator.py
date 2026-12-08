@@ -1617,15 +1617,14 @@ def _refine_via_local_gateway(
     return parsed if isinstance(parsed, dict) else None
 
 def _extract_backlog_prompt_title(text: str) -> str:
-    """若為 Backlog 派工模板首行（請執行 Backlog 提案任務（專案：`@proj`）：**標題**），萃取純標題。"""
+    """若為 Backlog 派工模板首行（請執行 Backlog 提案任務（專案：`@proj`）：[id] **標題**），萃取純標題。"""
     m = re.match(
-        r"^請執行\s*Backlog\s*提案任務（專案：[^）]+）：\s*(?:\*\*([^\*]+)\*\*|(.+))$",
+        r"^請執行\s*Backlog\s*提案任務（專案：[^）]+）：\s*(?:\[[a-zA-Z0-9_-]+\]\s*)?(?:\*\*([^\*]+)\*\*|(.+))$",
         (text or "").strip(),
     )
     if not m:
         return ""
     return (m.group(1) or m.group(2) or "").strip()
-
 
 def _strip_boilerplate_prompt_prefix(text: str) -> str:
     """過濾固定前置規範句（如請先閱讀 AGENTS.md）與 Backlog 模板前綴，避免擷取標題抓到模板文字。"""

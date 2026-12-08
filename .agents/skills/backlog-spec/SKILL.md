@@ -40,6 +40,6 @@ description: Backlog 提案與新功能規格收斂技能（Spec-Driven Developm
 3. **乾淨交付與資安**：通過零機敏掃描，僅原子提交本次相關檔案，不影響工作區既有未追蹤／未提交變更。
 
 ## 4. 派工與監督閉環（銜接 `herdr-coordinator`）
-- **完整規格透傳**：主人從 Backlog 觸發派工時，系統會透過 `build_dispatch_prompt()` 將上述定案規格完整打包交給獨立背景代理，並設定對應的 `--criteria` 作為驗收基準。
+- **精簡 ID 路由與背景完整透傳**：主人從 Backlog 觸發派工時，`build_dispatch_prompt()` 預設僅傳遞提案 ID 與強制路由 `herdr-coordinator` 派工指令（避免主對話塞入冗長 Spec 並防止主大腦直接動手）；背景協調鏈路再透過 `python3 scripts/backlog_cli.py get <id>` 或 `build_dispatch_prompt(..., include_context=True)` 讀取完整定案規格交給隔離工作樹子代理，並設定對應的 `--criteria` 作為驗收基準。
 - **中途分級代答**：背景監督者遇到常規工程確認（跑測試、編譯檢查、技術細節）會由主大腦自動代答解鎖；僅在涉及產品介面偏好或高風險不可逆操作時，才會推播至督工抽屜請示主人。
 - **完工獨立品管打回**：工人回報完成後，主大腦會逐條比對定案規格與 Git／測試證據；任一驗收標準未達標即直接判 `REJECT` 並附具體修改指示打回重修，通過後才結案並向主人主動彙報。

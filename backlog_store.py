@@ -376,13 +376,16 @@ def count_backlog_by_stage(db_path: Optional[Path | str] = None) -> Dict[str, in
             conn.close()
 
 
-def build_dispatch_prompt(item: Dict[str, Any]) -> str:
+def build_worker_prompt(item: Dict[str, Any]) -> str:
+    """組裝包含完整背景脈絡與定案規格的執行 Prompt，供背景子代理或自動派工器使用。"""
+    item_id = (item.get("id") or "").strip()
     project = (item.get("project") or "general").strip()
     title = (item.get("title") or "").strip()
     context = (item.get("context") or "").strip()
     source_query = (item.get("source_query") or "").strip()
 
-    lines = [f"請執行 Backlog 提案任務（專案：`@{project}`）：**{title}**"]
+    id_prefix = f"[{item_id}] " if item_id else ""
+    lines = [f"請執行 Backlog 提案任務（專案：`@{project}`）：{id_prefix}**{title}**"]
     if context:
         lines.append(f"\n【背景脈絡與定案規格】\n{context}")
     if source_query:
@@ -390,6 +393,25 @@ def build_dispatch_prompt(item: Dict[str, Any]) -> str:
     lines.append("\n請依據專案規範與上述規格直接規劃並完成實作與驗證。")
     return "".join(lines)
 
+
+def build_dispatch_prompt(item: Dict[str, Any], include_context: bool = False) -> str:
+    """組裝 Backlog 派工提示詞；預設僅傳遞提案 ID 與強制路由 herdr-coordinator 派工指令。"""
+    if include_context:
+        return build_worker_prompt(item)
+
+    item_id = (item.get("id") or "").strip()
+    project = (item.get("project") or "general").strip()
+    title = (item.get("title") or "").strip()
+
+    id_prefix = f"[{item_id}] " if item_id else ""
+    id_hint = f"（ID: `{item_id}`）" if item_id else ""
+    lookup_cmd = f"python3 scripts/backlog_cli.py get {item_id}" if item_id else "python3 scripts/backlog_cli.py list --status ready"
+    return (
+        f"請執行 Backlog 提案任務（專案：`@{project}`）：{id_prefix}**{title}**\n"
+        f"- 提案 ID：`{item_id or '未指定'}`\n"
+        f"- 嚴禁在主對話直接修改業務程式碼或自行實作，必須立即調用 `herdr-coordinator` 技能"
+        f"（執行 `{lookup_cmd}` 讀取完整定案規格後，透過 `scripts/herdr_coordinator.py dispatch` 在隔離工作樹開啟獨立背景子代理派工，並帶入完整規格與 `--criteria` 驗收基準）{id_hint}。"
+    )
 
 def extract_verify_commands_from_spec(text: str) -> List[str]:
     """從定案規格（尤其是 ## 驗收標準 (DoD) 區塊）解析可執行驗證指令清單。"""
