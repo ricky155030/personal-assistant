@@ -73,80 +73,52 @@ struct BacklogDrawerView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(BacklogFilter.allCases) { mode in
-                                let isSelected = filterMode == mode
-                                Button {
-                                    guard filterMode != mode else { return }
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    filterMode = mode
-                                    expandedItemId = nil
-                                    Task { await reload() }
-                                } label: {
-                                    Text(tabLabel(for: mode))
-                                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                        .foregroundColor(isSelected ? .white : .primary)
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            Capsule()
-                                                .fill(isSelected ? Color.cyan : Color.secondary.opacity(0.14))
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.leading, 16)
-                        .padding(.trailing, 4)
-                        .padding(.vertical, 10)
-                    }
-
-                    Menu {
-                        ForEach(BacklogSortMode.allCases) { mode in
+            VStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(BacklogFilter.allCases) { mode in
+                            let isSelected = filterMode == mode
                             Button {
-                                guard sortMode != mode else { return }
+                                guard filterMode != mode else { return }
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                sortMode = mode
+                                filterMode = mode
                                 expandedItemId = nil
                                 Task { await reload() }
                             } label: {
-                                if sortMode == mode {
-                                    Label(mode.title, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.title)
-                                }
+                                Text(tabLabel(for: mode))
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                    .foregroundColor(isSelected ? .white : .primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule()
+                                            .fill(isSelected ? Color.cyan : Color.secondary.opacity(0.12))
+                                    )
                             }
+                            .buttonStyle(.plain)
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(sortMode.shortLabel)
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            Capsule()
-                                .fill(Color.cyan.opacity(0.14))
-                        )
                     }
-                    .padding(.trailing, 16)
-                    .accessibilityLabel("排序方式：\(sortMode.title)")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
                 }
-                // 可收合「自動派工排程」精簡狀態條（篩選列下方）
+
+                // 可收合「自動派工排程」精簡狀態條
                 autoDispatchControlStrip
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
-                // 頂部內嵌快速新增列（僅需輸入一句話即可建立 general 待處理提案）
+
+                // 頂部內嵌快速新增列
                 HStack(spacing: 8) {
                     TextField("快速記下想法或待辦，按送出即收錄...", text: $quickTitle)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 14))
+                        .font(.system(size: 13.5))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.secondary.opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.secondary.opacity(0.16), lineWidth: 0.8)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .submitLabel(.send)
                         .disabled(isQuickCreating)
                         .onSubmit {
@@ -159,18 +131,18 @@ struct BacklogDrawerView: View {
                         Group {
                             if isQuickCreating {
                                 ProgressView()
-                                    .scaleEffect(0.75)
+                                    .scaleEffect(0.7)
                                     .tint(.white)
                             } else {
-                                Image(systemName: "arrow.up.circle.fill")
-                                    .font(.system(size: 20, weight: .semibold))
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 13, weight: .bold))
                             }
                         }
                         .foregroundColor(.white)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 28, height: 28)
                         .background(
                             Circle()
-                                .fill(quickTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary.opacity(0.35) : Color.cyan)
+                                .fill(quickTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Color.secondary.opacity(0.32) : Color.cyan)
                         )
                     }
                     .buttonStyle(.plain)
@@ -178,14 +150,14 @@ struct BacklogDrawerView: View {
                     .accessibilityLabel("快速新增提案")
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 10)
+                .padding(.bottom, 4)
 
                 if let err = errorMessage {
                     Text(err)
                         .font(.caption)
                         .foregroundColor(.red)
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 6)
+                        .padding(.bottom, 2)
                 }
 
                 Group {
@@ -219,14 +191,38 @@ struct BacklogDrawerView: View {
                         showAddSheet = true
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 15, weight: .medium))
                     }
                     .accessibilityLabel("新增提案")
                 }
 
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Section("排序方式") {
+                            ForEach(BacklogSortMode.allCases) { mode in
+                                Button {
+                                    guard sortMode != mode else { return }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    sortMode = mode
+                                    expandedItemId = nil
+                                    Task { await reload() }
+                                } label: {
+                                    if sortMode == mode {
+                                        Label(mode.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.title)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .accessibilityLabel("更多選項與排序：\(sortMode.title)")
+
                     Button("完成") { dismiss() }
-                        .bold()
+                        .font(.system(size: 15, weight: .medium))
                 }
             }
             .sheet(isPresented: $showAddSheet) {
@@ -388,9 +384,60 @@ struct BacklogDrawerView: View {
                     expandedItemId = isExpanded ? nil : item.id
                 }
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    // 帶入討論（pending 顯示「帶入討論」，refining 顯示「繼續討論」）
+            HStack(spacing: 12) {
+                if isReady {
+                    // 可派工狀態：單一高辨識度橘色主按鈕
+                    Button {
+                        if isRunningDispatched {
+                            confirmRedispatchItem = item
+                        } else {
+                            Task { await handleDispatch(item) }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isDispatching {
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: isRunningDispatched ? "arrow.clockwise" : "paperplane.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(isDispatching ? "派工中..." : (isRunningDispatched ? "重新派工" : "一鍵派工"))
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.orange)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDispatching || isDeleting)
+
+                    // 次要操作：低調純文字／輕量圖示
+                    Button {
+                        dismiss()
+                        onDiscussItem?(item)
+                    } label: {
+                        Label("繼續討論", systemImage: "bubble.left.and.bubble.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDispatching || isDeleting)
+
+                    Button {
+                        Task { await handleStatusChange(item, newStatus: "completed") }
+                    } label: {
+                        Label("完成", systemImage: "checkmark.circle")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDispatching || isDeleting)
+                } else if isPreDispatch {
+                    // 待整理 / 討論中狀態：單一高辨識度青色主按鈕
                     Button {
                         dismiss()
                         onDiscussItem?(item)
@@ -402,80 +449,28 @@ struct BacklogDrawerView: View {
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .foregroundColor(.white)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(Color.cyan)
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(isDispatching || isDeleting)
-
-                    // 唯有 ready 狀態才於操作列顯示橘色派工主按鈕；若已有執行中派工紀錄則顯示「重新派工」並跳出二次確認
-                    if isReady {
-                        Button {
-                            if isRunningDispatched {
-                                confirmRedispatchItem = item
-                            } else {
-                                Task { await handleDispatch(item) }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isDispatching {
-                                    ProgressView()
-                                        .scaleEffect(0.7)
-                                } else {
-                                    Image(systemName: isRunningDispatched ? "arrow.clockwise" : "paperplane.fill")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                Text(isDispatching ? "派工中..." : (isRunningDispatched ? "重新派工" : "一鍵派工"))
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.orange)
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isDispatching || isDeleting)
-
-                        Button {
-                            Task { await handleStatusChange(item, newStatus: "completed") }
-                        } label: {
-                            Label("完成", systemImage: "checkmark.circle")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(.green)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.green.opacity(0.14))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isDispatching || isDeleting)
-                    }
+                } else {
+                    // 已結案狀態：低調純文字／輕量圖示次要按鈕
                     Button {
-                        Task { await handleDelete(item) }
+                        dismiss()
+                        onDiscussItem?(item)
                     } label: {
-                        HStack(spacing: 4) {
-                            if isDeleting {
-                                ProgressView()
-                                    .scaleEffect(0.7)
-                            } else {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            Text("刪除")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundColor(.red)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.red.opacity(0.14))
-                        .clipShape(Capsule())
+                        Label("帶入討論", systemImage: "bubble.left.and.bubble.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
                     .disabled(isDispatching || isDeleting)
                 }
+
+                Spacer(minLength: 0)
             }
             .padding(.top, 2)
         }
@@ -520,11 +515,14 @@ struct BacklogDrawerView: View {
                 } label: {
                     Label(isRunningDispatched ? "重新派工" : "一鍵派工", systemImage: isRunningDispatched ? "arrow.clockwise" : "paperplane.fill")
                 }
-                Button {
-                    Task { await handleTogglePin(item) }
-                } label: {
-                    Label("取消置頂優先", systemImage: "pin.slash")
-                }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                Task { await handleDelete(item) }
+            } label: {
+                Label("刪除", systemImage: "trash")
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
@@ -564,29 +562,29 @@ struct BacklogDrawerView: View {
 
     @ViewBuilder
     private var autoDispatchControlStrip: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Image(systemName: autoConfig.enabled ? "bolt.badge.clock.fill" : "bolt.slash")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(autoConfig.enabled ? .orange : .secondary)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
                         Text("自動派工排程")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundColor(.primary)
                         if !autoConfig.activeAgent.isEmpty {
                             Text("執行中")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundColor(.orange)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(Color.orange.opacity(0.16))
                                 .clipShape(Capsule())
                         }
                     }
                     Text(autoDispatchSummaryText)
-                        .font(.system(size: 11))
+                        .font(.system(size: 10.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
@@ -601,6 +599,7 @@ struct BacklogDrawerView: View {
                     }
                 ))
                 .labelsHidden()
+                .scaleEffect(0.85)
                 .tint(.orange)
                 .disabled(isUpdatingAutoConfig)
 
@@ -611,9 +610,9 @@ struct BacklogDrawerView: View {
                     }
                 } label: {
                     Image(systemName: isAutoExpanded ? "chevron.up.circle.fill" : "gearshape.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(isAutoExpanded ? .orange : .secondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("展開自動派工參數設定")
@@ -694,14 +693,14 @@ struct BacklogDrawerView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(Color.secondary.opacity(0.09))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.07))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(autoConfig.enabled ? Color.orange.opacity(0.35) : Color.secondary.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(autoConfig.enabled ? Color.orange.opacity(0.24) : Color.secondary.opacity(0.12), lineWidth: 0.8)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var autoDispatchSummaryText: String {
