@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.24",
+          "buildVersion": "288",
+          "date": "2026-12-08T01:46:12Z",
+          "localizedDescription": "調整派工卡片中止按鈕位置至卡片底部操作列與歸檔並排",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.24/MacMiniAssistant.ipa",
+          "size": 5266317,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.23",
           "buildVersion": "286",
           "date": "2026-12-08T00:45:47Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.15/MacMiniAssistant.ipa",
           "size": 6045870,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.14",
-          "buildVersion": "265",
-          "date": "2026-12-07T07:12:15Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.14/MacMiniAssistant.ipa",
-          "size": 6045871,
           "minOSVersion": "17.0"
         }
       ]
