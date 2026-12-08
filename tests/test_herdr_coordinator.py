@@ -43,11 +43,12 @@ def test_inject_coordination_rule():
     injected = inject_coordination_rule(prompt)
     assert prompt in injected
     assert COORDINATION_RULE in injected
+    assert "單輪不設工具呼叫次數上限" in injected
+    assert "嚴禁聲稱工具額度耗盡或提前中止" in injected
 
     # 再次注入不重複
     double_injected = inject_coordination_rule(injected)
     assert double_injected.count(COORDINATION_RULE) == 1
-
 
 def test_clean_terminal_text():
     raw_terminal = (
