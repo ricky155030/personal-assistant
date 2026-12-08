@@ -23,6 +23,26 @@ struct BacklogDrawerView: View {
     @State private var isAutoExpanded: Bool = false
     @State private var isUpdatingAutoConfig: Bool = false
     @State private var pinningId: String? = nil
+    @State private var sortMode: BacklogSortMode = .updatedAt
+
+    enum BacklogSortMode: String, CaseIterable, Identifiable {
+        case updatedAt = "updated_at"
+        case createdAt = "created_at"
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .updatedAt: return "依修改時間（新到舊）"
+            case .createdAt: return "依建立時間（新到舊）"
+            }
+        }
+        var shortLabel: String {
+            switch self {
+            case .updatedAt: return "依修改"
+            case .createdAt: return "依建立"
+            }
+        }
+    }
 
     enum BacklogFilter: String, CaseIterable, Identifiable {
         case inbox = "inbox"
@@ -53,32 +73,69 @@ struct BacklogDrawerView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(BacklogFilter.allCases) { mode in
-                            let isSelected = filterMode == mode
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(BacklogFilter.allCases) { mode in
+                                let isSelected = filterMode == mode
+                                Button {
+                                    guard filterMode != mode else { return }
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    filterMode = mode
+                                    expandedItemId = nil
+                                    Task { await reload() }
+                                } label: {
+                                    Text(tabLabel(for: mode))
+                                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                        .foregroundColor(isSelected ? .white : .primary)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            Capsule()
+                                                .fill(isSelected ? Color.cyan : Color.secondary.opacity(0.14))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.leading, 16)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 10)
+                    }
+
+                    Menu {
+                        ForEach(BacklogSortMode.allCases) { mode in
                             Button {
-                                guard filterMode != mode else { return }
+                                guard sortMode != mode else { return }
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                filterMode = mode
+                                sortMode = mode
                                 expandedItemId = nil
                                 Task { await reload() }
                             } label: {
-                                Text(tabLabel(for: mode))
-                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                    .foregroundColor(isSelected ? .white : .primary)
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        Capsule()
-                                            .fill(isSelected ? Color.cyan : Color.secondary.opacity(0.14))
-                                    )
+                                if sortMode == mode {
+                                    Label(mode.title, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.title)
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(sortMode.shortLabel)
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule()
+                                .fill(Color.cyan.opacity(0.14))
+                        )
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.trailing, 16)
+                    .accessibilityLabel("排序方式：\(sortMode.title)")
                 }
                 // 可收合「自動派工排程」精簡狀態條（篩選列下方）
                 autoDispatchControlStrip
@@ -260,10 +317,6 @@ struct BacklogDrawerView: View {
                         .accessibilityLabel(item.pinned ? "取消置頂優先" : "設為置頂優先")
                     }
 
-                    Text(formattedTime(item.createdAt.isEmpty ? item.updatedAt : item.createdAt))
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-
                     if !item.context.isEmpty {
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
@@ -274,6 +327,14 @@ struct BacklogDrawerView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.primary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Text(dualTimestampText(for: item))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if !item.context.isEmpty {
                     if isExpanded {
@@ -619,7 +680,7 @@ struct BacklogDrawerView: View {
     private func reload() async {
         isLoading = true
         errorMessage = nil
-        async let listTask = MacMiniAPIClient.shared.fetchBacklog(status: filterMode.rawValue)
+        async let listTask = MacMiniAPIClient.shared.fetchBacklog(status: filterMode.rawValue, sortBy: sortMode.rawValue)
         async let configTask = MacMiniAPIClient.shared.fetchAutoDispatchConfig()
         let (res, cfg) = await (listTask, configTask)
         if let cfg {
@@ -739,9 +800,15 @@ struct BacklogDrawerView: View {
         deletingId = nil
     }
 
-    private func formattedTime(_ iso: String) -> String {
-        guard iso.count >= 16 else { return iso }
-        return String(iso.prefix(16)).replacingOccurrences(of: "T", with: " ")
+    private func dualTimestampText(for item: BacklogItem) -> String {
+        let createdSource = item.createdAt.isEmpty ? item.updatedAt : item.createdAt
+        let updatedSource = item.updatedAt.isEmpty ? item.createdAt : item.updatedAt
+        return "建立 \(formattedCompactTime(createdSource)) · 更新 \(formattedCompactTime(updatedSource))"
+    }
+
+    private func formattedCompactTime(_ iso: String) -> String {
+        guard iso.count >= 16 else { return iso.isEmpty ? "--" : iso }
+        return String(iso.dropFirst(5).prefix(11)).replacingOccurrences(of: "T", with: " ")
     }
 
     private func collapsedPreviewText(_ markdown: String) -> String {

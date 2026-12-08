@@ -1216,10 +1216,13 @@ public final class MacMiniAPIClient {
 
     // MARK: - 對話待辦提案池 (Backlog)
 
-    public func fetchBacklog(status: String = "pending") async -> BacklogListResponse? {
+    public func fetchBacklog(status: String = "pending", sortBy: String = "updated_at") async -> BacklogListResponse? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var components = URLComponents(string: "\(cleanBase)/api/backlog")
-        components?.queryItems = [URLQueryItem(name: "status", value: status)]
+        components?.queryItems = [
+            URLQueryItem(name: "status", value: status),
+            URLQueryItem(name: "sort_by", value: sortBy),
+        ]
         guard let url = components?.url else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"

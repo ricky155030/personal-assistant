@@ -787,3 +787,99 @@ def test_extract_verify_commands_and_worktree_dispatch_wiring(tmp_path: Path):
     assert mock_spawn.call_args.kwargs["use_worktree"] is True
     assert mock_spawn.call_args.kwargs["worktree_slug"] == "backlog-abcdef"
     assert "## 驗收標準 (DoD)" in (mock_spawn.call_args.kwargs["criteria"] or "")
+
+
+def test_backlog_dual_timestamp_sorting_modes(tmp_path: Path):
+    import sqlite3
+
+    db_file = tmp_path / "sort_backlog.db"
+
+    r_old_created_new_updated = store.add_backlog_item(
+        title="最早建立但最新修改", project="personal-assistant", db_path=db_file
+    )
+    r_mid_created_mid_updated = store.add_backlog_item(
+        title="中間建立中間修改", project="personal-assistant", db_path=db_file
+    )
+    r_new_created_old_updated = store.add_backlog_item(
+        title="最新建立但最舊修改", project="personal-assistant", db_path=db_file
+    )
+    r_pinned = store.add_backlog_item(
+        title="置頂項目", project="personal-assistant", db_path=db_file
+    )
+
+    for item in (
+        r_old_created_new_updated,
+        r_mid_created_mid_updated,
+        r_new_created_old_updated,
+        r_pinned,
+    ):
+        store.update_backlog_item(
+            item["id"],
+            status="ready",
+            pinned=(item["id"] == r_pinned["id"]),
+            db_path=db_file,
+        )
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "UPDATE backlog_items SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-12-01T10:00:00+08:00", "2026-12-05T10:00:00+08:00", r_old_created_new_updated["id"]),
+        )
+        conn.execute(
+            "UPDATE backlog_items SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-12-02T10:00:00+08:00", "2026-12-04T10:00:00+08:00", r_mid_created_mid_updated["id"]),
+        )
+        conn.execute(
+            "UPDATE backlog_items SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-12-03T10:00:00+08:00", "2026-12-03T10:00:00+08:00", r_new_created_old_updated["id"]),
+        )
+        conn.execute(
+            "UPDATE backlog_items SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-11-30T10:00:00+08:00", "2026-12-01T10:00:00+08:00", r_pinned["id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 預設（updated_at）：pinned 優先，其餘依 updated_at 由新到舊
+    ready_default = store.list_backlog_items(status="ready", db_path=db_file)
+    assert [it["id"] for it in ready_default] == [
+        r_pinned["id"],
+        r_old_created_new_updated["id"],
+        r_mid_created_mid_updated["id"],
+        r_new_created_old_updated["id"],
+    ]
+
+    # 切換為 created_at：pinned 優先，其餘依 created_at 由新到舊
+    ready_created = store.list_backlog_items(status="ready", sort_by="created_at", db_path=db_file)
+    assert [it["id"] for it in ready_created] == [
+        r_pinned["id"],
+        r_new_created_old_updated["id"],
+        r_mid_created_mid_updated["id"],
+        r_old_created_new_updated["id"],
+    ]
+
+    # 驗證 REST API /api/backlog sort_by 參數（預設與 created_at）
+    client = TestClient(main.app)
+    with patch.object(store, "DEFAULT_BACKLOG_DB_PATH", db_file), patch.object(
+        main.settings, "API_KEY", "test-secret-key"
+    ):
+        headers = {"X-Agent-Key": "test-secret-key"}
+        res_default = client.get("/api/backlog?status=ready", headers=headers)
+        assert res_default.status_code == 200
+        assert [it["id"] for it in res_default.json()["items"]] == [
+            r_pinned["id"],
+            r_old_created_new_updated["id"],
+            r_mid_created_mid_updated["id"],
+            r_new_created_old_updated["id"],
+        ]
+
+        res_created = client.get("/api/backlog?status=ready&sort_by=created_at", headers=headers)
+        assert res_created.status_code == 200
+        assert [it["id"] for it in res_created.json()["items"]] == [
+            r_pinned["id"],
+            r_new_created_old_updated["id"],
+            r_mid_created_mid_updated["id"],
+            r_old_created_new_updated["id"],
+        ]

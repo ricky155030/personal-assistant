@@ -168,42 +168,44 @@ def list_backlog_items(
     status: Optional[str] = None,
     limit: int = 100,
     db_path: Optional[Path | str] = None,
+    sort_by: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     safe_limit = max(1, min(int(limit or 100), 500))
     filter_status = (status or "").strip().lower()
+    sort_col = "created_at" if (sort_by or "").strip().lower() == "created_at" else "updated_at"
     with _LOCK:
         conn = _connect(db_path)
         try:
             if filter_status == "pending":
                 placeholders = ", ".join("?" for _ in ACTIVE_PENDING_STATUSES)
                 rows = conn.execute(
-                    f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                    f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY pinned DESC, {sort_col} DESC LIMIT ?",
                     (*ACTIVE_PENDING_STATUSES, safe_limit),
                 ).fetchall()
             elif filter_status == "inbox":
                 rows = conn.execute(
-                    "SELECT * FROM backlog_items WHERE status = 'pending' ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                    f"SELECT * FROM backlog_items WHERE status = 'pending' ORDER BY pinned DESC, {sort_col} DESC LIMIT ?",
                     (safe_limit,),
                 ).fetchall()
             elif filter_status == "ready":
                 rows = conn.execute(
-                    "SELECT * FROM backlog_items WHERE status = 'ready' ORDER BY pinned DESC, updated_at ASC LIMIT ?",
+                    f"SELECT * FROM backlog_items WHERE status = 'ready' ORDER BY pinned DESC, {sort_col} DESC LIMIT ?",
                     (safe_limit,),
                 ).fetchall()
             elif filter_status == "closed":
                 placeholders = ", ".join("?" for _ in CLOSED_STATUSES)
                 rows = conn.execute(
-                    f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY updated_at DESC LIMIT ?",
+                    f"SELECT * FROM backlog_items WHERE status IN ({placeholders}) ORDER BY {sort_col} DESC LIMIT ?",
                     (*CLOSED_STATUSES, safe_limit),
                 ).fetchall()
             elif filter_status and filter_status != "all":
                 rows = conn.execute(
-                    "SELECT * FROM backlog_items WHERE status = ? ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                    f"SELECT * FROM backlog_items WHERE status = ? ORDER BY pinned DESC, {sort_col} DESC LIMIT ?",
                     (filter_status, safe_limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM backlog_items ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                    f"SELECT * FROM backlog_items ORDER BY pinned DESC, {sort_col} DESC LIMIT ?",
                     (safe_limit,),
                 ).fetchall()
             return [_row_to_dict(r) for r in rows]

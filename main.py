@@ -711,10 +711,15 @@ class BacklogPinRequest(BaseModel):
     pinned: Optional[bool] = None
 
 @app.get("/api/backlog")
-def get_backlog_items_api(status: Optional[str] = None, limit: int = 100, _authorized: bool = Depends(verify_token)):
+def get_backlog_items_api(
+    status: Optional[str] = None,
+    sort_by: Optional[str] = None,
+    limit: int = 100,
+    _authorized: bool = Depends(verify_token),
+):
     """取得對話待辦提案池清單"""
     from backlog_store import count_backlog_by_stage, count_pending_backlog, list_backlog_items
-    items = list_backlog_items(status=status, limit=limit)
+    items = list_backlog_items(status=status, limit=limit, sort_by=sort_by)
     return {
         "status": "ok",
         "items": items,
