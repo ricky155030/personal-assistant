@@ -4771,6 +4771,181 @@ struct ContextPieFillShape: Shape {
     }
 }
 
+private struct TaskLogTimelineCardView: View {
+    let entry: MacMiniAPIClient.TaskLogEntry
+    let wrapLines: Bool
+    let tint: Color
+    @State private var isExpanded = false
+
+    private var displayMessage: String {
+        let trimmedMsg = entry.msg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMsg.isEmpty {
+            return trimmedMsg
+        }
+        let rawTrimmed = (entry.raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawTrimmed.hasPrefix("{"), rawTrimmed.hasSuffix("}"),
+           let data = rawTrimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let parsedMsg = obj["msg"] as? String,
+           !parsedMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return parsedMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return rawTrimmed
+    }
+
+    private var messageLines: [String] {
+        displayMessage.components(separatedBy: "\n")
+    }
+
+    private var itemList: [String] {
+        entry.items ?? []
+    }
+
+    private var detailText: String {
+        (entry.details ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasCollapsibleContent: Bool {
+        !itemList.isEmpty || !detailText.isEmpty || messageLines.count > 4
+    }
+
+    private var summaryTitle: String {
+        let firstLine = messageLines.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !firstLine.isEmpty {
+            return firstLine
+        }
+        if !itemList.isEmpty {
+            return "明細清單（共 \(itemList.count) 項）"
+        }
+        return "執行明細"
+    }
+
+    private var collapseBadgeLabel: String {
+        if !itemList.isEmpty && !detailText.isEmpty {
+            return "展開 \(itemList.count) 項明細與補充"
+        }
+        if !itemList.isEmpty {
+            return "展開 \(itemList.count) 項明細"
+        }
+        if messageLines.count > 4 {
+            return "展開完整 \(messageLines.count) 行明細"
+        }
+        return "展開補充細節"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 6, height: 6)
+                if !entry.ts.isEmpty {
+                    Text(entry.ts)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+                Text(entry.level)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(tint)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(tint.opacity(0.16))
+                    .cornerRadius(4)
+                if !entry.stage.isEmpty {
+                    Text(entry.stage)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.cyan.opacity(0.12))
+                        .cornerRadius(4)
+                }
+                if let pct = entry.progress {
+                    Text("\(Int(pct.rounded()))%")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(.green)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if hasCollapsibleContent {
+                DisclosureGroup(isExpanded: $isExpanded) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if messageLines.count > 4 {
+                            let bodyLines = messageLines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !bodyLines.isEmpty {
+                                Text(bodyLines)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(tint.opacity(0.95))
+                                    .fixedSize(horizontal: !wrapLines, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+
+                        if !itemList.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(itemList.enumerated()), id: \.offset) { idx, item in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•")
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                            .foregroundColor(.cyan)
+                                        Text(LocalizedStringKey(item))
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(Color(white: 0.92))
+                                            .fixedSize(horizontal: !wrapLines, vertical: true)
+                                            .textSelection(.enabled)
+                                    }
+                                    .accessibilityIdentifier("task_log_item_\(idx)")
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+                        }
+
+                        if !detailText.isEmpty {
+                            Text(LocalizedStringKey(detailText))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: !wrapLines, vertical: true)
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.04)))
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(summaryTitle)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(tint)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: !wrapLines, vertical: true)
+                        Text(isExpanded ? "收合明細" : collapseBadgeLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.cyan.opacity(0.9))
+                    }
+                }
+                .tint(.cyan)
+            } else {
+                Text(displayMessage)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(tint)
+                    .fixedSize(horizontal: !wrapLines, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.045)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(tint.opacity(0.18), lineWidth: 0.6)
+        )
+    }
+}
+
 struct TaskLogViewerSheet: View {
     let task: MacMiniAPIClient.TrackedTaskItem
     @ObservedObject var coordinator: VoiceSessionCoordinator
@@ -4780,15 +4955,29 @@ struct TaskLogViewerSheet: View {
     @State private var logResp: MacMiniAPIClient.TaskLogResponse? = nil
     @State private var isLoading = true
     @State private var errorsOnly = false
+    @State private var showHeartbeats = false
     @State private var wrapLines = true
     @State private var showRawMode = false
     @State private var tailCount = 200
     @State private var selectableTextItem: SelectableTextItem? = nil
 
+    private func isHeartbeatEntry(_ entry: MacMiniAPIClient.TaskLogEntry) -> Bool {
+        entry.heartbeat == true || entry.level.uppercased() == "HEARTBEAT"
+    }
+
+    private var hiddenHeartbeatCount: Int {
+        (logResp?.entries ?? []).filter { isHeartbeatEntry($0) }.count
+    }
+
     private var structuredEntries: [MacMiniAPIClient.TaskLogEntry] {
         let all = logResp?.entries ?? []
-        if !errorsOnly { return all }
         return all.filter { entry in
+            if !showHeartbeats && isHeartbeatEntry(entry) {
+                return false
+            }
+            if !errorsOnly {
+                return true
+            }
             let lvl = entry.level.uppercased()
             if lvl == "ERROR" || lvl == "WARN" || lvl == "WARNING" { return true }
             let low = entry.msg.lowercased()
@@ -4798,21 +4987,31 @@ struct TaskLogViewerSheet: View {
     }
 
     private var displayedLines: [String] {
-        if !structuredEntries.isEmpty && !showRawMode {
-            return structuredEntries.map { entry in
-                var parts: [String] = []
-                if !entry.ts.isEmpty { parts.append("[\(entry.ts)]") }
-                parts.append("[\(entry.level)]")
-                if !entry.stage.isEmpty { parts.append("(\(entry.stage))") }
-                if let pct = entry.progress { parts.append("\(Int(pct.rounded()))%") }
-                parts.append(entry.msg)
-                return parts.joined(separator: " ")
+        if !(logResp?.entries ?? []).isEmpty && !showRawMode {
+            return structuredEntries.flatMap { entry -> [String] in
+                var headerParts: [String] = []
+                if !entry.ts.isEmpty { headerParts.append("[\(entry.ts)]") }
+                headerParts.append("[\(entry.level)]")
+                if !entry.stage.isEmpty { headerParts.append("(\(entry.stage))") }
+                if let pct = entry.progress { headerParts.append("\(Int(pct.rounded()))%") }
+                headerParts.append(entry.msg)
+                var lines = [headerParts.joined(separator: " ")]
+                if let items = entry.items, !items.isEmpty {
+                    lines.append(contentsOf: items.map { "  • \($0)" })
+                }
+                if let details = entry.details, !details.isEmpty {
+                    lines.append("  \(details)")
+                }
+                return lines
             }
         }
         let all = (logResp?.content ?? "").components(separatedBy: "\n")
-        if !errorsOnly { return all }
         return all.filter { line in
             let low = line.lowercased()
+            if !showHeartbeats && (low.contains("\"level\": \"heartbeat\"") || low.contains("\"level\":\"heartbeat\"") || low.contains("💓")) {
+                return false
+            }
+            if !errorsOnly { return true }
             return low.contains("error") || low.contains("fail") || low.contains("exception")
                 || low.contains("traceback") || line.contains("❌") || line.contains("⚠️")
                 || line.contains("🚨")
@@ -4880,7 +5079,8 @@ struct TaskLogViewerSheet: View {
                         }
                         if let resp = logResp {
                             let fmtTag = (resp.is_jsonl == true) ? " · JSONL" : ""
-                            Text("共 \(resp.total_lines) 行 · 顯示最後 \(resp.tail_lines) 行 · \(ByteCountFormatter.string(fromByteCount: Int64(resp.file_size_bytes), countStyle: .file))\(fmtTag)")
+                            let hbTag = (!showHeartbeats && hiddenHeartbeatCount > 0) ? " · 已隱藏 \(hiddenHeartbeatCount) 筆心跳" : ""
+                            Text("共 \(resp.total_lines) 行 · 顯示最後 \(resp.tail_lines) 行 · \(ByteCountFormatter.string(fromByteCount: Int64(resp.file_size_bytes), countStyle: .file))\(fmtTag)\(hbTag)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -4895,6 +5095,10 @@ struct TaskLogViewerSheet: View {
                                 .toggleStyle(.button)
                                 .font(.caption)
                                 .tint(.orange)
+                            Toggle(hiddenHeartbeatCount > 0 ? "顯示心跳 (\(hiddenHeartbeatCount))" : "顯示心跳", isOn: $showHeartbeats)
+                                .toggleStyle(.button)
+                                .font(.caption)
+                                .tint(.teal)
                             Toggle("自動換行", isOn: $wrapLines)
                                 .toggleStyle(.button)
                                 .font(.caption)
@@ -4938,47 +5142,21 @@ struct TaskLogViewerSheet: View {
                         Spacer()
                     } else if displayedLines.isEmpty {
                         Spacer()
-                        Text(errorsOnly ? "目前尾段日誌中無異常關鍵字" : "尚無日誌內容")
+                        Text(errorsOnly ? "目前尾段日誌中無異常關鍵字" : (!showHeartbeats && hiddenHeartbeatCount > 0 ? "目前僅有心跳紀錄（可點選上方「顯示心跳」檢視）" : "尚無日誌內容"))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
                         Spacer()
-                    } else if !structuredEntries.isEmpty && !showRawMode {
+                    } else if !(logResp?.entries ?? []).isEmpty && !showRawMode {
                         ScrollView(wrapLines ? .vertical : [.vertical, .horizontal]) {
-                            LazyVStack(alignment: .leading, spacing: 6) {
+                            LazyVStack(alignment: .leading, spacing: 8) {
                                 ForEach(Array(structuredEntries.enumerated()), id: \.offset) { _, entry in
                                     let tint = levelTint(entry.level, fallbackText: entry.msg)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            if !entry.ts.isEmpty {
-                                                Text(entry.ts)
-                                                    .font(.system(size: 10, design: .monospaced))
-                                                    .foregroundColor(.secondary)
-                                            }
-                                            Text(entry.level)
-                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                                .foregroundColor(tint)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(tint.opacity(0.16))
-                                                .cornerRadius(4)
-                                            if !entry.stage.isEmpty {
-                                                Text(entry.stage)
-                                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                                    .foregroundColor(.cyan)
-                                            }
-                                            if let pct = entry.progress {
-                                                Text("\(Int(pct.rounded()))%")
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .foregroundColor(.green)
-                                            }
-                                        }
-                                        Text(entry.msg.isEmpty ? (entry.raw ?? "") : entry.msg)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .foregroundColor(tint)
-                                            .fixedSize(horizontal: !wrapLines, vertical: true)
-                                            .textSelection(.enabled)
-                                    }
-                                    .padding(.vertical, 2)
+                                    TaskLogTimelineCardView(
+                                        entry: entry,
+                                        wrapLines: wrapLines,
+                                        tint: tint
+                                    )
                                 }
                             }
                             .padding(10)

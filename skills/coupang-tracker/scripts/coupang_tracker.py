@@ -12,6 +12,7 @@
   watch    - 背景常駐巡檢循環 (由 TaskManager 調度管理)
 """
 
+import inspect
 import os
 import sys
 import json
@@ -36,6 +37,8 @@ if str(BASE_DIR) not in sys.path:
 from common.venv_guard import ensure_venv
 ensure_venv()
 
+from common.background_task import BaseBackgroundTask, StructuredTaskLogger, TaskCategory
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -45,7 +48,6 @@ try:
 except ImportError:
     from .coupang_price_tracker import CoupangPriceTracker, send_telegram_alert
 from scripts.ios_notify import send_critical_alert
-
 STATE_FILE = BASE_DIR / "data" / "coupang_monitor_state.json"
 LEGACY_STATE_FILE = BASE_DIR / "data" / "iphone18_monitor_state.json"
 
@@ -272,8 +274,27 @@ def should_notify_cart_drop(
     return False
 
 
-def dispatch_alerts(name: str, spec_text: str, current_price: int, threshold: int, url: str):
-    print(f"🚨 【特價達標警報！】{name} ({spec_text})：現價 ${current_price:,} (低於門檻 ${threshold:,})！")
+def dispatch_alerts(
+    name: str,
+    spec_text: str,
+    current_price: int,
+    threshold: int,
+    url: str,
+    logger: Optional[StructuredTaskLogger] = None,
+):
+    alert_title = f"🚨 【特價達標警報！】{name} ({spec_text})：現價 ${current_price:,} (低於門檻 ${threshold:,})！"
+    if logger is not None:
+        logger.warn(
+            alert_title,
+            stage="alert",
+            items=[
+                f"商品：{name} ({spec_text})",
+                f"目前特價：${current_price:,}（目標門檻：${threshold:,}）",
+                f"購買連結：{url}",
+            ],
+        )
+    else:
+        print(alert_title)
 
     # 1. iOS Critical Alert (純靜音置頂)
     ios_title = f"🚨 酷澎特價達標！{name}"
@@ -287,11 +308,20 @@ def dispatch_alerts(name: str, spec_text: str, current_price: int, threshold: in
             tag="coupang_deal_alert"
         )
         if ok_ios:
-            print("📱 iOS Critical Alert 發送成功！")
+            if logger is not None:
+                logger.info("📱 iOS Critical Alert 發送成功！", stage="alert")
+            else:
+                print("📱 iOS Critical Alert 發送成功！")
         else:
-            print("⚠️ iOS Critical Alert 發送失敗。")
+            if logger is not None:
+                logger.warn("⚠️ iOS Critical Alert 發送失敗。", stage="alert")
+            else:
+                print("⚠️ iOS Critical Alert 發送失敗。")
     except Exception as e:
-        print(f"❌ iOS 推播異常: {e}", file=sys.stderr)
+        if logger is not None:
+            logger.error(f"❌ iOS 推播異常: {e}", stage="alert")
+        else:
+            print(f"❌ iOS 推播異常: {e}", file=sys.stderr)
 
     # 2. Telegram 通知卡片
     tg_lines = [
@@ -304,9 +334,15 @@ def dispatch_alerts(name: str, spec_text: str, current_price: int, threshold: in
     try:
         ok_tg = send_telegram_alert("\n".join(tg_lines))
         if ok_tg:
-            print("✈️ Telegram 降價訊息推播成功！")
+            if logger is not None:
+                logger.info("✈️ Telegram 降價訊息推播成功！", stage="alert")
+            else:
+                print("✈️ Telegram 降價訊息推播成功！")
     except Exception as e:
-        print(f"❌ Telegram 推播異常: {e}", file=sys.stderr)
+        if logger is not None:
+            logger.error(f"❌ Telegram 推播異常: {e}", stage="alert")
+        else:
+            print(f"❌ Telegram 推播異常: {e}", file=sys.stderr)
 
 
 def dispatch_cart_drop_alert(
@@ -316,7 +352,8 @@ def dispatch_cart_drop_alert(
     wave_high: int,
     drop_amount: int,
     drop_rate_or_url: Any,
-    url: Optional[str] = None
+    url: Optional[str] = None,
+    logger: Optional[StructuredTaskLogger] = None,
 ):
     spec_text = option or "主商品"
 
@@ -329,7 +366,19 @@ def dispatch_cart_drop_alert(
         actual_url = url or "https://cart.tw.coupang.com/cart"
 
     drop_pct_str = f"{drop_rate * 100:.1f}%"
-    print(f"📉 【購物車自動降價警報！】{title} ({spec_text})：現價 ${current_price:,} (自24h波段高點 ${wave_high:,} 降了 ${drop_amount:,} / -{drop_pct_str})！")
+    drop_msg = f"📉 【購物車自動降價警報！】{title} ({spec_text})：現價 ${current_price:,} (自24h波段高點 ${wave_high:,} 降了 ${drop_amount:,} / -{drop_pct_str})！"
+    if logger is not None:
+        logger.warn(
+            drop_msg,
+            stage="alert",
+            items=[
+                f"商品：{title} ({spec_text})",
+                f"最新特價：${current_price:,}（24h波段高點：${wave_high:,}，降幅 -${drop_amount:,} / -{drop_pct_str}）",
+                f"購物車連結：{actual_url}",
+            ],
+        )
+    else:
+        print(drop_msg)
 
     # 1. iOS Critical Alert (純靜音置頂)
     ios_title = f"📉 購物車降價！{title}"
@@ -343,11 +392,20 @@ def dispatch_cart_drop_alert(
             tag="coupang_cart_drop"
         )
         if ok_ios:
-            print("📱 iOS Critical Alert 發送成功！")
+            if logger is not None:
+                logger.info("📱 iOS Critical Alert 發送成功！", stage="alert")
+            else:
+                print("📱 iOS Critical Alert 發送成功！")
         else:
-            print("⚠️ iOS Critical Alert 發送失敗。")
+            if logger is not None:
+                logger.warn("⚠️ iOS Critical Alert 發送失敗。", stage="alert")
+            else:
+                print("⚠️ iOS Critical Alert 發送失敗。")
     except Exception as e:
-        print(f"❌ iOS 推播異常: {e}", file=sys.stderr)
+        if logger is not None:
+            logger.error(f"❌ iOS 推播異常: {e}", stage="alert")
+        else:
+            print(f"❌ iOS 推播異常: {e}", file=sys.stderr)
 
     # 2. Telegram 通知卡片
     tg_lines = [
@@ -362,22 +420,44 @@ def dispatch_cart_drop_alert(
     try:
         ok_tg = send_telegram_alert("\n".join(tg_lines))
         if ok_tg:
-            print("✈️ Telegram 降價訊息推播成功！")
+            if logger is not None:
+                logger.info("✈️ Telegram 降價訊息推播成功！", stage="alert")
+            else:
+                print("✈️ Telegram 降價訊息推播成功！")
     except Exception as e:
-        print(f"❌ Telegram 推播異常: {e}", file=sys.stderr)
+        if logger is not None:
+            logger.error(f"❌ Telegram 推播異常: {e}", stage="alert")
+        else:
+            print(f"❌ Telegram 推播異常: {e}", file=sys.stderr)
 
-
-def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
+def perform_check(
+    tracker: CoupangPriceTracker,
+    state: Dict[str, Any],
+    logger: Optional[StructuredTaskLogger] = None,
+):
+    active_logger = logger or StructuredTaskLogger()
     current_check = state.get("total_checks", 0) + 1
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"\n🔍 [{now_str}] 開始執行第 {current_check} 次酷澎雙軌巡檢...")
+    active_logger.info(f"🔍 [{now_str}] 開始執行第 {current_check} 次酷澎雙軌巡檢...", stage="patrol")
 
     # 軌道一：購物車直連 (全品項自動降價監控)
-    print("🛒 [軌道 1: 購物車直連] 正在讀取購物車主區商品...")
     cart_items, is_logged_in = tracker.fetch_cart_items_with_status()
-    print(f"   購物車讀取到 {len(cart_items)} 項商品 (登入狀態: {'🟢 已登入' if is_logged_in else '🔴 未登入/過期'})：")
+    cart_detail_items: List[str] = []
     for ci in cart_items:
-        print(f"   • {ci['title'][:35]}.. ({ci['option']}) -> 現價: ${ci['sale_price']:,}")
+        title_str = str(ci.get("title", "")).strip()
+        option_str = str(ci.get("option", "")).strip()
+        sale_p = int(ci.get("sale_price", 0) or 0)
+        orig_p = int(ci.get("original_price") or sale_p)
+        price_desc = f"${sale_p:,}" + (f" (原價 ${orig_p:,})" if orig_p > sale_p else "")
+        spec_part = f" ({option_str})" if option_str else ""
+        cart_detail_items.append(f"{title_str}{spec_part} -> 現價: {price_desc}")
+
+    login_badge = "🟢 已登入" if is_logged_in else "🔴 未登入/過期"
+    active_logger.info(
+        f"🛒 購物車讀取到 {len(cart_items)} 項商品 ({login_badge})",
+        stage="cart_sync",
+        items=cart_detail_items or None,
+    )
 
     state["session_status"] = "LOGGED_IN" if is_logged_in else "LOGGED_OUT"
 
@@ -386,6 +466,9 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
         state["last_cart_sync_at"] = now_str
         cart_baselines = state.setdefault("cart_baselines", {})
         current_item_keys = set()
+        new_tracked_items: List[str] = []
+        threshold_status_items: List[str] = []
+        archived_items: List[str] = []
 
         # 1. 自動追蹤購物車所有品項降價 (Auto-Track: 24h 動態波段高點 + 浮動降幅 5%)
         for ci in cart_items:
@@ -409,7 +492,7 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
                     "wave_high_24h": current_p,
                     "rebounded": False
                 }
-                print(f"   ✨ [自動追蹤] 新入購物車品項：【{item_key}】(初始波段高點: ${current_p:,})")
+                new_tracked_items.append(f"{item_key}（初始波段高點: ${current_p:,}）")
             else:
                 base_info = cart_baselines[item_key]
                 base_p = base_info.get("baseline_price", current_p)
@@ -423,7 +506,10 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
                 # 異常價格防禦：計算預估波段高點（若暴跌超過 80%，高機率為 DOM 折數標籤誤解析，隔離保護）
                 est_wave_high = max([p["price"] for p in history] + [current_p])
                 if est_wave_high >= 500 and current_p < est_wave_high * 0.2:
-                    print(f"⚠️ [異常價格保護] {item_key}: 現價 ${current_p:,} 較波段高點 ${est_wave_high:,} 暴跌逾 80%，疑似折數標籤誤判，暫停更新基準與通報。", file=sys.stderr)
+                    active_logger.warn(
+                        f"⚠️ [異常價格保護] {item_key}: 現價 ${current_p:,} 較波段高點 ${est_wave_high:,} 暴跌逾 80%，疑似折數標籤誤判，暫停更新基準與通報。",
+                        stage="anomaly_guard",
+                    )
                     continue
 
                 # 更新 24h 滑動窗口歷史紀錄與波段最高價
@@ -450,17 +536,27 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
 
                 # 判定是否觸發 5% 降價通報 (含 Cooldown / Ratchet 防轟炸)
                 if should_notify_cart_drop(notify_key, current_p, wave_high, drop_rate, drop_amount, state, rebounded, now_ts):
-                    dispatch_cart_drop_alert(ci["title"], ci["option"], current_p, wave_high, drop_amount, drop_rate, url)
+                    if "logger" in inspect.signature(dispatch_cart_drop_alert).parameters:
+                        dispatch_cart_drop_alert(ci["title"], ci["option"], current_p, wave_high, drop_amount, drop_rate, url, logger=active_logger)
+                    else:
+                        dispatch_cart_drop_alert(ci["title"], ci["option"], current_p, wave_high, drop_amount, drop_rate, url)
                     state.setdefault("last_notified", {})[notify_key] = {
                         "price": current_p,
                         "timestamp": now_ts,
                         "time": now_str,
                         "wave_high": wave_high,
                         "drop_rate": drop_rate,
-                        "drop_amount": drop_amount
+                        "drop_amount": drop_amount,
                     }
                     base_info["rebounded"] = False
                     base_info["baseline_price"] = current_p
+
+        if new_tracked_items:
+            active_logger.info(
+                f"✨ 新增 {len(new_tracked_items)} 項購物車自動追蹤品項",
+                stage="cart_sync",
+                items=new_tracked_items,
+            )
 
         # 2. 同步檢查手動門檻 (Thresholds)
         thresholds = state.get("thresholds", {})
@@ -475,10 +571,19 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
 
                 if is_matched:
                     if should_notify(k, p, th, state):
-                        dispatch_alerts(k, ci.get("option", "主商品"), p, th, url)
+                        if "logger" in inspect.signature(dispatch_alerts).parameters:
+                            dispatch_alerts(k, ci.get("option", "主商品"), p, th, url, logger=active_logger)
+                        else:
+                            dispatch_alerts(k, ci.get("option", "主商品"), p, th, url)
                         state.setdefault("last_notified", {})[k] = {"price": p, "timestamp": time.time(), "time": now_str}
                     else:
-                        print(f"   ℹ️ [{k}] 購物車售價 ${p:,}，目標門檻 <${th:,}。")
+                        threshold_status_items.append(f"[{k}] 購物車售價 ${p:,}（目標門檻 <${th:,}）")
+        if threshold_status_items:
+            active_logger.info(
+                f"ℹ️ 已比對 {len(threshold_status_items)} 項手動門檻商品（尚未達標）",
+                stage="threshold_check",
+                items=threshold_status_items,
+            )
 
         # 3. 自動歸檔：若已確認登入，且品項連續超過 24 小時未再出現於購物車
         archived_baselines = state.setdefault("archived_cart_baselines", {})
@@ -494,11 +599,17 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
                     except Exception:
                         pass
         for k in keys_to_archive:
-            print(f"   📦 [歸檔] 品項已超過 24 小時未在購物車出現，自動歸檔：【{k}】")
+            archived_items.append(k)
             archived_baselines[k] = cart_baselines.pop(k)
             archived_baselines[k]["archived_at"] = now_str
+        if archived_items:
+            active_logger.info(
+                f"📦 已自動歸檔 {len(archived_items)} 項超過 24 小時未出現品項",
+                stage="archive",
+                items=archived_items,
+            )
     else:
-        print("   ⚠️ 酷澎未登入或 Session 已失效，暫停更新購物車基準，避免誤判。")
+        active_logger.warn("⚠️ 酷澎未登入或 Session 已失效，暫停更新購物車基準，避免誤判。", stage="auth_check")
         if not state.get("login_alert_sent"):
             alert_msg = (
                 "⚠️ **【酷澎價格守護神：登入已失效】**\n\n"
@@ -508,7 +619,7 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
             try:
                 send_telegram_alert(alert_msg)
             except Exception as e:
-                print(f"❌ 發送酷澎未登入 Telegram 通知失敗: {e}", file=sys.stderr)
+                active_logger.error(f"❌ 發送酷澎未登入 Telegram 通知失敗: {e}", stage="auth_check")
             try:
                 send_critical_alert(
                     title="⚠️ 酷澎監控未登入",
@@ -518,7 +629,7 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
                     tag="coupang_login_expired"
                 )
             except Exception as e:
-                print(f"❌ 發送酷澎未登入 iOS 通知失敗: {e}", file=sys.stderr)
+                active_logger.error(f"❌ 發送酷澎未登入 iOS 通知失敗: {e}", stage="auth_check")
             state["login_alert_sent"] = True
     # 記錄快照（專注購物車項目巡檢）
     snapshot = {
@@ -534,7 +645,6 @@ def perform_check(tracker: CoupangPriceTracker, state: Dict[str, Any]):
     state["total_checks"] = current_check
     state["last_checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     save_state(state)
-
 
 def cmd_status(args):
     state = load_state()
@@ -739,14 +849,13 @@ def cmd_remove(args):
         print(f"目前清單中的品項有: {list(thresholds.keys())}")
 
 
+
 def cmd_run_once(args):
+    logger = StructuredTaskLogger(mirror_stdout=True)
     state = load_state()
     tracker = CoupangPriceTracker()
-    perform_check(tracker, state)
-    print("\n✅ 單次巡檢完成！可執行 status 指令檢視最新狀態。")
-
-
-from common.background_task import BaseBackgroundTask, TaskCategory
+    perform_check(tracker, state, logger=logger)
+    logger.info("✅ 單次巡檢完成！可執行 status 指令檢視最新狀態。", stage="done")
 
 
 class CoupangTrackerTask(BaseBackgroundTask):
@@ -768,13 +877,11 @@ class CoupangTrackerTask(BaseBackgroundTask):
     def run_cycle(self) -> None:
         assert self.tracker is not None
         state = load_state()
-        perform_check(self.tracker, state)
+        perform_check(self.tracker, state, logger=self.logger)
         self.log_info("雙軌巡檢完畢", stage="patrol")
 
     def teardown(self) -> None:
         self.log_info("酷澎常駐守護神已安全終止。", stage="shutdown")
-
-
 def cmd_watch(args):
     interval = args.interval or 360
     task = CoupangTrackerTask(interval_sec=interval)

@@ -286,3 +286,53 @@ def test_dispatch_cart_drop_alert_card_content(monkeypatch):
     assert "降幅金額與比例**：`-$15 (-5.0%)`" in tg
 
 
+def test_perform_check_emits_structured_jsonl_with_items(tmp_path: Path, monkeypatch):
+    """驗證 perform_check 透過 StructuredTaskLogger 輸出單行 JSONL 並將購物車商品明細放入 items"""
+    import json
+    from common.background_task import StructuredTaskLogger
+
+    log_path = tmp_path / "coupang_patrol.log"
+    logger = StructuredTaskLogger(task_id="ct_test", log_path=log_path, mirror_stdout=False)
+    fake_state = {
+        "cart_baselines": {},
+        "thresholds": {"AirPods Pro 2": 6000},
+        "last_notified": {},
+        "recent_snapshots": [],
+    }
+    monkeypatch.setattr(ct, "save_state", lambda s: None)
+    fake_tracker = ct.CoupangPriceTracker()
+    monkeypatch.setattr(
+        fake_tracker,
+        "fetch_cart_items_with_status",
+        lambda: (
+            [
+                {
+                    "title": "Apple AirPods Pro 2",
+                    "option": "USB-C",
+                    "sale_price": 6490,
+                    "original_price": 7490,
+                    "url": "https://cart.tw.coupang.com/cart",
+                },
+                {
+                    "title": "幫寶適 一級幫紙尿褲",
+                    "option": "L 120片",
+                    "sale_price": 1299,
+                    "original_price": 1299,
+                    "url": "https://cart.tw.coupang.com/cart",
+                },
+            ],
+            True,
+        ),
+    )
+
+    ct.perform_check(fake_tracker, fake_state, logger=logger)
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    cart_sync_records = [r for r in records if r.get("stage") == "cart_sync" and "items" in r]
+    assert len(cart_sync_records) >= 1
+    assert cart_sync_records[0]["items"] == [
+        "Apple AirPods Pro 2 (USB-C) -> 現價: $6,490 (原價 $7,490)",
+        "幫寶適 一級幫紙尿褲 (L 120片) -> 現價: $1,299",
+    ]
+
+

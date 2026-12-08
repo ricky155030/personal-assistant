@@ -123,6 +123,71 @@ def test_format_jsonl_entry_and_structured_logger(tmp_path: Path):
     assert lines[3]["heartbeat"] is True
 
 
+
+def test_format_jsonl_entry_and_parse_log_line_with_items_and_details(tmp_path: Path):
+    from task_manager import _parse_log_line
+
+    raw_line = format_jsonl_entry(
+        "購物車讀取到 2 項商品",
+        level="info",
+        stage="cart_sync",
+        items=[
+            "幫寶適 一級幫紙尿褲 (L 120片) -> 現價: $1,299",
+            {"title": "Apple AirPods Pro 2", "option": "USB-C", "sale_price": 6490},
+            "",
+            None,
+        ],
+        details={"logged_in": True, "source": "cart_direct"},
+    )
+    parsed_json = json.loads(raw_line)
+    assert len(parsed_json["items"]) == 2
+    assert parsed_json["details"] == {"logged_in": True, "source": "cart_direct"}
+
+    # Empty items/details should be omitted
+    clean_line = format_jsonl_entry("純訊息", items=[], details="")
+    clean_obj = json.loads(clean_line)
+    assert "items" not in clean_obj
+    assert "details" not in clean_obj
+
+    # _parse_log_line normalizes structured dict items into readable strings and formats details
+    parsed_entry = _parse_log_line(raw_line)
+    assert parsed_entry["is_json"] is True
+    assert parsed_entry["items"] == [
+        "幫寶適 一級幫紙尿褲 (L 120片) -> 現價: $1,299",
+        "Apple AirPods Pro 2 (USB-C) -> $6,490",
+    ]
+    assert "\"logged_in\": true" in parsed_entry["details"]
+
+    # Legacy plain-text line backward compatibility
+    legacy_entry = _parse_log_line("2026-12-08 INFO legacy plain log line")
+    assert legacy_entry["is_json"] is False
+    assert "items" not in legacy_entry
+    assert "details" not in legacy_entry
+
+    # StructuredTaskLogger & BaseBackgroundTask pass through items/details
+    log_path = tmp_path / "structured_items.log"
+    logger = StructuredTaskLogger(task_id="t_items", log_path=log_path, mirror_stdout=False)
+    logger.info("批次明細", stage="scan", items=["A", "B"], details="補充說明")
+    logger.warn("警告明細", stage="scan", items=["W1"])
+    logger.error("錯誤明細", stage="scan", details={"code": 500})
+
+    task = SampleWorkerTask(
+        name="明細任務",
+        task_id="t_items",
+        log_path=log_path,
+        install_signals=False,
+        mirror_stdout=False,
+    )
+    task.log_info("任務明細", stage="exec", items=["商品一", "商品二"], details="長段落細節")
+
+    records = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+    assert records[0]["items"] == ["A", "B"]
+    assert records[0]["details"] == "補充說明"
+    assert records[1]["items"] == ["W1"]
+    assert records[2]["details"] == {"code": 500}
+    assert records[3]["items"] == ["商品一", "商品二"]
+    assert records[3]["details"] == "長段落細節"
+
 def test_worker_lifecycle_hooks_and_jsonl_output(tmp_path: Path):
     log_path = tmp_path / "worker.log"
     tasks_json = tmp_path / "background_tasks.json"

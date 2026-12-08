@@ -704,10 +704,89 @@ public final class MacMiniAPIClient {
         public let progress: Double?
         public let heartbeat: Bool?
         public let is_json: Bool?
+        public let items: [String]?
+        public let details: String?
         public let raw: String?
 
         public var id: String {
-            "\(ts)|\(level)|\(stage)|\(msg)|\(raw ?? "")"
+            let itemSig = items?.joined(separator: ";") ?? ""
+            return "\(ts)|\(level)|\(stage)|\(msg)|\(itemSig)|\(details ?? "")|\(raw ?? "")"
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case ts, level, stage, msg, progress, heartbeat, is_json, items, details, raw
+        }
+
+        private struct AnyCodableValue: Decodable {
+            let text: String
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let s = try? container.decode(String.self) {
+                    self.text = s
+                } else if let i = try? container.decode(Int.self) {
+                    self.text = String(i)
+                } else if let d = try? container.decode(Double.self) {
+                    self.text = String(d)
+                } else if let b = try? container.decode(Bool.self) {
+                    self.text = b ? "true" : "false"
+                } else if let dict = try? container.decode([String: AnyCodableValue].self) {
+                    let title = dict["title"]?.text ?? dict["name"]?.text ?? dict["label"]?.text ?? ""
+                    let option = dict["option"]?.text ?? dict["spec"]?.text ?? ""
+                    let price = dict["sale_price"]?.text ?? dict["price"]?.text ?? ""
+                    if !title.isEmpty {
+                        var parts = [title]
+                        if !option.isEmpty { parts.append("(\(option))") }
+                        if !price.isEmpty { parts.append("-> $\(price)") }
+                        self.text = parts.joined(separator: " ")
+                    } else {
+                        let pairs = dict.keys.sorted().compactMap { k -> String? in
+                            guard let v = dict[k]?.text, !v.isEmpty else { return nil }
+                            return "\(k): \(v)"
+                        }
+                        self.text = pairs.joined(separator: " · ")
+                    }
+                } else if let arr = try? container.decode([AnyCodableValue].self) {
+                    self.text = arr.map(\.text).joined(separator: ", ")
+                } else {
+                    self.text = ""
+                }
+            }
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.ts = (try? container.decode(String.self, forKey: .ts)) ?? ""
+            self.level = (try? container.decode(String.self, forKey: .level)) ?? "INFO"
+            self.stage = (try? container.decode(String.self, forKey: .stage)) ?? ""
+            self.msg = (try? container.decode(String.self, forKey: .msg)) ?? ""
+            self.progress = try? container.decodeIfPresent(Double.self, forKey: .progress)
+            self.heartbeat = try? container.decodeIfPresent(Bool.self, forKey: .heartbeat)
+            self.is_json = try? container.decodeIfPresent(Bool.self, forKey: .is_json)
+            self.raw = try? container.decodeIfPresent(String.self, forKey: .raw)
+
+            if let strItems = try? container.decodeIfPresent([String].self, forKey: .items) {
+                let cleaned = strItems.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                self.items = cleaned.isEmpty ? nil : cleaned
+            } else if let anyItems = try? container.decodeIfPresent([AnyCodableValue].self, forKey: .items) {
+                let cleaned = anyItems.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                self.items = cleaned.isEmpty ? nil : cleaned
+            } else if let singleStr = try? container.decodeIfPresent(String.self, forKey: .items),
+                      !singleStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.items = [singleStr.trimmingCharacters(in: .whitespacesAndNewlines)]
+            } else {
+                self.items = nil
+            }
+
+            if let detailStr = try? container.decodeIfPresent(String.self, forKey: .details) {
+                let trimmed = detailStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.details = trimmed.isEmpty ? nil : trimmed
+            } else if let anyDetail = try? container.decodeIfPresent(AnyCodableValue.self, forKey: .details) {
+                let trimmed = anyDetail.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.details = trimmed.isEmpty ? nil : trimmed
+            } else {
+                self.details = nil
+            }
         }
     }
 

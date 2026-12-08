@@ -53,8 +53,67 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
 
 
+def _normalize_log_items(raw_items: Any) -> List[str]:
+    """將結構化 items 清單正規化為可讀字串陣列，供前端穩定渲染"""
+    if raw_items is None:
+        return []
+    if isinstance(raw_items, (list, tuple)):
+        seq = raw_items
+    else:
+        seq = [raw_items]
+    normalized: List[str] = []
+    for item in seq:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                normalized.append(s)
+        elif isinstance(item, dict):
+            title = str(item.get("title") or item.get("name") or item.get("label") or "").strip()
+            option = str(item.get("option") or item.get("spec") or "").strip()
+            price = item.get("sale_price") if item.get("sale_price") is not None else item.get("price")
+            if title:
+                parts = [title]
+                if option:
+                    parts.append(f"({option})")
+                if price is not None:
+                    try:
+                        parts.append(f"-> ${int(price):,}")
+                    except (TypeError, ValueError):
+                        parts.append(f"-> {price}")
+                extra_kv = [
+                    f"{k}: {v}"
+                    for k, v in item.items()
+                    if k not in ("title", "name", "label", "option", "spec", "sale_price", "price") and v not in (None, "")
+                ]
+                if extra_kv:
+                    parts.append(" · ".join(extra_kv))
+                normalized.append(" ".join(parts))
+            else:
+                normalized.append(json.dumps(item, ensure_ascii=False))
+        else:
+            s = str(item).strip()
+            if s:
+                normalized.append(s)
+    return normalized
+
+
+def _normalize_log_details(raw_details: Any) -> Optional[str]:
+    """正規化 details 欄位為可讀文字或格式化 JSON 字串"""
+    if raw_details is None or raw_details == "" or raw_details == [] or raw_details == {}:
+        return None
+    if isinstance(raw_details, str):
+        s = raw_details.strip()
+        return s or None
+    try:
+        return json.dumps(raw_details, ensure_ascii=False, indent=2)
+    except Exception:
+        return str(raw_details)
+
+
 def _parse_log_line(raw_line: str) -> Dict[str, Any]:
-    """解析單行 JSONL 或舊版純文字日誌為統一結構字典（含 raw 欄位向下相容）"""
+    """解析單行 JSONL 或舊版純文字日誌為統一結構字典（含 items/details 與 raw 欄位向下相容）"""
     clean = _strip_ansi(raw_line).rstrip("\r\n")
     stripped = clean.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
@@ -71,7 +130,9 @@ def _parse_log_line(raw_line: str) -> Dict[str, Any]:
                         progress = round(max(0.0, min(100.0, float(progress))), 1)
                     except (TypeError, ValueError):
                         progress = None
-                return {
+                items = _normalize_log_items(obj.get("items"))
+                details = _normalize_log_details(obj.get("details"))
+                parsed: Dict[str, Any] = {
                     "ts": ts,
                     "level": level,
                     "stage": stage,
@@ -81,6 +142,11 @@ def _parse_log_line(raw_line: str) -> Dict[str, Any]:
                     "is_json": True,
                     "raw": clean,
                 }
+                if items:
+                    parsed["items"] = items
+                if details is not None:
+                    parsed["details"] = details
+                return parsed
         except Exception:
             pass
 

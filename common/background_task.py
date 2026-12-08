@@ -21,7 +21,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import fcntl as _fcntl
@@ -80,6 +80,8 @@ def format_jsonl_entry(
     progress: Optional[float] = None,
     heartbeat: bool = False,
     ts: Optional[str] = None,
+    items: Optional[List[Any]] = None,
+    details: Optional[Any] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> str:
     """格式化單行 JSONL 結構化日誌字串（不含尾端換行符）"""
@@ -108,6 +110,15 @@ def format_jsonl_entry(
     }
     if heartbeat:
         payload["heartbeat"] = True
+    if items is not None:
+        if isinstance(items, (list, tuple)):
+            norm_items = [x for x in items if x is not None and str(x).strip() != ""]
+            if norm_items:
+                payload["items"] = norm_items
+        elif str(items).strip():
+            payload["items"] = [items]
+    if details is not None and details != "" and details != [] and details != {}:
+        payload["details"] = details
     if extra and isinstance(extra, dict):
         for k, v in extra.items():
             if k not in payload:
@@ -148,6 +159,8 @@ class StructuredTaskLogger:
         stage: Optional[str] = None,
         progress: Optional[float] = None,
         heartbeat: bool = False,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
         extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         effective_stage = self._last_stage if stage is None else str(stage).strip()
@@ -166,6 +179,8 @@ class StructuredTaskLogger:
             stage=effective_stage,
             progress=effective_progress,
             heartbeat=heartbeat,
+            items=items,
+            details=details,
             extra=extra,
         )
         with self._lock:
@@ -185,18 +200,50 @@ class StructuredTaskLogger:
                     pass
         return json.loads(line)
 
-    def info(self, msg: str, stage: Optional[str] = None, progress: Optional[float] = None, **extra: Any) -> Dict[str, Any]:
-        return self.emit(msg, level="INFO", stage=stage, progress=progress, extra=extra or None)
+    def info(
+        self,
+        msg: str,
+        stage: Optional[str] = None,
+        progress: Optional[float] = None,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        return self.emit(msg, level="INFO", stage=stage, progress=progress, items=items, details=details, extra=extra or None)
 
-    def warn(self, msg: str, stage: Optional[str] = None, progress: Optional[float] = None, **extra: Any) -> Dict[str, Any]:
-        return self.emit(msg, level="WARN", stage=stage, progress=progress, extra=extra or None)
+    def warn(
+        self,
+        msg: str,
+        stage: Optional[str] = None,
+        progress: Optional[float] = None,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        return self.emit(msg, level="WARN", stage=stage, progress=progress, items=items, details=details, extra=extra or None)
 
-    def error(self, msg: str, stage: Optional[str] = None, progress: Optional[float] = None, **extra: Any) -> Dict[str, Any]:
-        return self.emit(msg, level="ERROR", stage=stage, progress=progress, extra=extra or None)
+    def error(
+        self,
+        msg: str,
+        stage: Optional[str] = None,
+        progress: Optional[float] = None,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        return self.emit(msg, level="ERROR", stage=stage, progress=progress, items=items, details=details, extra=extra or None)
 
-    def progress(self, pct: float, stage: str, msg: str = "", **extra: Any) -> Dict[str, Any]:
+    def progress(
+        self,
+        pct: float,
+        stage: str,
+        msg: str = "",
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
         display_msg = msg.strip() or f"階段進度：{stage} ({round(max(0.0, min(100.0, float(pct))), 1)}%)"
-        return self.emit(display_msg, level="INFO", stage=stage, progress=pct, extra=extra or None)
+        return self.emit(display_msg, level="INFO", stage=stage, progress=pct, items=items, details=details, extra=extra or None)
 
     def heartbeat(self, msg: str = "心跳正常", stage: Optional[str] = None, **extra: Any) -> Dict[str, Any]:
         return self.emit(msg, level="HEARTBEAT", stage=stage, heartbeat=True, extra=extra or None)
@@ -208,8 +255,10 @@ class BaseBackgroundTask(ABC):
 
     - 定期輪詢 / 常駐守護任務：覆寫 `run_cycle()` 並設定 `interval_sec > 0`（或由 `run_forever()` 驅動）。
     - 一次性派工 / 單次任務：覆寫 `execute()` 並呼叫 `run_once()`。
+    - 日誌規範：所有新建或維護之背景任務一律透過 `BaseBackgroundTask`（`log_info` / `log_warn` / `log_error`）
+      或 `StructuredTaskLogger` 輸出單行 JSONL 結構化日誌，嚴禁以裸 `print()` 輸出多行純文字；
+      商品清單、掃描明細或長列表項目統一傳入 `items` 參數（長補充資訊傳入 `details`），供前端自動摺疊渲染。
     """
-
     category: TaskCategory = TaskCategory.WORKER
 
     def __init__(
@@ -325,24 +374,47 @@ class BaseBackgroundTask(ABC):
     # ------------------------------------------------------------------
     # JSONL 結構化日誌介面
     # ------------------------------------------------------------------
-    def log_info(self, msg: str, stage: Optional[str] = None, progress: Optional[float] = None, **extra: Any) -> Dict[str, Any]:
-        entry = self.logger.info(msg, stage=stage, progress=progress, **extra)
+    def log_info(
+        self,
+        msg: str,
+        stage: Optional[str] = None,
+        progress: Optional[float] = None,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        entry = self.logger.info(msg, stage=stage, progress=progress, items=items, details=details, **extra)
         if stage is not None or progress is not None:
             self.heartbeat(stage=self.logger.last_stage, progress=self.logger.last_progress, emit_log=False)
         return entry
 
-    def log_warn(self, msg: str, stage: Optional[str] = None, progress: Optional[float] = None, **extra: Any) -> Dict[str, Any]:
-        entry = self.logger.warn(msg, stage=stage, progress=progress, **extra)
+    def log_warn(
+        self,
+        msg: str,
+        stage: Optional[str] = None,
+        progress: Optional[float] = None,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        entry = self.logger.warn(msg, stage=stage, progress=progress, items=items, details=details, **extra)
         if stage is not None or progress is not None:
             self.heartbeat(stage=self.logger.last_stage, progress=self.logger.last_progress, emit_log=False)
         return entry
 
-    def log_error(self, msg: str, stage: Optional[str] = None, progress: Optional[float] = None, **extra: Any) -> Dict[str, Any]:
-        entry = self.logger.error(msg, stage=stage, progress=progress, **extra)
+    def log_error(
+        self,
+        msg: str,
+        stage: Optional[str] = None,
+        progress: Optional[float] = None,
+        items: Optional[List[Any]] = None,
+        details: Optional[Any] = None,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        entry = self.logger.error(msg, stage=stage, progress=progress, items=items, details=details, **extra)
         if stage is not None or progress is not None:
             self.heartbeat(stage=self.logger.last_stage, progress=self.logger.last_progress, emit_log=False)
         return entry
-
     def log_progress(self, pct: float, stage: str, msg: str = "", **extra: Any) -> Dict[str, Any]:
         entry = self.logger.progress(pct, stage=stage, msg=msg, **extra)
         self.heartbeat(stage=stage, progress=entry.get("progress"), emit_log=False)
