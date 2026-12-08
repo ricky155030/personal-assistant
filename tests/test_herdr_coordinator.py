@@ -1857,6 +1857,34 @@ def test_project_aware_post_pipeline_skips_ci_when_no_workflows(tmp_path):
     assert res["ios_build_triggered"] is False
 
 
+
+def test_project_aware_post_pipeline_resolves_run_id_for_gh_watch(tmp_path):
+    from scripts.herdr_coordinator import run_project_aware_post_pipeline
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+    spawned_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["git", "remote", "get-url"]:
+            return MagicMock(returncode=0, stdout="https://github.com/example/repo.git](https://github.com/example/repo.git)\n", stderr="")
+        if cmd[:2] == ["git", "push"]:
+            return MagicMock(returncode=0, stdout="", stderr="")
+        if cmd[:3] == ["gh", "run", "list"]:
+            return MagicMock(returncode=0, stdout='[{"databaseId": 987654321}]', stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("scripts.herdr_coordinator.subprocess.run", side_effect=fake_run), \
+         patch("task_manager.TaskManager.spawn_cmd", side_effect=lambda **kw: spawned_calls.append(kw) or {"success": True}):
+        res = run_project_aware_post_pipeline(str(tmp_path), changed_files=["README.md"])
+
+    assert res["ci_triggered"] is True
+    assert len(spawned_calls) == 1
+    assert spawned_calls[0]["cmd"] == "gh run watch 987654321 --exit-status"
+    assert spawned_calls[0]["name"] == "CI 監控 987654321"
+
 def test_upsert_pending_action_accumulates_elapsed_seconds_across_retries_and_rounds(tmp_path):
     import main as app_main
 

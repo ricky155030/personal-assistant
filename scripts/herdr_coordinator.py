@@ -654,12 +654,33 @@ def run_project_aware_post_pipeline(
             result["ci_triggered"] = True
             result["actions"].append("git_push_and_ci_watch")
             try:
+                run_id = ""
+                for _ in range(5):
+                    list_proc = subprocess.run(
+                        ["gh", "run", "list", "--branch", branch_name, "--limit", "1", "--json", "databaseId"],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                        timeout=10.0,
+                    )
+                    if list_proc.returncode == 0 and (list_proc.stdout or "").strip():
+                        parsed_runs = json.loads(list_proc.stdout)
+                        if isinstance(parsed_runs, list) and parsed_runs:
+                            db_id = str(parsed_runs[0].get("databaseId") or "").strip()
+                            if db_id.isdigit():
+                                run_id = db_id
+                                break
+                    time.sleep(2.0)
+
                 from task_manager import TaskManager
                 tm = TaskManager()
+                watch_cmd = f"gh run watch {run_id} --exit-status" if run_id else "gh run list --limit 1 --json status,conclusion"
+                watch_label = f"CI 監控 {run_id}" if run_id else f"CI 監控 {root.name}"
                 tm.spawn_cmd(
-                    name=f"CI 監控 {root.name}",
-                    cmd=f"gh run watch --exit-status",
+                    name=watch_label,
+                    cmd=watch_cmd,
                     cwd=str(root),
+                    notify="telegram",
                     ttl_minutes=30,
                 )
             except Exception:
