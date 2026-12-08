@@ -829,6 +829,12 @@ public final class VoiceSessionCoordinator: ObservableObject {
 
     /// 畫面已切回待命狀態時，自動清理殘留的串流收尾任務與舊遠端追蹤，避免藍色送出鍵被靜默鎖死
     private func ensureReadyForNewTurn() -> Bool {
+        if isProcessingOrSpeaking && activeStreamTask == nil {
+            cleanupStaleRemoteTurnBeforeNewTurn()
+            if case .thinkingAndStreaming = state {
+                state = (voiceInputMode == .liveContinuous) ? .listening(isSpeaking: false, currentDb: currentDb) : .idle
+            }
+        }
         guard !isProcessingOrSpeaking && !isBrainMaintenanceBusy else { return false }
         cleanupStaleRemoteTurnBeforeNewTurn()
         return true
@@ -1556,7 +1562,14 @@ public final class VoiceSessionCoordinator: ObservableObject {
         isSyncingHistory = true
         defer { isSyncingHistory = false }
 
-        let (items, activeTurn, _, serverUnreadCount) = await apiClient.fetchHistoryPayload(limit: limit, since: lastSyncedHistoryTimestamp)
+        let hasUnresolvedTurn = (activeRemoteTurnId != nil)
+            || (activeRemoteAssistantMessageId != nil)
+            || (activeStreamTask != nil)
+            || messages.contains(where: { $0.role == .assistant && ($0.status == .streaming || $0.status == .sending) })
+        let (items, activeTurn, _, serverUnreadCount) = await apiClient.fetchHistoryPayload(
+            limit: limit,
+            since: hasUnresolvedTurn ? nil : lastSyncedHistoryTimestamp
+        )
         var changed = false
         var newlyDetectedUnreadCount = 0
         var newlyDetectedFirstId: UUID? = nil
@@ -1650,27 +1663,26 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 }
                 changed = true
             }
-            if activeTurn == nil {
-                if let staleTask = activeStreamTask {
-                    staleTask.cancel()
-                    activeStreamTask = nil
+            if let staleTask = activeStreamTask {
+                staleTask.cancel()
+                activeStreamTask = nil
+            }
+            stopThinkingPulseTask()
+            var emptyIndices: [Int] = []
+            for idx in messages.indices where messages[idx].role == .assistant && (messages[idx].status == .streaming || messages[idx].status == .sending) {
+                if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    emptyIndices.append(idx)
+                } else {
+                    messages[idx].timestamp = Date()
+                    messages[idx].status = .completed
                 }
-                var emptyIndices: [Int] = []
-                for idx in messages.indices where messages[idx].role == .assistant && (messages[idx].status == .streaming || messages[idx].status == .sending) {
-                    if messages[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        emptyIndices.append(idx)
-                    } else {
-                        messages[idx].timestamp = Date()
-                        messages[idx].status = .completed
-                    }
-                    changed = true
-                }
-                for idx in emptyIndices.reversed() {
-                    messages.remove(at: idx)
-                }
-                if case .thinkingAndStreaming = state {
-                    state = (voiceInputMode == .liveContinuous) ? .listening(isSpeaking: false, currentDb: currentDb) : .idle
-                }
+                changed = true
+            }
+            for idx in emptyIndices.reversed() {
+                messages.remove(at: idx)
+            }
+            if case .thinkingAndStreaming = state {
+                state = (voiceInputMode == .liveContinuous) ? .listening(isSpeaking: false, currentDb: currentDb) : .idle
             }
             if activeRemoteTurnId != nil || activeRemoteAssistantMessageId != nil {
                 activeRemoteTurnId = nil
@@ -2086,6 +2098,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
             speechPlayer.playSpeechSentEarcon()
         }
         errorMessage = nil
+        cleanupStaleRemoteTurnBeforeNewTurn()
         processTranscript(cleanTranscript)
     }
 
@@ -2113,6 +2126,7 @@ public final class VoiceSessionCoordinator: ObservableObject {
                     self.voiceInputMode = .none
                     self.state = .idle
                 } else {
+                    self.cleanupStaleRemoteTurnBeforeNewTurn()
                     self.processTranscript(cleanTranscript)
                 }
             } catch {
@@ -2367,9 +2381,9 @@ public final class VoiceSessionCoordinator: ObservableObject {
         // 若因 90s/網路切換/系統超時斷線，先確認後端是否仍在背景執行或已完成寫入歷史，無縫接續進度不誤判失敗
         Task { @MainActor [weak self] in
             guard let self = self else { return }
-            let (_, activeTurn) = await self.apiClient.fetchHistoryWithActiveTurn(
+            let (_, activeTurn, _, _) = await self.apiClient.fetchHistoryPayload(
                 limit: 10,
-                since: self.lastSyncedHistoryTimestamp
+                since: nil
             )
             if let active = activeTurn {
                 self.activeStreamTask = nil

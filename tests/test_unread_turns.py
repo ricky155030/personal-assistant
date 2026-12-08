@@ -128,3 +128,12 @@ def test_ios_coordinator_server_reconciliation_and_turn_cleanup_contract():
     assert src.count("activeRemoteTurnId = nil") >= 5
     assert src.count("activeRemoteAssistantMessageId = nil") >= 5
     assert "messages[byTurnIdx].status = .completed" in src
+
+    # 4. 存在未完成回合或進行中佔位氣泡時，syncRemoteHistory 與 handleStreamError 必須無視舊 since 游標全量對齊並停止脈衝音
+    assert "hasUnresolvedTurn" in src
+    assert "since: hasUnresolvedTurn ? nil : lastSyncedHistoryTimestamp" in src
+    assert "fetchHistoryPayload(\n                limit: 10,\n                since: nil\n            )" in src
+    assert "stopThinkingPulseTask()" in src
+
+    # 5. 語音發起新回合入口 (handleDirectTranscript / handleSpeechFinished) 前亦須主動清理舊遠端追蹤
+    assert src.count("cleanupStaleRemoteTurnBeforeNewTurn()") >= 5
