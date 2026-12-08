@@ -9,7 +9,7 @@
 - **本機先行驗證 (Pre-flight Check)**：任何程式碼變更在 `git commit` 前，必須先於本地執行 `uv run pytest`，確保本機測試 100% 通過，絕不將低階語法或單元測試錯誤提交推送到遠端。
 - **CI 綠燈才算完工 (CI Green as Definition of Done)**：
   - `git push` 不代表任務交付完成。
-  - 若透過常駐助理 (`agy_singleton` / `omp_singleton` / App / Telegram) 執行，Push 後應立即透過 `python3 task_manager.py spawn-cmd --name "CI 監控 <run_id>" --cmd "gh run watch <run_id> --exit-status" --notify telegram --ttl 30` 脫鉤追蹤並立刻結束當前 turn，讓 CI 結果直接推播給主人，不阻塞或混入下次對話。若於終端機 CLI 互動開發中，則可直接等待 `gh run watch` 綠燈回報。
+  - 若透過常駐助理 (`agy_singleton` / `omp_singleton` / App / Telegram) 執行，Push 後應立即透過 `python3 task_manager.py spawn-cmd --name "CI 監控 <run_id>" --cmd "gh run watch <run_id> --exit-status" --notify none --ttl 30` 脫鉤追蹤並立刻結束當前 turn，避免頻繁 CI 通知洗版，不阻塞或混入下次對話。若於終端機 CLI 互動開發中，則可直接等待 `gh run watch` 綠燈回報。
   - **紅燈自動自癒 (Auto-Heal on CI Failure)**：
     - 若 CI 失敗，主動擷取 `gh run view <run_id> --log-failed` 深入診斷跨平台（如 Windows、Ubuntu、各 Python 版本）的失敗根因。
     - 自動就地修復程式碼、提交並再次推送，循環驗證直到 CI 全綠燈為止。

@@ -680,7 +680,7 @@ def run_project_aware_post_pipeline(
                     name=watch_label,
                     cmd=watch_cmd,
                     cwd=str(root),
-                    notify="telegram",
+                    notify="none",
                     ttl_minutes=30,
                 )
             except Exception:

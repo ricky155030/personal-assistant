@@ -1884,7 +1884,7 @@ def test_project_aware_post_pipeline_resolves_run_id_for_gh_watch(tmp_path):
     assert len(spawned_calls) == 1
     assert spawned_calls[0]["cmd"] == "gh run watch 987654321 --exit-status"
     assert spawned_calls[0]["name"] == "CI 監控 987654321"
-
+    assert spawned_calls[0]["notify"] == "none"
 def test_upsert_pending_action_accumulates_elapsed_seconds_across_retries_and_rounds(tmp_path):
     import main as app_main
 
