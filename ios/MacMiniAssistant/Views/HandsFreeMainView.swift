@@ -3420,7 +3420,7 @@ struct GeminiMessageRow: View {
     }
 
     private var isBackgroundReportExpanded: Bool {
-        isReportExpandedOverride ?? isBackgroundReportError
+        isReportExpandedOverride ?? (message.isProactiveReport || isBackgroundReportError)
     }
 
     private var backgroundReportTitle: String {
@@ -3439,6 +3439,9 @@ struct GeminiMessageRow: View {
         if text.contains("CI 監控") {
             return "CI 監控"
         }
+        if message.isProactiveReport {
+            return "任務完工彙報"
+        }
         let firstLine = text.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !firstLine.isEmpty {
             return firstLine.count > 18 ? String(firstLine.prefix(18)) + "…" : firstLine
@@ -3448,31 +3451,37 @@ struct GeminiMessageRow: View {
 
     private var reportBadgeIcon: String {
         if message.isMemoryDistill { return "brain.head.profile" }
+        if message.isProactiveReport { return "megaphone.fill" }
         return isBackgroundReportError ? "exclamationmark.triangle.fill" : "bell.badge.fill"
     }
 
     private var reportBadgeLabel: String {
         if message.isMemoryDistill { return "記憶沉澱" }
+        if message.isProactiveReport { return "主動彙報" }
         return "背景回報"
     }
 
     private var reportBadgeForeground: Color {
         if message.isMemoryDistill { return Color(red: 0.80, green: 0.64, blue: 1.0) }
+        if message.isProactiveReport { return Color(red: 0.42, green: 0.90, blue: 0.76) }
         return isBackgroundReportError ? Color(red: 1.0, green: 0.56, blue: 0.58) : Color(red: 0.48, green: 0.80, blue: 1.0)
     }
 
     private var reportBadgeBackground: Color {
         if message.isMemoryDistill { return Color.purple.opacity(0.22) }
+        if message.isProactiveReport { return Color.teal.opacity(0.22) }
         return isBackgroundReportError ? Color.red.opacity(0.22) : Color.blue.opacity(0.18)
     }
 
     private var reportBadgeStroke: Color {
         if message.isMemoryDistill { return Color.purple.opacity(0.46) }
+        if message.isProactiveReport { return Color.teal.opacity(0.46) }
         return isBackgroundReportError ? Color.red.opacity(0.45) : Color.blue.opacity(0.36)
     }
 
     private var reportCardFill: Color {
         if message.isMemoryDistill { return Color(red: 0.16, green: 0.11, blue: 0.25).opacity(0.88) }
+        if message.isProactiveReport { return Color(red: 0.08, green: 0.19, blue: 0.18).opacity(0.88) }
         return isBackgroundReportError
             ? Color(red: 0.30, green: 0.10, blue: 0.13).opacity(0.88)
             : Color(red: 0.09, green: 0.14, blue: 0.22).opacity(0.88)
@@ -3480,6 +3489,7 @@ struct GeminiMessageRow: View {
 
     private var reportCardStroke: Color {
         if message.isMemoryDistill { return Color.purple.opacity(0.38) }
+        if message.isProactiveReport { return Color.teal.opacity(0.38) }
         return isBackgroundReportError
             ? Color(red: 0.95, green: 0.42, blue: 0.46).opacity(0.45)
             : Color.blue.opacity(0.28)

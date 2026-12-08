@@ -1760,6 +1760,7 @@ def chat_history(
             "id": item_id,
             "turn_id": item_id,
             "timestamp": item.get("timestamp", ""),
+            "query": clean_q,
             "reply": reply_text,
             "is_unread": is_unread,
             "source": item.get("source") or _infer_history_source(raw_q, item.get("actions")),

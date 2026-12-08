@@ -247,7 +247,7 @@ public struct TurnMetadata: Codable, Equatable {
     public var task_name: String?
     public var task_status: String?
     public var exit_code: Int?
-
+    public var proactive_report: Bool?
     public var summaryText: String {
         var parts: [String] = []
         var modelAlreadyShowsThinking = false
@@ -336,8 +336,12 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
     public var isSystemNotice: Bool = false
     public var systemNoticeIcon: String? = nil
     public var isSystemNoticeLoading: Bool = false
+    public var isProactiveReport: Bool {
+        metadata?.proactive_report == true
+    }
+
     public var isBackgroundReport: Bool {
-        source == "background_report"
+        source == "background_report" && !isProactiveReport
     }
 
     public var isMemoryDistill: Bool {
@@ -345,7 +349,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
     }
 
     public var isReportCard: Bool {
-        isBackgroundReport || isMemoryDistill
+        isProactiveReport || isBackgroundReport || isMemoryDistill
     }
 
     public var widgetHtml: String? {

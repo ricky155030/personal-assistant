@@ -233,3 +233,54 @@ def test_log_interaction_and_api_history_expose_turn_id(tmp_path, monkeypatch):
     assert data["history"][0]["turn_id"] == 1
     assert data["history"][1]["id"] == 2
     assert data["history"][1]["turn_id"] == 2
+
+
+def test_api_history_exposes_cleaned_query_and_empty_for_proactive_reports(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import main as app_main
+    from config import settings
+    from memory_manager import MemoryManager
+
+    db_path = tmp_path / "api_query_field.db"
+    jsonl_path = tmp_path / "api_query_field.jsonl"
+    monkeypatch.setattr(settings, "HISTORY_LOG_PATH", jsonl_path)
+    monkeypatch.setattr(settings, "HISTORY_DB_PATH", db_path, raising=False)
+    monkeypatch.setattr(settings, "API_KEY", "test-secret-key")
+    mm = MemoryManager()
+    mm.log_interaction(
+        "[來源管道: iOS 隨身語音對話 App]\n\n幫我查一下今天的待辦事項",
+        "今天有兩項待辦事項。",
+        actions=["client: ios-voice"],
+    )
+    mm.log_interaction(
+        "",
+        "🎉 派工任務「修復歷史紀錄同步」已通過驗收。",
+        actions=["proactive_chat_report (herdr)"],
+        metadata={"proactive_report": True},
+    )
+    mm.log_interaction(
+        "[系統內部事件 · 背景作業執行完畢回報（來源：herdr）]\n【作業名稱】背景巡檢",
+        "背景巡檢完成，無異常。",
+        actions=["task_report (herdr)"],
+        metadata={"task_name": "背景巡檢", "task_status": "ok", "exit_code": 0},
+    )
+    mm.log_interaction(
+        "[系統排程] 每日記憶沉澱",
+        "已整理今日 3 筆重點。",
+        actions=["memory_distill"],
+    )
+
+    client = TestClient(app_main.app)
+    resp = client.get("/api/history?limit=10", headers={"X-Agent-Key": "test-secret-key"})
+    assert resp.status_code == 200
+    items = resp.json()["history"]
+    assert len(items) == 4
+    assert items[0]["query"] == "幫我查一下今天的待辦事項"
+    assert items[0]["reply"] == "今天有兩項待辦事項。"
+    assert items[1]["query"] == ""
+    assert items[1]["reply"] == "🎉 派工任務「修復歷史紀錄同步」已通過驗收。"
+    assert items[1]["metadata"] == {"proactive_report": True}
+    assert items[2]["query"] == ""
+    assert items[2]["source"] == "background_report"
+    assert items[3]["query"] == ""
+    assert items[3]["source"] == "memory_distill"

@@ -1357,7 +1357,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
             }
             if !rText.isEmpty {
                 let normR = normalizeForDedup(rText)
-                let oldAst = existingSnapshot.last(where: { $0.role == .assistant && normalizeForDedup($0.content) == normR })
+                let oldAst = (item.resolvedTurnId != nil ? existingSnapshot.last(where: { $0.role == .assistant && $0.serverTurnId == item.resolvedTurnId }) : nil)
+                    ?? existingSnapshot.last(where: { $0.role == .assistant && normalizeForDedup($0.content) == normR })
                 let serverQR = item.quick_replies ?? []
                 let resolvedQR = !serverQR.isEmpty ? serverQR : (oldAst?.quickReplies ?? [])
                 let aMsg = ChatMessage(
@@ -1533,14 +1534,16 @@ public final class VoiceSessionCoordinator: ObservableObject {
     }
 
     public func syncRemoteHistory(limit: Int = 40, waitForLock: Bool = false) async {
-        // 初次升級至伺服器為準架構（或補充背景回報來源標記）時，自動以 Mac mini 最新紀錄重建乾淨時間軸
+        // 初次升級至伺服器為準架構（或補充背景回報來源標記 / 補齊 query 欄位）時，自動以 Mac mini 最新紀錄重建乾淨時間軸
         if !UserDefaults.standard.bool(forKey: "macmini_timeline_v2_rebuilt") ||
            !UserDefaults.standard.bool(forKey: "macmini_timeline_v3_source_backfill") ||
-           !UserDefaults.standard.bool(forKey: "macmini_timeline_v4_memory_distill") {
+           !UserDefaults.standard.bool(forKey: "macmini_timeline_v4_memory_distill") ||
+           !UserDefaults.standard.bool(forKey: "macmini_timeline_v5_query_backfill") {
             await rebuildTimelineFromServer(limit: limit)
             UserDefaults.standard.set(true, forKey: "macmini_timeline_v2_rebuilt")
             UserDefaults.standard.set(true, forKey: "macmini_timeline_v3_source_backfill")
             UserDefaults.standard.set(true, forKey: "macmini_timeline_v4_memory_distill")
+            UserDefaults.standard.set(true, forKey: "macmini_timeline_v5_query_backfill")
             return
         }
 
@@ -1683,12 +1686,42 @@ public final class VoiceSessionCoordinator: ObservableObject {
             let normR = normalizeForDedup(rText)
             let normQ = normalizeForDedup(qText)
 
-            // 檢查此輪回覆是否已存在於目前時間軸（忽略 ** 等 Markdown 差異）
+            // 1) 優先依 serverTurnId 精確去重與屬性補齊（避免兩則不同 turn_id 的無提問主動彙報因內文相近被誤吞）
+            if let tid = item.resolvedTurnId,
+               let existingByIdIdx = messages.lastIndex(where: {
+                   $0.role == .assistant && $0.serverTurnId == tid
+               }) {
+                if messages[existingByIdIdx].metadata == nil, let meta = item.metadata {
+                    messages[existingByIdIdx].metadata = meta
+                    changed = true
+                }
+                if messages[existingByIdIdx].source == nil, let src = item.source {
+                    messages[existingByIdIdx].source = src
+                    changed = true
+                }
+                if !rText.isEmpty && (messages[existingByIdIdx].status == .streaming || messages[existingByIdIdx].status == .sending || messages[existingByIdIdx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    messages[existingByIdIdx].content = rText
+                    messages[existingByIdIdx].timestamp = parsedDate
+                    messages[existingByIdIdx].status = .completed
+                    changed = true
+                }
+                if !item.timestamp.isEmpty {
+                    lastSyncedHistoryTimestamp = item.timestamp
+                }
+                continue
+            }
+
+            // 2) 若本地氣泡尚未寫入 serverTurnId（例如剛從本機串流結束），依正規化回覆內容比對並回填 serverTurnId
             if !normR.isEmpty,
                let existingIdx = messages.lastIndex(where: {
-                   $0.role == .assistant && normalizeForDedup($0.content) == normR
+                   $0.role == .assistant &&
+                   ($0.serverTurnId == nil || item.resolvedTurnId == nil || $0.serverTurnId == item.resolvedTurnId) &&
+                   normalizeForDedup($0.content) == normR
                }) {
-                // 若本地訊息尚未補上後端 metadata 或 source，順便補齊
+                if messages[existingIdx].serverTurnId == nil, let tid = item.resolvedTurnId {
+                    messages[existingIdx].serverTurnId = tid
+                    changed = true
+                }
                 if messages[existingIdx].metadata == nil, let meta = item.metadata {
                     messages[existingIdx].metadata = meta
                     changed = true
@@ -1708,13 +1741,22 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 continue
             }
 
-            // 若近期已經有相同問題且緊接著也有助理回覆，同樣視為已存在於本地（若本地為佔位氣泡則直接補齊回覆）
+            // 3) 若近期已經有相同問題且緊接著也有同一輪（或尚未綁定 turnId）的助理回覆，同樣視為已存在於本地
             if !normQ.isEmpty,
                let qIdx = messages.suffix(20).lastIndex(where: {
                    $0.role == .user && normalizeForDedup($0.content) == normQ
                }),
                qIdx + 1 < messages.endIndex,
-               messages[qIdx + 1].role == .assistant {
+               messages[qIdx + 1].role == .assistant,
+               (messages[qIdx + 1].serverTurnId == nil || item.resolvedTurnId == nil || messages[qIdx + 1].serverTurnId == item.resolvedTurnId) {
+                if messages[qIdx].serverTurnId == nil, let tid = item.resolvedTurnId {
+                    messages[qIdx].serverTurnId = tid
+                    changed = true
+                }
+                if messages[qIdx + 1].serverTurnId == nil, let tid = item.resolvedTurnId {
+                    messages[qIdx + 1].serverTurnId = tid
+                    changed = true
+                }
                 if messages[qIdx + 1].status == .streaming || messages[qIdx + 1].status == .sending || messages[qIdx + 1].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     messages[qIdx + 1].content = rText
                     messages[qIdx + 1].timestamp = parsedDate
@@ -1728,7 +1770,6 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 }
                 continue
             }
-            // 僅追加真正來自其他裝置/頻道（或本地遺漏）的新對話輪次
             let itemIsUnread = (item.is_unread == true) && !rText.isEmpty
             var addedUserId: UUID? = nil
             if !qText.isEmpty {
