@@ -12,6 +12,7 @@ _WIDGET_HTML_TAG_RE = re.compile(r"<widget_html>\s*(.*?)\s*</widget_html>", re.I
 _WIDGET_HTML_FENCE_RE = re.compile(r"```widget-html\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
 _IMAGE_URLS_TAG_RE = re.compile(r"<image_urls>\s*(.*?)\s*</image_urls>", re.IGNORECASE | re.DOTALL)
 _IMAGE_URLS_FENCE_RE = re.compile(r"```image-urls\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_MD_IMAGE_OR_LINK_RE = re.compile(r"^!?\[[^\]]*\]\(\s*([^\s)]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)$")
 
 _OPEN_TAGS = ("<widget_html>", "```widget-html", "<image_urls>", "```image-urls")
 _CLOSE_TAGS = {
@@ -20,6 +21,22 @@ _CLOSE_TAGS = {
     "<image_urls>": "</image_urls>",
     "```image-urls": "```",
 }
+
+
+def _strip_url_wrappers(raw_item: str) -> str:
+    """剝除 Markdown 圖片/連結語法（含可選 title）或尖括號 `<url>` 包裝，提取內部目標網址。"""
+    item = raw_item.strip()
+    if not item:
+        return ""
+
+    md_match = _MD_IMAGE_OR_LINK_RE.match(item)
+    if md_match:
+        item = md_match.group(1).strip()
+
+    if item.startswith("<") and item.endswith(">") and len(item) > 2:
+        item = item[1:-1].strip()
+
+    return item
 
 
 def _parse_image_url_block(raw: str) -> List[str]:
@@ -46,7 +63,8 @@ def _parse_image_url_block(raw: str) -> List[str]:
 
     valid: List[str] = []
     seen = set()
-    for url in candidates:
+    for candidate in candidates:
+        url = _strip_url_wrappers(candidate)
         if url.startswith(("http://", "https://", "/static/", "/reports/")) and url not in seen:
             seen.add(url)
             valid.append(url)

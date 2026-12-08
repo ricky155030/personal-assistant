@@ -181,3 +181,51 @@ def test_stream_filter_strips_image_urls_in_chunks():
     out.append(f.flush())
     assert "".join(out) == "前面說明。後面結尾。"
 
+
+def test_extract_image_urls_strips_markdown_links_images_and_angle_brackets():
+    from widget_html_utils import extract_image_urls
+
+    raw = (
+        "以下是整理後的圖片：\n"
+        "<image_urls>\n"
+        "- [封面圖](https://example.com/cover.jpg)\n"
+        "* ![商品細節](https://example.com/detail.png \"產品細節\")\n"
+        "![單引號標題](/static/local.webp '本地預覽')\n"
+        "<https://example.com/angle.jpg>\n"
+        "<javascript:alert(1)>\n"
+        "[非法檔案](file:///etc/passwd)\n"
+        "[重複封面](https://example.com/cover.jpg)\n"
+        "</image_urls>"
+    )
+    cleaned, imgs = extract_image_urls(raw)
+    assert cleaned == "以下是整理後的圖片："
+    assert imgs == [
+        "https://example.com/cover.jpg",
+        "https://example.com/detail.png",
+        "/static/local.webp",
+        "https://example.com/angle.jpg",
+    ]
+
+
+def test_extract_image_urls_json_array_with_markdown_links_and_ignores_body_links():
+    from widget_html_utils import extract_image_urls
+
+    raw = (
+        "正文提及的 [文件連結](https://example.com/doc.pdf) 不應被抽取。\n"
+        "```image-urls\n"
+        "[\n"
+        "  \"[報告圖表](/reports/chart_1.png \\\"第一季\\\")\",\n"
+        "  \"![圖二](https://example.com/2.jpg)\",\n"
+        "  \"<https://example.com/3.jpg>\",\n"
+        "  \"javascript:void(0)\"\n"
+        "]\n"
+        "```"
+    )
+    cleaned, imgs = extract_image_urls(raw)
+    assert cleaned == "正文提及的 [文件連結](https://example.com/doc.pdf) 不應被抽取。"
+    assert imgs == [
+        "/reports/chart_1.png",
+        "https://example.com/2.jpg",
+        "https://example.com/3.jpg",
+    ]
+
