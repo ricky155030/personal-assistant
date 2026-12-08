@@ -15,9 +15,9 @@ import uuid
 from config import settings
 
 DEFAULT_BACKLOG_DB_PATH = settings.DATA_DIR / "backlog.db"
-VALID_STATUSES = {"pending", "refining", "ready", "dispatched", "completed", "archived"}
+VALID_STATUSES = {"pending", "refining", "ready", "completed", "archived"}
 ACTIVE_PENDING_STATUSES = ("pending", "refining", "ready")
-CLOSED_STATUSES = ("dispatched", "completed", "archived")
+CLOSED_STATUSES = ("completed", "archived")
 _LOCK = threading.Lock()
 
 DEFAULT_AUTO_DISPATCH_CONFIG: Dict[str, Any] = {
@@ -102,6 +102,7 @@ def _connect(db_path: Optional[Path | str] = None) -> sqlite3.Connection:
     """)
     _ensure_column(conn, "backlog_items", "pinned", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "backlog_items", "auto_retry_count", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute("UPDATE backlog_items SET status = 'ready' WHERE LOWER(TRIM(status)) = 'dispatched'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_backlog_status_updated ON backlog_items(status, updated_at DESC);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_backlog_ready_queue ON backlog_items(status, pinned DESC, updated_at ASC);")
     conn.execute("""
@@ -120,8 +121,7 @@ def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "title": row["title"],
         "project": row["project"],
         "context": row["context"],
-        "source_query": row["source_query"],
-        "status": row["status"],
+        "status": "ready" if str(row["status"] or "").strip().lower() == "dispatched" else row["status"],
         "dispatch_task_id": row["dispatch_task_id"],
         "pinned": bool(row["pinned"]) if "pinned" in keys else False,
         "auto_retry_count": int(row["auto_retry_count"] or 0) if "auto_retry_count" in keys else 0,
@@ -257,15 +257,18 @@ def update_backlog_item(
         updates.append("context = ?")
         params.append(_normalize_newlines(context))
         touch_updated_at = True
+    pending_status_reset = False
     if status is not None:
         clean_status = status.strip().lower()
+        if clean_status == "dispatched":
+            clean_status = "ready"
         if clean_status not in VALID_STATUSES:
             raise ValueError(f"invalid status: {status}")
         updates.append("status = ?")
         params.append(clean_status)
         touch_updated_at = True
         if clean_status == "ready" and auto_retry_count is None:
-            updates.append("auto_retry_count = 0")
+            pending_status_reset = True
     if dispatch_task_id is not None:
         updates.append("dispatch_task_id = ?")
         params.append(dispatch_task_id.strip())
@@ -283,6 +286,12 @@ def update_backlog_item(
             existing = conn.execute("SELECT * FROM backlog_items WHERE id = ?", (item_id,)).fetchone()
             if not existing:
                 return None
+            if pending_status_reset:
+                prev_status = str(existing["status"] or "").strip().lower()
+                if prev_status == "dispatched":
+                    prev_status = "ready"
+                if prev_status != "ready":
+                    updates.append("auto_retry_count = 0")
             if updates:
                 if touch_updated_at:
                     updates.append("updated_at = ?")
@@ -323,7 +332,7 @@ def mark_backlog_dispatched(
 ) -> Optional[Dict[str, Any]]:
     return update_backlog_item(
         item_id,
-        status="dispatched",
+        status="ready",
         dispatch_task_id=task_id,
         db_path=db_path,
     )
@@ -617,6 +626,7 @@ def record_auto_dispatch_success(
     updated = update_backlog_item(
         item_id,
         status="completed",
+        dispatch_task_id="",
         auto_retry_count=0,
         db_path=db_path,
     )
@@ -705,7 +715,7 @@ def is_duplicate_backlog_proposal(
     db_path: Optional[Path | str] = None,
     threshold: float = 0.62,
 ) -> Optional[Dict[str, Any]]:
-    """比對既有全狀態 Backlog（pending/refining/ready/dispatched/completed/archived），避免重複提案。"""
+    """比對既有全狀態 Backlog（pending/refining/ready/completed/archived），避免重複提案。"""
     clean_title = _normalize_newlines(title)
     if not clean_title:
         return None

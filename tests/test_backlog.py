@@ -39,10 +39,9 @@ def test_backlog_store_crud_and_dispatch(tmp_path: Path):
 
     dispatched = store.mark_backlog_dispatched(item1["id"], task_id="herdr-01", db_path=db_file)
     assert dispatched is not None
-    assert dispatched["status"] == "dispatched"
+    assert dispatched["status"] == "ready"
     assert dispatched["dispatch_task_id"] == "herdr-01"
-    assert store.count_pending_backlog(db_path=db_file) == 1
-
+    assert store.count_pending_backlog(db_path=db_file) == 2
     prompt = store.build_dispatch_prompt(dispatched)
     assert "@market-ticker" in prompt
     assert "重構行情快取鎖機制" in prompt
@@ -109,10 +108,14 @@ def test_backlog_rest_api_endpoints_and_quota(tmp_path: Path):
         res_dispatch = client.post(f"/api/backlog/{item_id}/dispatch", headers=headers)
         assert res_dispatch.status_code == 200
         disp_data = res_dispatch.json()
-        assert disp_data["item"]["status"] == "dispatched"
-        assert disp_data["pending_count"] == 0
+        assert disp_data["item"]["status"] == "ready"
+        assert disp_data["pending_count"] == 1
         assert "@personal-assistant" in disp_data["dispatch_prompt"]
 
+        # 派工期間仍留存於 ready 可重派，並可再次觸發派工
+        res_redispatch = client.post(f"/api/backlog/{item_id}/dispatch", headers=headers)
+        assert res_redispatch.status_code == 200
+        assert res_redispatch.json()["item"]["status"] == "ready"
         res_del = client.delete(f"/api/backlog/{item_id}", headers=headers)
         assert res_del.status_code == 200
         assert res_del.json()["items"] == []
@@ -197,10 +200,18 @@ def test_backlog_tri_state_lifecycle_and_counts(tmp_path: Path):
     assert "## 目標" in prompt
     assert "完成規格收斂與驗收條件" in prompt
 
-    # 派工後自活躍計數扣除
-    store.mark_backlog_dispatched(it_ready["id"], task_id="herdr-tri", db_path=db_file)
-    assert store.count_pending_backlog(db_path=db_file) == 2
+    # 派工後維持 ready 狀態且仍計入活躍計數，僅完工後才轉為 completed 並扣除
+    dispatched_tri = store.mark_backlog_dispatched(it_ready["id"], task_id="herdr-tri", db_path=db_file)
+    assert dispatched_tri is not None
+    assert dispatched_tri["status"] == "ready"
+    assert dispatched_tri["dispatch_task_id"] == "herdr-tri"
+    assert store.count_pending_backlog(db_path=db_file) == 3
 
+    completed_tri = store.record_auto_dispatch_success(it_ready["id"], db_path=db_file)
+    assert completed_tri is not None
+    assert completed_tri["status"] == "completed"
+    assert completed_tri["dispatch_task_id"] == ""
+    assert store.count_pending_backlog(db_path=db_file) == 2
     # CLI update --status 支援
     script = Path(__file__).resolve().parent.parent / "scripts" / "backlog_cli.py"
     subprocess.check_call([
@@ -246,13 +257,15 @@ def test_backlog_inbox_and_closed_filters(tmp_path: Path):
     it_pending = store.add_backlog_item(title="待整理項目", project="general", db_path=db_file)
     it_refining = store.add_backlog_item(title="討論中項目", project="general", db_path=db_file)
     it_ready = store.add_backlog_item(title="可派工項目", project="general", db_path=db_file)
-    it_dispatched = store.add_backlog_item(title="已派工項目", project="general", db_path=db_file)
+    it_legacy_dispatched = store.add_backlog_item(title="舊版已派工相容項目", project="general", db_path=db_file)
     it_completed = store.add_backlog_item(title="已完成項目", project="general", db_path=db_file)
     it_archived = store.add_backlog_item(title="已封存項目", project="general", db_path=db_file)
 
     store.update_backlog_item(it_refining["id"], status="refining", db_path=db_file)
     store.update_backlog_item(it_ready["id"], status="ready", db_path=db_file)
-    store.mark_backlog_dispatched(it_dispatched["id"], task_id="herdr-closed-1", db_path=db_file)
+    # 傳入舊狀態 dispatched 應自動相容轉為 ready
+    compat_item = store.update_backlog_item(it_legacy_dispatched["id"], status="dispatched", db_path=db_file)
+    assert compat_item is not None and compat_item["status"] == "ready"
     store.update_backlog_item(it_completed["id"], status="completed", db_path=db_file)
     store.archive_backlog_item(it_archived["id"], db_path=db_file)
 
@@ -261,18 +274,16 @@ def test_backlog_inbox_and_closed_filters(tmp_path: Path):
 
     closed_items = store.list_backlog_items(status="closed", db_path=db_file)
     assert {it["id"] for it in closed_items} == {
-        it_dispatched["id"],
         it_completed["id"],
         it_archived["id"],
     }
-
     active_items = store.list_backlog_items(status="pending", db_path=db_file)
     assert {it["id"] for it in active_items} == {
         it_pending["id"],
         it_refining["id"],
         it_ready["id"],
+        it_legacy_dispatched["id"],
     }
-
 
 def test_backlog_stage_counts_and_api_limit_independence(tmp_path: Path):
     db_file = tmp_path / "stage_counts.db"
@@ -345,9 +356,9 @@ def test_backlog_stage_counts_and_api_limit_independence(tmp_path: Path):
 
         res_disp = client.post(f"/api/backlog/{y1['id']}/dispatch", headers=headers)
         assert res_disp.status_code == 200
-        assert res_disp.json()["counts"]["ready"] == 0
-        assert res_disp.json()["counts"]["closed"] == 2
-
+        assert res_disp.json()["item"]["status"] == "ready"
+        assert res_disp.json()["counts"]["ready"] == 1
+        assert res_disp.json()["counts"]["closed"] == 1
         res_del = client.delete(f"/api/backlog/{p3_id}", headers=headers)
         assert res_del.status_code == 200
         assert res_del.json()["counts"]["inbox"] == 1
@@ -449,6 +460,16 @@ def test_backlog_auto_dispatch_config_pin_and_circuit_breaker(tmp_path: Path):
     assert "waiting_idle" in res_wait_idle["reason"]
     res_both_ok_2 = store.evaluate_auto_dispatch_timing(cfg_chat_late, now=base_t + timedelta(minutes=81))
     assert res_both_ok_2["ready"] is True
+    # 驗證在 ready 狀態下重複派工（mark_backlog_dispatched）不會重置既有 auto_retry_count 失敗熔斷計數
+    r_keep = store.add_backlog_item(title="重派保留失敗次數", project="personal-assistant", db_path=db_file)
+    store.update_backlog_item(r_keep["id"], status="ready", db_path=db_file)
+    store.record_auto_dispatch_failure(r_keep["id"], max_failures=3, db_path=db_file)
+    store.record_auto_dispatch_failure(r_keep["id"], max_failures=3, db_path=db_file)
+    assert store.get_backlog_item(r_keep["id"], db_path=db_file)["auto_retry_count"] == 2
+    redispatched = store.mark_backlog_dispatched(r_keep["id"], task_id="worker-retry-keep", db_path=db_file)
+    assert redispatched is not None
+    assert redispatched["status"] == "ready"
+    assert redispatched["auto_retry_count"] == 2
 
 def test_auto_backlog_dispatcher_cycle_and_api(tmp_path: Path):
     from scripts import auto_backlog_dispatcher as disp

@@ -23,6 +23,7 @@ struct BacklogDrawerView: View {
     @State private var isAutoExpanded: Bool = false
     @State private var isUpdatingAutoConfig: Bool = false
     @State private var pinningId: String? = nil
+    @State private var confirmRedispatchItem: BacklogItem? = nil
     @State private var sortMode: BacklogSortMode = .updatedAt
 
     enum BacklogSortMode: String, CaseIterable, Identifiable {
@@ -247,6 +248,26 @@ struct BacklogDrawerView: View {
             }
             .sheet(item: $readingSpecItem) { specItem in
                 BacklogSpecReaderSheet(item: specItem)
+            .confirmationDialog(
+                "確定要重新派工嗎？",
+                isPresented: Binding(
+                    get: { confirmRedispatchItem != nil },
+                    set: { if !$0 { confirmRedispatchItem = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = confirmRedispatchItem {
+                    Button("重新派工", role: .destructive) {
+                        confirmRedispatchItem = nil
+                        Task { await handleDispatch(target) }
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    confirmRedispatchItem = nil
+                }
+            } message: {
+                Text("此提案已有執行中的派工紀錄，重新派工將會開啟新的背景任務視窗。")
+            }
             }
             .task {
                 await reload()
@@ -261,6 +282,7 @@ struct BacklogDrawerView: View {
         let isDeleting = deletingId == item.id
         let isPinning = pinningId == item.id
         let isReady = item.status == "ready"
+        let isRunningDispatched = isReady && !item.dispatchTaskId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isPreDispatch = item.status == "pending" || item.status == "refining"
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 8) {
@@ -274,6 +296,15 @@ struct BacklogDrawerView: View {
                         .clipShape(Capsule())
 
                     statusBadge(for: item.status)
+                    if isRunningDispatched {
+                        Text("執行中")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16))
+                            .clipShape(Capsule())
+                    }
 
                     if item.pinned {
                         HStack(spacing: 3) {
@@ -379,20 +410,24 @@ struct BacklogDrawerView: View {
                     .buttonStyle(.plain)
                     .disabled(isDispatching || isDeleting)
 
-                    // 嚴格派工防護：唯有 ready 狀態才於操作列顯示醒目的橘色「一鍵派工」主按鈕
+                    // 唯有 ready 狀態才於操作列顯示橘色派工主按鈕；若已有執行中派工紀錄則顯示「重新派工」並跳出二次確認
                     if isReady {
                         Button {
-                            Task { await handleDispatch(item) }
+                            if isRunningDispatched {
+                                confirmRedispatchItem = item
+                            } else {
+                                Task { await handleDispatch(item) }
+                            }
                         } label: {
                             HStack(spacing: 4) {
                                 if isDispatching {
                                     ProgressView()
                                         .scaleEffect(0.7)
                                 } else {
-                                    Image(systemName: "paperplane.fill")
+                                    Image(systemName: isRunningDispatched ? "arrow.clockwise" : "paperplane.fill")
                                         .font(.system(size: 11, weight: .semibold))
                                 }
-                                Text(isDispatching ? "派工中..." : "一鍵派工")
+                                Text(isDispatching ? "派工中..." : (isRunningDispatched ? "重新派工" : "一鍵派工"))
                                     .font(.system(size: 12, weight: .semibold))
                             }
                             .foregroundColor(.white)
@@ -403,9 +438,7 @@ struct BacklogDrawerView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isDispatching || isDeleting)
-                    }
-                    // 僅 dispatched（已派工）狀態保留手動「完成」按鈕；pending / refining / ready 禁止顯示
-                    if item.status == "dispatched" {
+
                         Button {
                             Task { await handleStatusChange(item, newStatus: "completed") }
                         } label: {
@@ -420,7 +453,6 @@ struct BacklogDrawerView: View {
                         .buttonStyle(.plain)
                         .disabled(isDispatching || isDeleting)
                     }
-                    // 直接刪除按鈕
                     Button {
                         Task { await handleDelete(item) }
                     } label: {
@@ -480,11 +512,14 @@ struct BacklogDrawerView: View {
                 }
 
                 Button {
-                    Task { await handleDispatch(item) }
+                    if isRunningDispatched {
+                        confirmRedispatchItem = item
+                    } else {
+                        Task { await handleDispatch(item) }
+                    }
                 } label: {
-                    Label("一鍵派工", systemImage: "paperplane.fill")
+                    Label(isRunningDispatched ? "重新派工" : "一鍵派工", systemImage: isRunningDispatched ? "arrow.clockwise" : "paperplane.fill")
                 }
-            } else if item.pinned {
                 Button {
                     Task { await handleTogglePin(item) }
                 } label: {
@@ -508,7 +543,6 @@ struct BacklogDrawerView: View {
             case "pending": return ("待整理", .blue)
             case "refining": return ("討論中", .cyan)
             case "ready": return ("可派工", .green)
-            case "dispatched": return ("已派工", .orange)
             case "completed": return ("已完成", .green)
             case "archived": return ("已封存", .gray)
             default: return ("待整理", .blue)

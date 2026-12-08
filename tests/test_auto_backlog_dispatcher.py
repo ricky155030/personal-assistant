@@ -465,3 +465,48 @@ def test_run_nightly_draft_cycle_passes_item_title_and_plain_labels_across_track
     for call in spawn_calls:
         assert "track_" not in call["task_title"]
         assert "track_" not in call["name"]
+
+
+def test_auto_dispatch_keeps_ready_while_running_and_completes_on_success(tmp_path: Path):
+    db_file = tmp_path / "dispatch_lifecycle.db"
+    item = store.add_backlog_item(
+        title="驗證派工期間維持 ready 完工直轉 completed",
+        project="personal-assistant",
+        context=VALID_FOUR_SECTION_SPEC,
+        db_path=db_file,
+    )
+    store.update_backlog_item(item["id"], status="ready", db_path=db_file)
+    store.update_auto_dispatch_config({"enabled": True, "min_5h_pct": 50.0, "min_7d_pct": 50.0}, db_path=db_file)
+
+    with patch.object(disp.settings, "DATA_DIR", tmp_path):
+        res_trig = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            quota_service=FakeQuota(90.0, 90.0),
+            dispatcher_fn=lambda it, cwd: {"success": True, "agent": "worker-ready-check"},
+            live_agents=[],
+        )
+        assert res_trig["triggered"] is True
+        during = store.get_backlog_item(item["id"], db_path=db_file)
+        assert during is not None
+        assert during["status"] == "ready"
+        assert during["dispatch_task_id"] == "worker-ready-check"
+        assert store.count_backlog_by_stage(db_path=db_file)["ready"] == 1
+        assert store.count_backlog_by_stage(db_path=db_file)["closed"] == 0
+
+        (tmp_path / "herdr_history.json").write_text(
+            json.dumps([{"agent": "worker-ready-check", "status": "archived", "question": "✅ 驗收通過"}], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        res_done = disp.run_auto_dispatch_cycle(
+            db_path=db_file,
+            quota_service=FakeQuota(90.0, 90.0),
+            dispatcher_fn=lambda it, cwd: {"success": True, "agent": "unused"},
+            live_agents=[],
+        )
+        assert res_done["reconciled"]["state"] == "completed"
+        after = store.get_backlog_item(item["id"], db_path=db_file)
+        assert after is not None
+        assert after["status"] == "completed"
+        assert after["dispatch_task_id"] == ""
+        assert store.count_backlog_by_stage(db_path=db_file)["ready"] == 0
+        assert store.count_backlog_by_stage(db_path=db_file)["closed"] == 1

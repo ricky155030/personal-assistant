@@ -347,6 +347,115 @@ def _archive_herdr_action(item: dict) -> dict:
     return archived
 
 
+
+def _find_herdr_action_by_id(action_ref: str) -> Optional[dict]:
+    """依完整 act_<ts>_<6hex> 或末 6 碼短碼查詢派工項目（先查進行中清單，再查歷史歸檔）。"""
+    ref = (action_ref or "").strip().lstrip("#")
+    if not ref:
+        return None
+    ref_lower = ref.lower()
+    with _PENDING_ACTIONS_LOCK:
+        active_items = _load_pending_actions()
+        history_items = _load_herdr_history()
+
+    all_items = list(active_items) + list(history_items)
+    for item in all_items:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip()
+        if item_id and item_id.lower() == ref_lower:
+            out = dict(item)
+            if int(out.get("elapsed_seconds") or 0) <= 0:
+                out["elapsed_seconds"] = _resolve_elapsed_seconds(out)
+            return out
+
+    if len(ref_lower) >= 6:
+        for item in all_items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if item_id and item_id.lower().endswith(ref_lower):
+                out = dict(item)
+                if int(out.get("elapsed_seconds") or 0) <= 0:
+                    out["elapsed_seconds"] = _resolve_elapsed_seconds(out)
+                return out
+    return None
+
+
+def _format_herdr_action_context(item: dict) -> str:
+    """將單筆派工任務格式化為供主大腦討論的結構化背景脈絡。"""
+    action_id = str(item.get("id") or "").strip()
+    status = str(item.get("status") or "waiting_decision").strip()
+    agent = str(item.get("agent") or "").strip()
+    workspace = str(item.get("title") or "").strip()
+    task_title = str(item.get("task_title") or "").strip() or _summarize_task_title(str(item.get("task_prompt") or "")) or workspace
+    task_summary = str(item.get("task_summary") or "").strip()
+    task_prompt = str(item.get("task_prompt") or "").strip()
+    summary = str(item.get("summary") or "").strip()
+    question = str(item.get("question") or "").strip()
+    live_preview = str(item.get("live_preview") or "").strip()
+    terminal_tail = str(item.get("terminal_tail") or "").strip()
+    reject_reason = str(item.get("reject_reason") or "").strip()
+    cwd = str(item.get("cwd") or "").strip()
+
+    lines = [
+        f"- 任務 ID：{action_id}",
+        f"- 任務標題：{task_title}",
+        f"- 目前狀態：{status}（維持原狀態，僅供討論決策）",
+    ]
+    if agent:
+        lines.append(f"- 執行代理：@{agent}")
+    if workspace:
+        lines.append(f"- 專案／視窗：{workspace}")
+    if cwd:
+        lines.append(f"- 工作目錄：{cwd}")
+    if task_summary:
+        lines.append(f"- 需求摘要：{task_summary}")
+    elif task_prompt:
+        lines.append(f"- 原始派工需求：{task_prompt[:1200]}")
+    if reject_reason:
+        lines.append(f"- 最近品管打回原因：{reject_reason}")
+    if summary:
+        lines.append(f"- 執行結果／結案摘要：{summary[:1500]}")
+    if question and question != summary:
+        lines.append(f"- 待決策問題／目前動態：{question[:1000]}")
+    if live_preview and live_preview not in (question, summary):
+        lines.append(f"- 即時進度預覽：{live_preview[:600]}")
+    if terminal_tail:
+        lines.append(f"- 最近終端機輸出：\n```\n{terminal_tail[-1200:]}\n```")
+    return "\n".join(lines)
+
+
+def _inject_herdr_action_citations(user_query: str) -> str:
+    """偵測訊息中的 [引用派工 #<id>] 或 act_<ts>_<6hex>，自動補齊完整派工脈絡給主大腦（不改變原卡片狀態）。"""
+    text = user_query or ""
+    if "【系統自動補齊派工任務完整脈絡】" in text:
+        return text
+    refs: List[str] = []
+    for m in re.finditer(r"\[引用派工\s*#([A-Za-z0-9_-]+)\]", text):
+        refs.append(m.group(1))
+    for m in re.finditer(r"\b(act_\d+_[0-9a-fA-F]{6})\b", text):
+        refs.append(m.group(1))
+    if not refs:
+        return text
+
+    seen_ids: set[str] = set()
+    blocks: List[str] = []
+    for ref in refs:
+        item = _find_herdr_action_by_id(ref)
+        if not item:
+            continue
+        item_id = str(item.get("id") or "").strip()
+        if not item_id or item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+        blocks.append(_format_herdr_action_context(item))
+
+    if not blocks:
+        return text
+    joined = "\n\n---\n\n".join(blocks)
+    return f"{text}\n\n【系統自動補齊派工任務完整脈絡】\n{joined}"
+
 def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
     """回傳 (需主人注意的決策/完工待檢閱數, 執行中工人數)"""
     attention = 0
@@ -841,7 +950,7 @@ def delete_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_tok
 
 @app.post("/api/backlog/{item_id}/dispatch")
 def dispatch_backlog_item_api(item_id: str, _authorized: bool = Depends(verify_token)):
-    """將提案標記為已派工並組裝完整派工脈絡提示詞"""
+    """記錄派工並組裝完整派工脈絡提示詞（提案維持 ready 可重派狀態直到完工）"""
     from backlog_store import build_dispatch_prompt, count_backlog_by_stage, count_pending_backlog, mark_backlog_dispatched
     updated = mark_backlog_dispatched(item_id)
     if not updated:
@@ -909,6 +1018,7 @@ def chat(
                 latency_seconds=0.0
             )
         
+    user_query = _inject_herdr_action_citations(user_query)
     client_source = payload.client or "apple-watch"
     if not str(client_source).lower().startswith(("system", "internal", "scheduler", "cron", "auto-")):
         try:
@@ -1327,6 +1437,8 @@ async def voice_chat_stream(
     if file_contexts:
         user_query = f"{user_query}\n\n" + "\n\n".join(file_contexts)
 
+    if user_query:
+        user_query = _inject_herdr_action_citations(user_query)
     existing_reports = {f.name: f.stat().st_mtime for f in settings.REPORTS_DIR.glob("*.html")}
 
     def stream_worker():
@@ -2955,6 +3067,18 @@ def list_pending_actions(_authorized: bool = Depends(verify_token)):
         "history": history,
     }
 
+
+
+@app.get("/api/actions/pending/{action_id}")
+def get_pending_action_detail(action_id: str, _authorized: bool = Depends(verify_token)):
+    """依完整 act_<ts>_<6hex> 或末 6 碼短碼查詢單筆 Herdr 派工任務詳情。"""
+    item = _find_herdr_action_by_id(action_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="找不到該派工任務")
+    return {
+        "status": "ok",
+        "action": item,
+    }
 
 @app.post("/api/actions/pending")
 def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = Depends(verify_token)):
