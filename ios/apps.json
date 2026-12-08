@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.28",
+          "buildVersion": "302",
+          "date": "2026-12-08T12:28:09Z",
+          "localizedDescription": "修復背景完成通知回前景卡進行中氣泡的同步競態 Bug，並包含近期任務面板與 Backlog 抽屜介面優化",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.28/MacMiniAssistant.ipa",
+          "size": 6472182,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.27",
-          "buildVersion": "293",
-          "date": "2026-12-08T05:39:15Z",
-          "localizedDescription": "根治派工偽警報（工作樹自動暫存版號設定檔合流、規格驗收解耦發布）並將重修達上限失敗改標記為「待處理」",
+          "buildVersion": "301",
+          "date": "2026-12-08T10:32:01Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.27/MacMiniAssistant.ipa",
-          "size": 6398973,
+          "size": 6472184,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "統一背景任務架構與 JSONL 結構化日誌檢視",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.19/MacMiniAssistant.ipa",
           "size": 6265713,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.18",
-          "buildVersion": "272",
-          "date": "2026-12-07T08:46:07Z",
-          "localizedDescription": "督工中心顯示派工任務所有輪次累計總耗時與歷史總耗時",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.18/MacMiniAssistant.ipa",
-          "size": 6053602,
           "minOSVersion": "17.0"
         }
       ]
