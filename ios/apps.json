@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.27",
+          "buildVersion": "293",
+          "date": "2026-12-08T05:39:15Z",
+          "localizedDescription": "根治派工偽警報（工作樹自動暫存版號設定檔合流、規格驗收解耦發布）並將重修達上限失敗改標記為「待處理」",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.27/MacMiniAssistant.ipa",
+          "size": 6398973,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.26",
-          "buildVersion": "291",
-          "date": "2026-12-08T03:37:56Z",
-          "localizedDescription": "優化 Herdr 派工督工卡片操作列（新增任務 ID 膠囊、帶入主對話討論與底部中止按鈕），並升級 Backlog 支援建立/修改雙時間排序及移除已派工狀態",
+          "buildVersion": "292",
+          "date": "2026-12-08T05:29:22Z",
+          "localizedDescription": "verify herdr false alarm fix",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.26/MacMiniAssistant.ipa",
-          "size": 6399582,
+          "size": 6398973,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "督工中心顯示派工任務所有輪次累計總耗時與歷史總耗時",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.18/MacMiniAssistant.ipa",
           "size": 6053602,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.17",
-          "buildVersion": "271",
-          "date": "2026-12-07T08:44:34Z",
-          "localizedDescription": "verify cumulative elapsed time",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.17/MacMiniAssistant.ipa",
-          "size": 6053600,
           "minOSVersion": "17.0"
         }
       ]
