@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.22",
+          "buildVersion": "283",
+          "date": "2026-12-08T00:06:04Z",
+          "localizedDescription": "修復 /api/history 缺少 query 欄位與 iOS 時間軸無提問主動彙報氣泡保留及卡片展開顯示",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.22/MacMiniAssistant.ipa",
+          "size": 6298960,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.21",
           "buildVersion": "280",
           "date": "2026-12-07T23:46:15Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.13/MacMiniAssistant.ipa",
           "size": 6045870,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.12",
-          "buildVersion": "260",
-          "date": "2026-12-06T05:21:18Z",
-          "localizedDescription": "修正背景回報標籤換行並統一以對話編號精準引用",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.12/MacMiniAssistant.ipa",
-          "size": 6048508,
           "minOSVersion": "17.0"
         }
       ]
