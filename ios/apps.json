@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
-          "version": "1.13.31",
-          "buildVersion": "308",
-          "date": "2026-12-09T09:41:59Z",
-          "localizedDescription": "升級 Markdown 圖片與連結渲染：前後端畸形巢狀連結自動修復與正文圖片統一收斂至底部圖庫",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.31/MacMiniAssistant.ipa",
+          "version": "1.13.32",
+          "buildVersion": "311",
+          "date": "2026-12-09T16:46:18Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.32/MacMiniAssistant.ipa",
           "size": 6517996,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "1.13.31",
+          "buildVersion": "310",
+          "date": "2026-12-09T16:46:12Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.31/MacMiniAssistant.ipa",
+          "size": 6517997,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "修復使用者附加圖片點擊全螢幕預覽黑屏且無法關閉的問題",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.23/MacMiniAssistant.ipa",
           "size": 6299229,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.22",
-          "buildVersion": "283",
-          "date": "2026-12-08T00:06:04Z",
-          "localizedDescription": "修復 /api/history 缺少 query 欄位與 iOS 時間軸無提問主動彙報氣泡保留及卡片展開顯示",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.22/MacMiniAssistant.ipa",
-          "size": 6298960,
           "minOSVersion": "17.0"
         }
       ]
