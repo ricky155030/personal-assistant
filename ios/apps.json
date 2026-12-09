@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.29",
+          "buildVersion": "304",
+          "date": "2026-12-09T00:23:31Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.29/MacMiniAssistant.ipa",
+          "size": 5448327,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.28",
-          "buildVersion": "302",
-          "date": "2026-12-08T12:28:09Z",
-          "localizedDescription": "修復背景完成通知回前景卡進行中氣泡的同步競態 Bug，並包含近期任務面板與 Backlog 抽屜介面優化",
+          "buildVersion": "303",
+          "date": "2026-12-09T00:23:00Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.28/MacMiniAssistant.ipa",
-          "size": 6472182,
+          "size": 5448325,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "verify sync reconciliation build",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.20/MacMiniAssistant.ipa",
           "size": 6288321,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.19",
-          "buildVersion": "276",
-          "date": "2026-12-07T22:34:18Z",
-          "localizedDescription": "統一背景任務架構與 JSONL 結構化日誌檢視",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.19/MacMiniAssistant.ipa",
-          "size": 6265713,
           "minOSVersion": "17.0"
         }
       ]
