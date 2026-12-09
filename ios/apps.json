@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.31",
+          "buildVersion": "308",
+          "date": "2026-12-09T09:41:59Z",
+          "localizedDescription": "升級 Markdown 圖片與連結渲染：前後端畸形巢狀連結自動修復與正文圖片統一收斂至底部圖庫",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.31/MacMiniAssistant.ipa",
+          "size": 6517996,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.30",
           "buildVersion": "305",
           "date": "2026-12-09T05:45:28Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "修復 /api/history 缺少 query 欄位與 iOS 時間軸無提問主動彙報氣泡保留及卡片展開顯示",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.22/MacMiniAssistant.ipa",
           "size": 6298960,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.21",
-          "buildVersion": "280",
-          "date": "2026-12-07T23:46:15Z",
-          "localizedDescription": "修復背景完成通知後回前景仍卡進行中氣泡的同步競態，並於新回合前清理舊遠端追蹤",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.21/MacMiniAssistant.ipa",
-          "size": 6288322,
           "minOSVersion": "17.0"
         }
       ]
