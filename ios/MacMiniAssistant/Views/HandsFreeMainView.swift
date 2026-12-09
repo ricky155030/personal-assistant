@@ -3974,14 +3974,17 @@ struct GeminiMessageRow: View {
                     }
                 }
 
+                let bodyExtracted = MarkdownMessageView.extractBodyImages(from: message.content)
+                let cleanedBodyContent = bodyExtracted.cleanedText
+
                 // 助理回覆正文（背景回報預設摺疊，異常時預設展開；超過 20 行預設摺疊並提供一鍵展開）
                 if !message.isReportCard || isBackgroundReportExpanded {
-                    if !message.content.isEmpty {
-                        let contentLines = message.content.components(separatedBy: .newlines)
+                    if !cleanedBodyContent.isEmpty {
+                        let contentLines = cleanedBodyContent.components(separatedBy: .newlines)
                         let isCollapsibleLongText = message.status != .streaming && contentLines.count > 20
                         let displayContent = (isCollapsibleLongText && !isLongContentExpanded)
                             ? contentLines.prefix(20).joined(separator: "\n")
-                            : message.content
+                            : cleanedBodyContent
 
                         MarkdownMessageView(content: displayContent)
                             .textSelection(.enabled)
@@ -4047,8 +4050,18 @@ struct GeminiMessageRow: View {
                     }
                 }
 
-                // 助理附帶圖片（支援單張與多張橫向滑動，點擊全螢幕左右滑動瀏覽）
-                let assistantUrls = message.assistantImageUrls
+                // 助理附帶圖片（合併 metadata image_urls 與正文抽離圖片並去重，支援單張與多張橫向滑動，點擊全螢幕左右滑動瀏覽）
+                let assistantUrls: [URL] = {
+                    var urls = message.assistantImageUrls
+                    var seen = Set(urls.map(\.absoluteString))
+                    for raw in bodyExtracted.imageURLStrings {
+                        if let resolved = ChatMessage.resolveImageURL(raw), !seen.contains(resolved.absoluteString) {
+                            seen.insert(resolved.absoluteString)
+                            urls.append(resolved)
+                        }
+                    }
+                    return urls
+                }()
                 if assistantUrls.count == 1, let singleUrl = assistantUrls.first {
                     AsyncImage(url: singleUrl) { phase in
                         switch phase {

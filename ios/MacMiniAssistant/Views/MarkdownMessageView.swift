@@ -103,20 +103,22 @@ struct MarkdownMessageView: View {
     }
 
     private func inlineMarkdownText(_ raw: String) -> Text {
+        let prepared = Self.linkifyBareURLs(Self.sanitizeMarkdownLinks(raw))
         if let attr = try? AttributedString(
-            markdown: raw,
+            markdown: prepared,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
             return Text(attr)
         }
-        return Text(raw)
+        return Text(prepared)
     }
 
     // MARK: - Block Parser
     private func parseBlocks(_ source: String) -> [Block] {
-        let normalized = source
+        let sanitizedSource = Self.sanitizeMarkdownLinks(source)
+        let normalized = sanitizedSource
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
@@ -428,15 +430,16 @@ private struct MarkdownTableView: View {
     }
 
     private func cellText(_ raw: String) -> Text {
+        let prepared = MarkdownMessageView.linkifyBareURLs(MarkdownMessageView.sanitizeMarkdownLinks(raw))
         if let attr = try? AttributedString(
-            markdown: raw,
+            markdown: prepared,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
             return Text(attr)
         }
-        return Text(raw)
+        return Text(prepared)
     }
 
     private func tableAsMarkdown() -> String {
@@ -566,5 +569,429 @@ private struct MarkdownTableView: View {
                 )
         )
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+// MARK: - 連結淨化、裸網址超連結與正文圖片抽離工具（避開程式碼區塊與行內代碼）
+extension MarkdownMessageView {
+    private static let validURLPrefixes = ["http://", "https://", "/static/", "/reports/"]
+    private static let codeSegmentRegex = try? NSRegularExpression(
+        pattern: "(```[\\s\\S]*?(?:```|$)|`[^`\\n]+`)",
+        options: []
+    )
+    private static let innerMdLinkRegex = try? NSRegularExpression(
+        pattern: "\\[[^\\]]*\\]\\(\\s*<?((?:https?://|/static/|/reports/)[^\\s>)]+)>?(?:\\s+(?:\"[^\"]*\"|'[^']*'))?\\s*\\)",
+        options: []
+    )
+    private static let brokenJoinURLRegex = try? NSRegularExpression(
+        pattern: "\\]\\(\\s*<?((?:https?://|/static/|/reports/)[^\\s>)]+)>?(?:\\s+(?:\"[^\"]*\"|'[^']*'))?\\s*\\)\\s*$",
+        options: []
+    )
+    private static let imageExtRegex = try? NSRegularExpression(
+        pattern: "\\.(?:jpe?g|png|webp|gif)(?:[?#][^\\s)]*)?$",
+        options: [.caseInsensitive]
+    )
+    private static let bareImageURLRegex = try? NSRegularExpression(
+        pattern: "(?<![(\\w\"'=])<?((?:https?://[^\\s<>()\\[\\]\"']+|(?:/static/|/reports/)[^\\s<>()\\[\\]\"']+?)\\.(?:jpe?g|png|webp|gif)(?:[?#][^\\s<>()\\[\\]\"']*)?)>?",
+        options: [.caseInsensitive]
+    )
+    private static let bareHTTPURLRegex = try? NSRegularExpression(
+        pattern: "https?://[^\\s<>\\[\\]\"']+",
+        options: [.caseInsensitive]
+    )
+
+    private static func isValidURL(_ url: String) -> Bool {
+        validURLPrefixes.contains { url.hasPrefix($0) }
+    }
+
+    private static func isImageURL(_ url: String) -> Bool {
+        guard isValidURL(url), let regex = imageExtRegex else { return false }
+        let ns = url as NSString
+        return regex.firstMatch(in: url, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    private static func stripTargetURL(_ rawTarget: String) -> String {
+        var target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return "" }
+        if let quoteRange = target.range(of: "\\s+(?:\"[^\"]*\"|'[^']*')\\s*$", options: .regularExpression) {
+            target = String(target[..<quoteRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if target.hasPrefix("<"), target.hasSuffix(">"), target.count > 2 {
+            target = String(target.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return target
+    }
+
+    private static func transformOutsideCode(_ text: String, transform: (String) -> String) -> String {
+        guard !text.isEmpty, let regex = codeSegmentRegex else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        if matches.isEmpty {
+            return transform(text)
+        }
+
+        var result = ""
+        var cursor = 0
+        for match in matches {
+            let range = match.range
+            if range.location > cursor {
+                let plain = ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
+                result += transform(plain)
+            }
+            result += ns.substring(with: range)
+            cursor = range.location + range.length
+        }
+        if cursor < ns.length {
+            let tail = ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            result += transform(tail)
+        }
+        return result
+    }
+
+    private static func extractRestoredURL(from rawTarget: String) -> String? {
+        let target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+        let ns = target as NSString
+
+        if let regex = innerMdLinkRegex {
+            let matches = regex.matches(in: target, options: [], range: NSRange(location: 0, length: ns.length))
+            if let last = matches.last, last.numberOfRanges > 1 {
+                let candidate = ns.substring(with: last.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if isValidURL(candidate) {
+                    return candidate
+                }
+            }
+        }
+
+        if let regex = brokenJoinURLRegex,
+           let match = regex.firstMatch(in: target, options: [], range: NSRange(location: 0, length: ns.length)),
+           match.numberOfRanges > 1 {
+            let candidate = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if isValidURL(candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func scanMarkdownLinks(
+        in segment: String,
+        onLink: (_ isImage: Bool, _ label: String, _ target: String, _ fullRaw: String) -> String
+    ) -> String {
+        let chars = Array(segment)
+        let n = chars.count
+        var i = 0
+        var out = ""
+
+        while i < n {
+            // 雙層方括號 [[label](url1)](url2)
+            if chars[i] == "[", i + 1 < n, chars[i + 1] == "[" {
+                let innerStart = i + 1
+                var closeInner = innerStart + 1
+                while closeInner < n, chars[closeInner] != "]" {
+                    if chars[closeInner] == "\n" { break }
+                    closeInner += 1
+                }
+                if closeInner < n, chars[closeInner] == "]", closeInner + 1 < n, chars[closeInner + 1] == "(" {
+                    var depth = 1
+                    var p = closeInner + 2
+                    while p < n, depth > 0 {
+                        if chars[p] == "(" { depth += 1 }
+                        else if chars[p] == ")" { depth -= 1 }
+                        p += 1
+                    }
+                    if depth == 0, p < n, chars[p] == "]", p + 1 < n, chars[p + 1] == "(" {
+                        var depth2 = 1
+                        var p2 = p + 2
+                        while p2 < n, depth2 > 0 {
+                            if chars[p2] == "(" { depth2 += 1 }
+                            else if chars[p2] == ")" { depth2 -= 1 }
+                            p2 += 1
+                        }
+                        if depth2 == 0 {
+                            let label = String(chars[(innerStart + 1)..<closeInner])
+                            let innerTarget = String(chars[(closeInner + 2)..<(p - 1)])
+                            let cleanedInner = extractRestoredURL(from: innerTarget) ?? stripTargetURL(innerTarget)
+                            if isValidURL(cleanedInner) {
+                                let collapsed = "[\(label)](\(cleanedInner))"
+                                out += onLink(false, label, cleanedInner, collapsed)
+                                i = p2
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            var isImage = false
+            var bracketStart = i
+            if chars[i] == "!", i + 1 < n, chars[i + 1] == "[" {
+                isImage = true
+                bracketStart = i + 1
+            } else if chars[i] != "[" {
+                out.append(chars[i])
+                i += 1
+                continue
+            }
+
+            var j = bracketStart + 1
+            var bracketDepth = 1
+            var validLabel = true
+            while j < n, bracketDepth > 0 {
+                let ch = chars[j]
+                if ch == "\n", j + 1 < n, chars[j + 1] == "\n" {
+                    validLabel = false
+                    break
+                }
+                if ch == "\\", j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if ch == "[" {
+                    bracketDepth += 1
+                } else if ch == "]" {
+                    bracketDepth -= 1
+                    if bracketDepth == 0 { break }
+                }
+                j += 1
+            }
+
+            if !validLabel || bracketDepth != 0 || j + 1 >= n || chars[j + 1] != "(" {
+                out.append(chars[i])
+                i += 1
+                continue
+            }
+
+            let label = String(chars[(bracketStart + 1)..<j])
+            let parenStart = j + 1
+            var k = parenStart + 1
+            var parenDepth = 1
+            while k < n, parenDepth > 0 {
+                let ch = chars[k]
+                if ch == "\n" { break }
+                if ch == "(" {
+                    parenDepth += 1
+                } else if ch == ")" {
+                    parenDepth -= 1
+                    if parenDepth == 0 {
+                        k += 1
+                        break
+                    }
+                }
+                k += 1
+            }
+
+            if parenDepth == 1 {
+                var lineEnd = parenStart + 1
+                while lineEnd < n, chars[lineEnd] != "\n" { lineEnd += 1 }
+                let rawSlice = String(chars[(parenStart + 1)..<lineEnd])
+                if rawSlice.hasSuffix(")"), extractRestoredURL(from: rawSlice) != nil {
+                    let fullRaw = String(chars[i..<lineEnd])
+                    out += onLink(isImage, label, rawSlice, fullRaw)
+                    i = lineEnd
+                    continue
+                }
+            }
+
+            if parenDepth != 0 {
+                out.append(chars[i])
+                i += 1
+                continue
+            }
+
+            let target = String(chars[(parenStart + 1)..<(k - 1)])
+            let fullRaw = String(chars[i..<k])
+            out += onLink(isImage, label, target, fullRaw)
+            i = k
+        }
+
+        return out
+    }
+
+    public static func sanitizeMarkdownLinks(_ source: String) -> String {
+        guard !source.isEmpty else { return source }
+        return transformOutsideCode(source) { segment in
+            var result = segment
+            for _ in 0..<3 {
+                let updated = scanMarkdownLinks(in: result) { isImage, label, target, fullRaw in
+                    if let restored = extractRestoredURL(from: target) {
+                        let prefix = isImage ? "!" : ""
+                        return "\(prefix)[\(label)](\(restored))"
+                    }
+                    return fullRaw
+                }
+                if updated == result { break }
+                result = updated
+            }
+            return result
+        }
+    }
+
+    public static func linkifyBareURLs(_ source: String) -> String {
+        guard !source.isEmpty, let regex = bareHTTPURLRegex else { return source }
+        return transformOutsideCode(source) { segment in
+            // 先保留既有 [label](url) 與 ![alt](url) 與 <url>，只對其餘純文字段落將裸網址包為 [url](url)
+            var protectedParts: [String] = []
+            let marked = scanMarkdownLinks(in: segment) { _, _, _, fullRaw in
+                let idx = protectedParts.count
+                protectedParts.append(fullRaw)
+                return "\u{0000}MDLINK_\(idx)\u{0000}"
+            }
+
+            let ns = marked as NSString
+            let matches = regex.matches(in: marked, options: [], range: NSRange(location: 0, length: ns.length))
+            var output = ""
+            var cursor = 0
+            let trailingPunctuation = CharacterSet(charactersIn: ".,;:!?。，、；：！？")
+
+            for match in matches {
+                let range = match.range
+                if range.location > cursor {
+                    output += ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
+                }
+                let prefixChar: Character? = range.location > 0
+                    ? Character(UnicodeScalar(ns.character(at: range.location - 1))!)
+                    : nil
+                var rawUrl = ns.substring(with: range)
+
+                if prefixChar == "<" {
+                    output += rawUrl
+                } else {
+                    var suffix = ""
+                    // 剝除尾端標點與未配對右括號
+                    while let last = rawUrl.last {
+                        if let scalar = last.unicodeScalars.first, last.unicodeScalars.count == 1, trailingPunctuation.contains(scalar) {
+                            suffix = String(last) + suffix
+                            rawUrl.removeLast()
+                        } else if last == ")" {
+                            let opens = rawUrl.filter { $0 == "(" }.count
+                            let closes = rawUrl.filter { $0 == ")" }.count
+                            if closes > opens {
+                                suffix = ")" + suffix
+                                rawUrl.removeLast()
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+
+                    if !rawUrl.isEmpty {
+                        output += "[\(rawUrl)](\(rawUrl))\(suffix)"
+                    } else {
+                        output += ns.substring(with: range)
+                    }
+                }
+                cursor = range.location + range.length
+            }
+
+            if cursor < ns.length {
+                output += ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+            }
+
+            for (idx, part) in protectedParts.enumerated() {
+                output = output.replacingOccurrences(of: "\u{0000}MDLINK_\(idx)\u{0000}", with: part)
+            }
+            return output
+        }
+    }
+
+    public static func extractBodyImages(from source: String) -> (cleanedText: String, imageURLStrings: [String]) {
+        guard !source.isEmpty else { return ("", []) }
+        let sanitized = sanitizeMarkdownLinks(source)
+        var extracted: [String] = []
+
+        var cleaned = transformOutsideCode(sanitized) { segment in
+            var updated = scanMarkdownLinks(in: segment) { isImage, label, target, fullRaw in
+                let url = stripTargetURL(target)
+                if isImage {
+                    if isValidURL(url) {
+                        extracted.append(url)
+                        return ""
+                    }
+                    return fullRaw
+                }
+
+                // 處理 [![alt](img_url)](link_url)
+                let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmedLabel.hasPrefix("!["),
+                   let openParen = trimmedLabel.firstIndex(of: "("),
+                   trimmedLabel.hasSuffix(")") {
+                    let closeBracket = trimmedLabel.index(before: openParen)
+                    if trimmedLabel[closeBracket] == "]" {
+                        let altStart = trimmedLabel.index(trimmedLabel.startIndex, offsetBy: 2)
+                        let altText = String(trimmedLabel[altStart..<closeBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let imgRaw = String(trimmedLabel[trimmedLabel.index(after: openParen)..<trimmedLabel.index(before: trimmedLabel.endIndex)])
+                        let imgUrl = stripTargetURL(imgRaw)
+                        if isValidURL(imgUrl) {
+                            extracted.append(imgUrl)
+                            if !isValidURL(url) || url == imgUrl || isImageURL(url) {
+                                return ""
+                            }
+                            return altText.isEmpty ? "" : "[\(altText)](\(url))"
+                        }
+                    }
+                }
+
+                if isImageURL(url) {
+                    extracted.append(url)
+                    return ""
+                }
+                return fullRaw
+            }
+
+            if let bareRegex = bareImageURLRegex {
+                let ns = updated as NSString
+                let matches = bareRegex.matches(in: updated, options: [], range: NSRange(location: 0, length: ns.length))
+                if !matches.isEmpty {
+                    var rebuilt = ""
+                    var cursor = 0
+                    for match in matches {
+                        let fullRange = match.range
+                        if fullRange.location > cursor {
+                            rebuilt += ns.substring(with: NSRange(location: cursor, length: fullRange.location - cursor))
+                        }
+                        let url = match.numberOfRanges > 1
+                            ? ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            : ""
+                        if isImageURL(url) {
+                            extracted.append(url)
+                        } else {
+                            rebuilt += ns.substring(with: fullRange)
+                        }
+                        cursor = fullRange.location + fullRange.length
+                    }
+                    if cursor < ns.length {
+                        rebuilt += ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
+                    }
+                    updated = rebuilt
+                }
+            }
+
+            return updated
+        }
+
+        if !extracted.isEmpty {
+            let emptyBulletPattern = "^[ \\t]*(?:[-*+]|\\d+\\.)[ \\t]*$"
+            let filteredLines = cleaned.components(separatedBy: "\n").compactMap { line -> String? in
+                if line.range(of: emptyBulletPattern, options: .regularExpression) != nil {
+                    return nil
+                }
+                return line.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+            }
+            cleaned = filteredLines.joined(separator: "\n")
+        }
+
+        cleaned = cleaned.replacingOccurrences(of: "\\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var unique: [String] = []
+        var seen = Set<String>()
+        for url in extracted where !seen.contains(url) {
+            seen.insert(url)
+            unique.append(url)
+        }
+        return (cleaned, unique)
     }
 }

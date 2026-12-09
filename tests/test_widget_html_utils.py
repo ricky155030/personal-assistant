@@ -229,3 +229,70 @@ def test_extract_image_urls_json_array_with_markdown_links_and_ignores_body_link
         "https://example.com/3.jpg",
     ]
 
+
+def test_sanitize_markdown_links_restores_nested_and_broken_links():
+    from widget_html_utils import sanitize_markdown_links
+
+    raw = (
+        "1. 巢狀連結：[新聞標題]([https://example.com/news](https://example.com/news))\n"
+        "2. 雙層方括號：[[官方文件](https://example.com/docs)](https://example.com/docs)\n"
+        "3. 中途切斷重包：[公告](https://example.com/a/b]([https://example.com/a/b](https://example.com/a/b))\n"
+        "4. 中途切斷單層：[條款](https://example.com/terms](https://example.com/terms))\n"
+        "4b. 中途切斷缺尾括號：[隱私](https://example.com/privacy](https://example.com/privacy)\n"
+        "5. 路徑片段重包：[說明](https://example.com/[guide](https://example.com/guide))\n"
+        "6. 正常含括號網址：[Swift](https://en.wikipedia.org/wiki/Swift_(programming_language))\n"
+        "7. 行內代碼保護：`[不應還原]([https://example.com](https://example.com))`\n"
+        "```markdown\n"
+        "[程式碼區塊內不應還原]([https://example.com](https://example.com))\n"
+        "```"
+    )
+    sanitized = sanitize_markdown_links(raw)
+    assert "[新聞標題](https://example.com/news)" in sanitized
+    assert "[官方文件](https://example.com/docs)" in sanitized
+    assert "[[官方文件]" not in sanitized
+    assert "[公告](https://example.com/a/b)" in sanitized
+    assert "[條款](https://example.com/terms)" in sanitized
+    assert "[隱私](https://example.com/privacy)" in sanitized
+    assert "[說明](https://example.com/guide)" in sanitized
+    assert "[Swift](https://en.wikipedia.org/wiki/Swift_(programming_language))" in sanitized
+    assert "`[不應還原]([https://example.com](https://example.com))`" in sanitized
+    assert "[程式碼區塊內不應還原]([https://example.com](https://example.com))" in sanitized
+
+
+def test_extract_image_urls_from_body_markdown_links_relative_paths_and_dedups():
+    from widget_html_utils import extract_rich_blocks
+
+    raw = (
+        "這是結果：\n"
+        "- ![風景](https://example.com/photo.jpg \"風景\")\n"
+        "- ![巢狀圖]([https://example.com/nested.webp](https://example.com/nested.webp))\n"
+        "- [點擊看圖](/static/uploads/chart.png)\n"
+        "- 報告頁：[查看報告](/reports/daily.html)\n"
+        "- 裸網址：https://example.com/raw.gif?v=2\n"
+        "- 相對裸圖：/reports/summary.jpeg\n"
+        "行內代碼保護：`![ignore](https://example.com/ignore.png)`\n"
+        "```\n"
+        "![code_ignore](/static/code.jpg)\n"
+        "```\n"
+        "<image_urls>\n"
+        "https://example.com/photo.jpg\n"
+        "/static/extra.png\n"
+        "</image_urls>"
+    )
+    cleaned, widget, imgs = extract_rich_blocks(raw)
+    assert widget is None
+    assert imgs == [
+        "https://example.com/photo.jpg",
+        "/static/extra.png",
+        "https://example.com/nested.webp",
+        "/static/uploads/chart.png",
+        "https://example.com/raw.gif?v=2",
+        "/reports/summary.jpeg",
+    ]
+    assert "[查看報告](/reports/daily.html)" in cleaned
+    assert "`![ignore](https://example.com/ignore.png)`" in cleaned
+    assert "![code_ignore](/static/code.jpg)" in cleaned
+    assert "https://example.com/photo.jpg" not in cleaned
+    assert "/static/uploads/chart.png" not in cleaned
+    assert "https://example.com/nested.webp" not in cleaned
+

@@ -356,16 +356,31 @@ public struct ChatMessage: Identifiable, Codable, Equatable {
         let trimmed = metadata?.widget_html?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty == false) ? trimmed : nil
     }
+    public static func resolveImageURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), url.scheme == "http" || url.scheme == "https" {
+            return url
+        }
+        if trimmed.hasPrefix("/static/") || trimmed.hasPrefix("/reports/") {
+            let base = MacMiniAPIClient.shared.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !base.isEmpty else { return nil }
+            return URL(string: base + trimmed)
+        }
+        return nil
+    }
+
     public var assistantImageUrls: [URL] {
         guard let rawUrls = metadata?.image_urls, !rawUrls.isEmpty else { return [] }
-        return rawUrls.compactMap { raw in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            if let url = URL(string: trimmed), url.scheme == "http" || url.scheme == "https" {
-                return url
+        var result: [URL] = []
+        var seen = Set<String>()
+        for raw in rawUrls {
+            if let url = Self.resolveImageURL(raw), !seen.contains(url.absoluteString) {
+                seen.insert(url.absoluteString)
+                result.append(url)
             }
-            return nil
         }
+        return result
     }
 
     public init(
