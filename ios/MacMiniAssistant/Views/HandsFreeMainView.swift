@@ -3509,17 +3509,23 @@ struct GeminiMessageRow: View {
         isReportExpandedOverride ?? (message.isProactiveReport || isBackgroundReportError)
     }
 
+    private func cleanReportTitle(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "**", with: "")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*")))
+    }
+
     private var backgroundReportTitle: String {
-        if let metaName = message.metadata?.task_name?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !metaName.isEmpty {
-            return metaName
+        if let metaName = message.metadata?.task_name {
+            let cleaned = cleanReportTitle(metaName)
+            if !cleaned.isEmpty { return cleaned }
         }
         if message.isMemoryDistill {
             return "每日記憶沉澱"
         }
         let text = message.content
         if let start = text.range(of: "「"), let end = text[start.upperBound...].range(of: "」") {
-            let name = String(text[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = cleanReportTitle(String(text[start.upperBound..<end.lowerBound]))
             if !name.isEmpty { return name }
         }
         if text.contains("CI 監控") {
@@ -3528,9 +3534,9 @@ struct GeminiMessageRow: View {
         if message.isProactiveReport {
             return "任務完工彙報"
         }
-        let firstLine = text.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let firstLine = cleanReportTitle(text.components(separatedBy: .newlines).first ?? "")
         if !firstLine.isEmpty {
-            return firstLine.count > 18 ? String(firstLine.prefix(18)) + "…" : firstLine
+            return firstLine
         }
         return "背景任務"
     }
@@ -3699,19 +3705,19 @@ struct GeminiMessageRow: View {
         } else {
             // 助理回覆：左側 Gemini 四色星芒標頭 + 乾淨無框全寬文字與工具膠囊
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    GeminiSparkleIcon(
-                        size: 22,
-                        isAnimating: message.status == .streaming || isCurrentlySpeaking
-                    )
+                if message.isReportCard {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isReportExpandedOverride = !isBackgroundReportExpanded
+                        }
+                    }) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                GeminiSparkleIcon(
+                                    size: 22,
+                                    isAnimating: message.status == .streaming || isCurrentlySpeaking
+                                )
 
-                    if message.isReportCard {
-                        Button(action: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                isReportExpandedOverride = !isBackgroundReportExpanded
-                            }
-                        }) {
-                            HStack(spacing: 6) {
                                 HStack(spacing: 4) {
                                     Image(systemName: reportBadgeIcon)
                                         .font(.system(size: 10.5, weight: .semibold))
@@ -3728,80 +3734,125 @@ struct GeminiMessageRow: View {
                                     Capsule().stroke(reportBadgeStroke, lineWidth: 0.8)
                                 )
                                 .clipShape(Capsule())
-                                Text(backgroundReportTitle)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.92))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+
+                                Spacer(minLength: 4)
+
+                                if message.role == .assistant && (message.status == .streaming || message.status == .sending) {
+                                    HStack(spacing: 4) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.cyan)
+                                        Text("進行中")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.cyan.opacity(0.14))
+                                    .overlay(Capsule().stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
+                                    .clipShape(Capsule())
+                                } else {
+                                    HStack(spacing: 5) {
+                                        if message.isUnread {
+                                            Circle()
+                                                .fill(Color.cyan)
+                                                .frame(width: 6, height: 6)
+                                                .shadow(color: .cyan.opacity(0.8), radius: 3)
+                                        }
+                                        if let tid = message.turnId {
+                                            Text("#\(tid)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundColor(Color(white: 0.44))
+                                        }
+                                        Text(bubbleTimestampText)
+                                            .font(.caption2)
+                                            .foregroundColor(message.isUnread ? .cyan.opacity(0.9) : Color(white: 0.48))
+                                    }
+                                }
 
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 10.5, weight: .bold))
                                     .foregroundColor(Color(white: 0.65))
                                     .rotationEffect(.degrees(isBackgroundReportExpanded ? 180 : 0))
                             }
-                            .contentShape(Rectangle())
+
+                            Text(backgroundReportTitle)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.92))
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    HStack(spacing: 10) {
+                        GeminiSparkleIcon(
+                            size: 22,
+                            isAnimating: message.status == .streaming || isCurrentlySpeaking
+                        )
 
-                    if message.status == .streaming && message.content.isEmpty && message.toolHistory.isEmpty && !hasThoughts {
-                        Text("正在思考...")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.secondary)
-                    } else if isCurrentlySpeaking {
-                        HStack(spacing: 4) {
-                            Image(systemName: "speaker.wave.2.fill")
-                                .font(.system(size: 12))
-                            Text("朗讀中")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.cyan.opacity(0.15))
-                        .clipShape(Capsule())
-                    }
-
-                    Spacer()
-
-                    if message.role == .assistant && (message.status == .streaming || message.status == .sending) {
-                        HStack(spacing: 4) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.cyan)
-                            Text("進行中")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.cyan.opacity(0.14))
-                        .overlay(Capsule().stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
-                        .clipShape(Capsule())
-                    } else {
-                        HStack(spacing: 5) {
-                            if message.isUnread {
-                                Circle()
-                                    .fill(Color.cyan)
-                                    .frame(width: 6, height: 6)
-                                    .shadow(color: .cyan.opacity(0.8), radius: 3)
+                        if message.status == .streaming && message.content.isEmpty && message.toolHistory.isEmpty && !hasThoughts {
+                            Text("正在思考...")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(.secondary)
+                        } else if isCurrentlySpeaking {
+                            HStack(spacing: 4) {
+                                Image(systemName: "speaker.wave.2.fill")
+                                    .font(.system(size: 12))
+                                Text("朗讀中")
+                                    .font(.system(size: 12, weight: .medium))
                             }
-                            if let tid = message.turnId {
-                                Text("#\(tid)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundColor(Color(white: 0.44))
-                            }
-                            Text(bubbleTimestampText)
-                                .font(.caption2)
-                                .foregroundColor(message.isUnread ? .cyan.opacity(0.9) : Color(white: 0.48))
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.cyan.opacity(0.15))
+                            .clipShape(Capsule())
                         }
-                    }
-                    if !message.content.isEmpty {
-                        Button(action: onTapSpeak) {
-                            Image(systemName: isCurrentlySpeaking ? "stop.circle.fill" : "speaker.wave.2")
-                                .font(.system(size: 15))
-                                .foregroundColor(isCurrentlySpeaking ? .cyan : .secondary)
-                                .padding(6)
+
+                        Spacer()
+
+                        if message.role == .assistant && (message.status == .streaming || message.status == .sending) {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.cyan)
+                                Text("進行中")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.cyan.opacity(0.14))
+                            .overlay(Capsule().stroke(Color.cyan.opacity(0.32), lineWidth: 0.8))
+                            .clipShape(Capsule())
+                        } else {
+                            HStack(spacing: 5) {
+                                if message.isUnread {
+                                    Circle()
+                                        .fill(Color.cyan)
+                                        .frame(width: 6, height: 6)
+                                        .shadow(color: .cyan.opacity(0.8), radius: 3)
+                                }
+                                if let tid = message.turnId {
+                                    Text("#\(tid)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(Color(white: 0.44))
+                                }
+                                Text(bubbleTimestampText)
+                                    .font(.caption2)
+                                    .foregroundColor(message.isUnread ? .cyan.opacity(0.9) : Color(white: 0.48))
+                            }
+                        }
+                        if !message.content.isEmpty {
+                            Button(action: onTapSpeak) {
+                                Image(systemName: isCurrentlySpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(isCurrentlySpeaking ? .cyan : .secondary)
+                                    .padding(6)
+                            }
                         }
                     }
                 }
