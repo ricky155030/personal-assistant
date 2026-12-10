@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.13.33",
+          "buildVersion": "315",
+          "date": "2026-12-10T00:30:27Z",
+          "localizedDescription": "重構 iOS 任務日誌為通用極簡單列 UI 並從上游源頭去重",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.33/MacMiniAssistant.ipa",
+          "size": 6517998,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.13.32",
           "buildVersion": "311",
           "date": "2026-12-09T16:46:18Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.24/MacMiniAssistant.ipa",
           "size": 5266320,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.23",
-          "buildVersion": "286",
-          "date": "2026-12-08T00:45:47Z",
-          "localizedDescription": "修復使用者附加圖片點擊全螢幕預覽黑屏且無法關閉的問題",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.23/MacMiniAssistant.ipa",
-          "size": 6299229,
           "minOSVersion": "17.0"
         }
       ]
