@@ -154,17 +154,19 @@ echo "🔨 正在編譯 MacMiniAssistant v${NEXT_VERSION} (Build ${NEXT_BUILD}).
 cd "$DIR/ios"
 xcodebuild -project MacMiniAssistant.xcodeproj \
   -scheme MacMiniAssistant \
+  -configuration Release \
   -destination "generic/platform=iOS" \
   -derivedDataPath build \
   MARKETING_VERSION="$NEXT_VERSION" \
   CURRENT_PROJECT_VERSION="$NEXT_BUILD" \
+  ENABLE_DEBUG_DYLIB=NO \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
   build -quiet
 
 echo "📦 正在打包 MacMiniAssistant.ipa..."
-rm -rf /tmp/macmini_assistant_pkg
+rm -rf /tmp/macmini_assistant_pkg "$DIR/static/MacMiniAssistant.ipa"
 mkdir -p /tmp/macmini_assistant_pkg/Payload
-cp -R "$DIR/ios/build/Build/Products/Debug-iphoneos/MacMiniAssistant.app" /tmp/macmini_assistant_pkg/Payload/
+cp -R "$DIR/ios/build/Build/Products/Release-iphoneos/MacMiniAssistant.app" /tmp/macmini_assistant_pkg/Payload/
 (cd /tmp/macmini_assistant_pkg && zip -r -q "$DIR/static/MacMiniAssistant.ipa" Payload)
 
 FILE_SIZE=$(stat -f%z "$DIR/static/MacMiniAssistant.ipa")
