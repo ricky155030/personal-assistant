@@ -1493,6 +1493,7 @@ async def voice_chat_stream(
         actions = [f"client: {client_source}"]
         full_reply_parts = []
         turn_result = {}
+        has_browser_relay_web_action = False
         extractor = TTSSentenceExtractor()
         widget_filter = WidgetHtmlStreamFilter()
         sentence_seq = 0
@@ -1551,7 +1552,8 @@ async def voice_chat_stream(
                     status_text = ev_data
                     _TURN_QUEUE.update_active(active_turn_id, tool_status=status_text)
                     clean_status = sanitize_for_tts(status_text)
-                    if "browser_relay" in status_text or "browser-relay" in status_text or "瀏覽器" in status_text:
+                    if _is_real_browser_relay_action(status_text):
+                        has_browser_relay_web_action = True
                         b_card = _build_live_browser_card_snapshot()
                         if b_card:
                             b_card["status"] = "running"
@@ -1668,7 +1670,7 @@ async def voice_chat_stream(
                 meta_payload["widget_html"] = extracted_widget
             if extracted_image_urls and not meta_payload.get("image_urls"):
                 meta_payload["image_urls"] = extracted_image_urls
-            if any("browser_relay" in a or "browser-relay" in a or "瀏覽器" in a for a in actions):
+            if has_browser_relay_web_action:
                 b_card = _build_live_browser_card_snapshot()
                 if b_card:
                     b_card["status"] = "completed"
@@ -2062,6 +2064,48 @@ def _parse_browser_session_id(session_id: Optional[str], port: Optional[int] = N
     return eff_port, eff_target
 
 
+def _is_real_browser_relay_action(status_text: str) -> bool:
+    """僅在真實執行 browser-relay 網頁操作（open/click/type/select/batch/screenshot 等）時觸發氣泡卡片，排除 grep/讀檔/規格討論"""
+    raw = (status_text or "").strip()
+    if not raw:
+        return False
+    non_browser_prefixes = (
+        "📖 正在讀取檔案",
+        "📁 正在編輯檔案",
+        "🔍 正在搜尋檔案",
+        "🔍 正在檢索代碼",
+        "🔍 正在搜尋網路",
+        "📦 正在執行 Git",
+        "⚙️ 正在啟動背景監控任務",
+        "📅 正在",
+        "🛒 正在",
+        "💬 正在",
+        "📊 正在",
+        "✉️ 正在",
+    )
+    if raw.startswith(non_browser_prefixes):
+        return False
+    relay_status_markers = (
+        "🌐 正在開啟餐廳訂位頁面",
+        "🌐 正在開啟目標網頁",
+        "📋 正在掃描網頁可互動欄位",
+        "⚡ 正在流水線填寫資料",
+        "🖱️ 正在點擊網頁元素",
+        "⌨️ 正在輸入表單資料",
+        "🌐 正在操控瀏覽器",
+    )
+    if any(m in raw for m in relay_status_markers):
+        return True
+    lower = raw.lower()
+    if "browser_relay.py" in lower:
+        if any(bad in lower for bad in ("grep", "rg ", "pytest", "git ", "cat ", "head ", "tail ", "sed ", "awk ")):
+            return False
+        web_ops = (" open ", " read ", " inspect", " click", " type ", " select", " batch", " bypass", " eval ", " screenshot", " focus", " takeover", " navigate")
+        padded = f" {lower} "
+        return any(op in padded for op in web_ops)
+    return False
+
+
 def _list_browser_sessions(include_thumbnails: bool = True) -> List[dict]:
     try:
         import sys
@@ -2069,7 +2113,8 @@ def _list_browser_sessions(include_thumbnails: bool = True) -> List[dict]:
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
         import browser_relay
-        return browser_relay.ChromeAssistantClient.discover_active_sessions(include_thumbnails=include_thumbnails)
+        sessions = browser_relay.ChromeAssistantClient.discover_active_sessions(include_thumbnails=include_thumbnails)
+        return [s for s in sessions if int(s.get("port") or 9223) == 9223 and s.get("instance") != "patrol"]
     except Exception:
         return []
 
@@ -2081,7 +2126,13 @@ def _build_live_browser_card_snapshot() -> Optional[dict]:
     if status_path.exists():
         try:
             data = json.loads(status_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("url") and str(data.get("url")).startswith(("http://", "https://")):
+            if (
+                isinstance(data, dict)
+                and int(data.get("port") or 9223) == 9223
+                and data.get("instance") != "patrol"
+                and data.get("url")
+                and str(data.get("url")).startswith(("http://", "https://"))
+            ):
                 return data
         except Exception:
             pass
@@ -2161,17 +2212,104 @@ class BrowserTakeoverRequest(BaseModel):
     reason: str = "iOS 端人工接手操作"
 
 
+class BrowserCloseSessionRequest(BaseModel):
+    session_id: Optional[str] = None
+    port: Optional[int] = None
+    target_id: Optional[str] = None
+
+
+class BrowserOpenSessionRequest(BaseModel):
+    url: Optional[str] = "https://www.google.com"
+    background: bool = True
+
+
+class BrowserNavigateRequest(BaseModel):
+    session_id: Optional[str] = None
+    port: Optional[int] = None
+    target_id: Optional[str] = None
+    action: str
+    url: Optional[str] = None
+
+
 @app.get("/api/browser/sessions")
 async def list_browser_sessions(
     include_thumbnails: bool = True,
     _authorized: bool = Depends(verify_token),
 ):
-    """盤點互動實例 (9223) 與背景巡檢實例 (9227) 的有效 http(s) 分頁（方案 A 過濾空白頁）"""
+    """僅盤點互動實例 (9223) 的有效 http(s) 分頁（過濾空白頁與系統頁，完全不顯示 9227 背景巡檢實例）"""
     sessions = await asyncio.to_thread(_list_browser_sessions, include_thumbnails)
     return {
         "sessions": sessions,
         "count": len(sessions),
     }
+
+
+@app.post("/api/browser/sessions/close")
+async def close_browser_session(
+    payload: BrowserCloseSessionRequest,
+    _authorized: bool = Depends(verify_token),
+):
+    """直接關閉互動實例 (9223) 分頁；拒絕關閉 9227，無分頁時自動補建背景 about:blank 保活"""
+    eff_port, eff_target = _parse_browser_session_id(payload.session_id, payload.port, payload.target_id)
+    if eff_port != 9223:
+        raise HTTPException(status_code=403, detail="僅允許關閉互動瀏覽器實例 (9223) 分頁，禁止關閉 9227 背景巡檢實例")
+    if not eff_target:
+        raise HTTPException(status_code=400, detail="必須提供有效的 session_id 或 target_id")
+    client = _get_browser_relay_client(9223)
+    try:
+        return await asyncio.to_thread(client.close_session_tab, eff_target)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"關閉分頁失敗: {exc}")
+
+
+@app.post("/api/browser/sessions/open")
+async def open_browser_session(
+    payload: Optional[BrowserOpenSessionRequest] = None,
+    _authorized: bool = Depends(verify_token),
+):
+    """在互動實例 (9223) 開啟新瀏覽器分頁（預設開啟 Google）"""
+    req = payload or BrowserOpenSessionRequest()
+    client = _get_browser_relay_client(9223)
+    try:
+        session = await asyncio.to_thread(
+            client.open_session_tab,
+            url=req.url or "https://www.google.com",
+            background=req.background,
+        )
+        return {"ok": True, "session": session}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"開啟新分頁失敗: {exc}")
+
+
+@app.post("/api/browser/navigate")
+async def navigate_browser_session(
+    payload: BrowserNavigateRequest,
+    _authorized: bool = Depends(verify_token),
+):
+    """操控互動實例 (9223) 分頁導覽：back | forward | reload | goto"""
+    eff_port, eff_target = _parse_browser_session_id(payload.session_id, payload.port, payload.target_id)
+    if eff_port != 9223:
+        raise HTTPException(status_code=403, detail="僅允許操控互動瀏覽器實例 (9223) 導覽")
+    client = _get_browser_relay_client(9223)
+    try:
+        return await asyncio.to_thread(
+            client.navigate_tab,
+            action=payload.action,
+            tab=eff_target,
+            url=payload.url,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"網頁導覽失敗: {exc}")
 
 
 @app.get("/api/browser/thumbnails/{filename}")

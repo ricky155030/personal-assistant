@@ -1722,7 +1722,7 @@ public final class MacMiniAPIClient {
         guard let url = URL(string: "\(cleanBase)/api/browser/input") else { return false }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 8.0
+        request.timeoutInterval = 6.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
         var payload: [String: Any] = [
@@ -1744,6 +1744,79 @@ public final class MacMiniAPIClient {
             return (200...299).contains(httpResp.statusCode)
         } catch {
             return false
+        }
+    }
+
+    public func closeBrowserSession(sessionId: String) async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/browser/sessions/close") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["session_id": sessionId])
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse else { return false }
+            return (200...299).contains(httpResp.statusCode)
+        } catch {
+            return false
+        }
+    }
+
+    public func openBrowserSession(url: String = "https://www.google.com") async -> BrowserSessionInfo? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let endpoint = URL(string: "\(cleanBase)/api/browser/sessions/open") else { return nil }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 25.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["url": url, "background": true])
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else { return nil }
+            struct OpenResp: Codable {
+                let ok: Bool
+                let session: BrowserSessionInfo?
+            }
+            return try? JSONDecoder().decode(OpenResp.self, from: data).session
+        } catch {
+            return nil
+        }
+    }
+
+    public func navigateBrowserSession(sessionId: String, action: String, url: String? = nil) async -> (ok: Bool, url: String?, title: String?) {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let endpoint = URL(string: "\(cleanBase)/api/browser/navigate") else { return (false, nil, nil) }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        var payload: [String: Any] = [
+            "session_id": sessionId,
+            "action": action,
+        ]
+        if let url { payload["url"] = url }
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
+                return (false, nil, nil)
+            }
+            struct NavResp: Codable {
+                let ok: Bool
+                let url: String?
+                let title: String?
+            }
+            if let decoded = try? JSONDecoder().decode(NavResp.self, from: data) {
+                return (decoded.ok, decoded.url, decoded.title)
+            }
+            return (true, nil, nil)
+        } catch {
+            return (false, nil, nil)
         }
     }
 

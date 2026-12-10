@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
+import threading
 from typing import Optional, List, Dict, Any, Union, Tuple
 
 try:
@@ -255,13 +256,24 @@ class CDPSession:
         time.sleep(0.03)
         self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": k_name, "code": code, "windowsVirtualKeyCode": vk})
 
-    def dispatch_relative_click(self, norm_x: float, norm_y: float, button: str = "left", click_count: int = 1, hold_ms: int = 50) -> Dict[str, Any]:
+    def dispatch_relative_click(
+        self,
+        norm_x: float,
+        norm_y: float,
+        button: str = "left",
+        click_count: int = 1,
+        hold_ms: int = 50,
+        cached_viewport: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
         """將 0.0~1.0 相對比例座標依頁面 Viewport 寬高換算像素並注入原生 CDP 滑鼠點擊/長按"""
         nx = max(0.0, min(1.0, float(norm_x)))
         ny = max(0.0, min(1.0, float(norm_y)))
-        metrics = self.evaluate("() => ({ width: window.innerWidth || document.documentElement.clientWidth || 1280, height: window.innerHeight || document.documentElement.clientHeight || 900 })", await_promise=False, timeout=3.0) or {}
-        vw = max(1, int(metrics.get("width") or 1280))
-        vh = max(1, int(metrics.get("height") or 900))
+        if cached_viewport and cached_viewport[0] > 0 and cached_viewport[1] > 0:
+            vw, vh = int(cached_viewport[0]), int(cached_viewport[1])
+        else:
+            metrics = self.evaluate("() => ({ width: window.innerWidth || document.documentElement.clientWidth || 1280, height: window.innerHeight || document.documentElement.clientHeight || 900 })", await_promise=False, timeout=3.0) or {}
+            vw = max(1, int(metrics.get("width") or 1280))
+            vh = max(1, int(metrics.get("height") or 900))
         px = round(nx * vw, 1)
         py = round(ny * vh, 1)
         self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
@@ -270,13 +282,23 @@ class CDPSession:
         self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": px, "y": py, "button": button, "clickCount": max(1, int(click_count))})
         return {"ok": True, "x": px, "y": py, "viewport_width": vw, "viewport_height": vh}
 
-    def dispatch_relative_scroll(self, norm_x: float, norm_y: float, delta_x: float = 0.0, delta_y: float = 0.0) -> Dict[str, Any]:
+    def dispatch_relative_scroll(
+        self,
+        norm_x: float,
+        norm_y: float,
+        delta_x: float = 0.0,
+        delta_y: float = 0.0,
+        cached_viewport: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
         """將 0.0~1.0 相對座標與捲動量換算像素並注入原生 CDP 滾輪事件"""
         nx = max(0.0, min(1.0, float(norm_x)))
         ny = max(0.0, min(1.0, float(norm_y)))
-        metrics = self.evaluate("() => ({ width: window.innerWidth || document.documentElement.clientWidth || 1280, height: window.innerHeight || document.documentElement.clientHeight || 900 })", await_promise=False, timeout=3.0) or {}
-        vw = max(1, int(metrics.get("width") or 1280))
-        vh = max(1, int(metrics.get("height") or 900))
+        if cached_viewport and cached_viewport[0] > 0 and cached_viewport[1] > 0:
+            vw, vh = int(cached_viewport[0]), int(cached_viewport[1])
+        else:
+            metrics = self.evaluate("() => ({ width: window.innerWidth || document.documentElement.clientWidth || 1280, height: window.innerHeight || document.documentElement.clientHeight || 900 })", await_promise=False, timeout=3.0) or {}
+            vw = max(1, int(metrics.get("width") or 1280))
+            vh = max(1, int(metrics.get("height") or 900))
         px = round(nx * vw, 1)
         py = round(ny * vh, 1)
         self.send("Input.dispatchMouseEvent", {
@@ -287,7 +309,6 @@ class CDPSession:
             "deltaY": float(delta_y),
         })
         return {"ok": True, "x": px, "y": py, "delta_x": float(delta_x), "delta_y": float(delta_y), "viewport_width": vw, "viewport_height": vh}
-
     def insert_text(self, text: str) -> None:
         """透過原生 CDP Input.insertText 在目前焦點元素輸入文字（支援中英文）"""
         self.send("Input.insertText", {"text": str(text)})
@@ -307,6 +328,9 @@ class CDPSession:
 
 class ChromeAssistantClient:
     """管理背景無頭/可控真實 Google Chrome 實例與原生 CDP 自動化會話"""
+    _stream_lock = threading.Lock()
+    _stream_cache: Dict[str, Dict[str, Any]] = {}
+    _stream_workers: Dict[str, Dict[str, Any]] = {}
 
     def __init__(self, port: int = CDP_PORT, profile_dir: str = PROFILE_DIR):
         self.port = port
@@ -319,7 +343,6 @@ class ChromeAssistantClient:
         self.thumb_cache_dir.mkdir(parents=True, exist_ok=True)
         Path(self.profile_dir).mkdir(parents=True, exist_ok=True)
         self.live_status_file = TEMP_DIR / "chrome_assistant_live_status.json"
-
     @classmethod
     def for_patrol(cls) -> "ChromeAssistantClient":
         """建立背景自動巡檢專用的獨立 Chrome 實例（獨立 Port 9227 + 獨立 Profile + --use-mock-keychain）"""
@@ -499,9 +522,10 @@ class ChromeAssistantClient:
         thumbnail_url: Optional[str] = None,
         image_url: Optional[str] = None,
     ) -> None:
+        if port == PATROL_CDP_PORT:
+            return
         try:
             payload = {
-                "session_id": f"{port}:{target_id}",
                 "port": port,
                 "target_id": target_id,
                 "instance": "patrol" if port == PATROL_CDP_PORT else "interactive",
@@ -520,6 +544,163 @@ class ChromeAssistantClient:
         except Exception:
             pass
 
+    def _stream_key(self, target_id: str) -> str:
+        return f"{self.port}:{target_id}"
+
+    def _get_cached_viewport(self, target_id: str) -> Optional[Tuple[int, int]]:
+        key = self._stream_key(target_id)
+        with self._stream_lock:
+            entry = self._stream_cache.get(key)
+            if not entry:
+                return None
+            vw = int(entry.get("viewport_width") or 0)
+            vh = int(entry.get("viewport_height") or 0)
+            if vw > 0 and vh > 0:
+                return (vw, vh)
+            return None
+
+    def _update_stream_cache(self, target_id: str, payload: Dict[str, Any]) -> None:
+        key = self._stream_key(target_id)
+        with self._stream_lock:
+            cur = dict(self._stream_cache.get(key) or {})
+            cur.update(payload)
+            cur["updated_at"] = time.time()
+            self._stream_cache[key] = cur
+
+    def _ensure_screencast_worker(
+        self,
+        target_id: str,
+        quality: int = 60,
+        max_width: int = 1024,
+        max_height: int = 768,
+    ) -> None:
+        key = self._stream_key(target_id)
+        with self._stream_lock:
+            worker = self._stream_workers.get(key)
+            if worker:
+                worker["last_poll"] = time.time()
+                th = worker.get("thread")
+                if th and th.is_alive():
+                    return
+            stop_evt = threading.Event()
+            worker_meta: Dict[str, Any] = {
+                "stop_event": stop_evt,
+                "last_poll": time.time(),
+                "thread": None,
+            }
+            th = threading.Thread(
+                target=self._screencast_worker_loop,
+                args=(target_id, stop_evt, worker_meta, quality, max_width, max_height),
+                name=f"cdp-screencast-{self.port}-{str(target_id)[:12]}",
+                daemon=True,
+            )
+            worker_meta["thread"] = th
+            self._stream_workers[key] = worker_meta
+            th.start()
+
+    def _screencast_worker_loop(
+        self,
+        target_id: str,
+        stop_evt: threading.Event,
+        worker_meta: Dict[str, Any],
+        quality: int,
+        max_width: int,
+        max_height: int,
+    ) -> None:
+        key = self._stream_key(target_id)
+        q = max(10, min(100, int(quality)))
+        out_p = self.thumb_cache_dir / f"stream_{self.port}_{target_id}.jpg"
+        last_meta_refresh = 0.0
+        try:
+            with self.connect_target(target_id, timeout=15.0) as session:
+                session.send("Page.enable", timeout=5.0)
+                session.send(
+                    "Page.startScreencast",
+                    {
+                        "format": "jpeg",
+                        "quality": q,
+                        "maxWidth": int(max_width),
+                        "maxHeight": int(max_height),
+                        "everyNthFrame": 1,
+                    },
+                    timeout=8.0,
+                )
+                try:
+                    while not stop_evt.is_set():
+                        if time.time() - float(worker_meta.get("last_poll", 0)) > 12.0:
+                            break
+                        now = time.time()
+                        if now - last_meta_refresh >= 1.5:
+                            last_meta_refresh = now
+                            try:
+                                metrics = session.evaluate(
+                                    """() => ({
+                                        viewport_width: window.innerWidth || document.documentElement.clientWidth || 1280,
+                                        viewport_height: window.innerHeight || document.documentElement.clientHeight || 900,
+                                        url: window.location.href || '',
+                                        title: document.title || ''
+                                    })""",
+                                    await_promise=False,
+                                    timeout=2.0,
+                                ) or {}
+                                self._update_stream_cache(
+                                    target_id,
+                                    {
+                                        "viewport_width": max(1, int(metrics.get("viewport_width") or 1280)),
+                                        "viewport_height": max(1, int(metrics.get("viewport_height") or 900)),
+                                        "url": metrics.get("url") or "",
+                                        "title": metrics.get("title") or "",
+                                    },
+                                )
+                            except Exception:
+                                pass
+                        session.ws.settimeout(0.35)
+                        try:
+                            raw = session.ws.recv()
+                        except Exception:
+                            continue
+                        if not raw:
+                            continue
+                        msg = json.loads(raw)
+                        if msg.get("method") == "Page.screencastFrame":
+                            params = msg.get("params") or {}
+                            frame_data = params.get("data") or ""
+                            sid = params.get("sessionId")
+                            if sid is not None:
+                                try:
+                                    session.send("Page.screencastFrameAck", {"sessionId": sid}, timeout=1.5)
+                                except Exception:
+                                    pass
+                            if frame_data:
+                                raw_bytes = base64.b64decode(frame_data)
+                                jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width)
+                                if jpeg_bytes:
+                                    try:
+                                        out_p.write_bytes(jpeg_bytes)
+                                    except Exception:
+                                        pass
+                                    b64_out = base64.b64encode(jpeg_bytes).decode("ascii")
+                                    meta_info = params.get("metadata") or {}
+                                    cache_patch: Dict[str, Any] = {
+                                        "frame_b64": b64_out,
+                                        "thumbnail_path": str(out_p),
+                                    }
+                                    if meta_info.get("deviceWidth") and meta_info.get("deviceHeight"):
+                                        cache_patch["viewport_width"] = max(1, int(meta_info["deviceWidth"]))
+                                        cache_patch["viewport_height"] = max(1, int(meta_info["deviceHeight"]))
+                                    self._update_stream_cache(target_id, cache_patch)
+                finally:
+                    try:
+                        session.send("Page.stopScreencast", timeout=2.0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            with self._stream_lock:
+                if self._stream_workers.get(key) is worker_meta:
+                    self._stream_workers.pop(key, None)
+
     def capture_screencast_frame(
         self,
         tab: Optional[str] = None,
@@ -530,13 +711,34 @@ class ChromeAssistantClient:
         every_nth_frame: int = 1,
         ack_frame: bool = True,
     ) -> Dict[str, Any]:
-        """啟動 CDP Page.startScreencast 擷取即時畫格與實際 Viewport 寬高，並視需要送出 Page.screencastFrameAck"""
+        """優先秒讀常駐 Screencast 畫格快取並維持背景串流；冷啟動時擷取首幀並啟動背景常駐串流"""
         self.ensure_chrome()
         target = self._pick_target(tab)
         tid = target["id"]
-        fmt = "jpeg" if str(format).lower() != "png" else "png"
-        q = max(10, min(100, int(quality)))
-        with self.connect_target(tid, timeout=20.0) as session:
+        key = self._stream_key(tid)
+        self._ensure_screencast_worker(tid, quality=quality, max_width=max_width, max_height=max_height)
+
+        with self._stream_lock:
+            cached = dict(self._stream_cache.get(key) or {})
+
+        if cached.get("frame_b64") and (time.time() - float(cached.get("updated_at", 0))) <= 5.0:
+            return {
+                "ok": True,
+                "port": self.port,
+                "instance": "patrol" if self.port == PATROL_CDP_PORT else "interactive",
+                "target_id": tid,
+                "url": cached.get("url") or target.get("url", ""),
+                "title": cached.get("title") or target.get("title", ""),
+                "viewport_width": max(1, int(cached.get("viewport_width") or 1280)),
+                "viewport_height": max(1, int(cached.get("viewport_height") or 900)),
+                "format": "jpeg",
+                "quality": 60,
+                "frame_b64": cached["frame_b64"],
+                "thumbnail_path": cached.get("thumbnail_path"),
+                "takeover": self._read_takeover_state(),
+            }
+
+        with self.connect_target(tid, timeout=15.0) as session:
             metrics = session.evaluate(
                 """() => ({
                     viewport_width: window.innerWidth || document.documentElement.clientWidth || 1280,
@@ -545,91 +747,68 @@ class ChromeAssistantClient:
                     title: document.title || ''
                 })""",
                 await_promise=False,
-                timeout=4.0,
+                timeout=3.0,
             ) or {}
-            session.send("Page.enable", timeout=5.0)
-            session.send(
-                "Page.startScreencast",
+            snap = session.send("Page.captureScreenshot", {"format": "jpeg", "quality": 60}, timeout=8.0)
+            frame_data = snap.get("data") or ""
+
+        out_p = self.thumb_cache_dir / f"stream_{self.port}_{tid}.jpg"
+        raw_bytes = base64.b64decode(frame_data) if frame_data else b""
+        jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width)
+        if jpeg_bytes:
+            out_p.write_bytes(jpeg_bytes)
+            b64_out = base64.b64encode(jpeg_bytes).decode("ascii")
+        else:
+            b64_out = ""
+
+        vw = max(1, int(metrics.get("viewport_width") or 1280))
+        vh = max(1, int(metrics.get("viewport_height") or 900))
+        cur_url = metrics.get("url") or target.get("url", "")
+        cur_title = metrics.get("title") or target.get("title", "")
+        if b64_out:
+            self._update_stream_cache(
+                tid,
                 {
-                    "format": fmt,
-                    "quality": q,
-                    "maxWidth": int(max_width),
-                    "maxHeight": int(max_height),
-                    "everyNthFrame": max(1, int(every_nth_frame)),
+                    "frame_b64": b64_out,
+                    "viewport_width": vw,
+                    "viewport_height": vh,
+                    "url": cur_url,
+                    "title": cur_title,
+                    "thumbnail_path": str(out_p),
                 },
-                timeout=8.0,
             )
-            frame_data = ""
-            session_id = None
-            old_timeout = session.ws.gettimeout()
-            try:
-                deadline = time.perf_counter() + 2.5
-                while time.perf_counter() < deadline:
-                    session.ws.settimeout(max(0.1, deadline - time.perf_counter()))
-                    try:
-                        raw = session.ws.recv()
-                    except Exception:
-                        break
-                    if not raw:
-                        continue
-                    msg = json.loads(raw)
-                    if msg.get("method") == "Page.screencastFrame":
-                        params = msg.get("params") or {}
-                        frame_data = params.get("data") or ""
-                        session_id = params.get("sessionId")
-                        if ack_frame and session_id is not None:
-                            try:
-                                session.send("Page.screencastFrameAck", {"sessionId": session_id}, timeout=2.0)
-                            except Exception:
-                                pass
-                        if frame_data:
-                            break
-            finally:
-                try:
-                    session.ws.settimeout(old_timeout)
-                except Exception:
-                    pass
-                try:
-                    session.send("Page.stopScreencast", timeout=3.0)
-                except Exception:
-                    pass
 
-            if not frame_data:
-                snap = session.send("Page.captureScreenshot", {"format": "jpeg", "quality": 60}, timeout=10.0)
-                frame_data = snap.get("data") or ""
-
-            out_p = self.thumb_cache_dir / f"stream_{self.port}_{tid}.jpg"
-            raw_bytes = base64.b64decode(frame_data) if frame_data else b""
-            jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width)
-            if jpeg_bytes:
-                out_p.write_bytes(jpeg_bytes)
-                b64_out = base64.b64encode(jpeg_bytes).decode("ascii")
-            else:
-                b64_out = ""
-
-            return {
-                "ok": True,
-                "port": self.port,
-                "instance": "patrol" if self.port == PATROL_CDP_PORT else "interactive",
-                "target_id": tid,
-                "url": metrics.get("url") or target.get("url", ""),
-                "title": metrics.get("title") or target.get("title", ""),
-                "viewport_width": max(1, int(metrics.get("viewport_width") or 1280)),
-                "viewport_height": max(1, int(metrics.get("viewport_height") or 900)),
-                "format": "jpeg",
-                "quality": 60,
-                "frame_b64": b64_out,
-                "thumbnail_path": str(out_p) if jpeg_bytes else None,
-                "takeover": self._read_takeover_state(),
-            }
+        return {
+            "ok": True,
+            "port": self.port,
+            "instance": "patrol" if self.port == PATROL_CDP_PORT else "interactive",
+            "target_id": tid,
+            "url": cur_url,
+            "title": cur_title,
+            "viewport_width": vw,
+            "viewport_height": vh,
+            "format": "jpeg",
+            "quality": 60,
+            "frame_b64": b64_out,
+            "thumbnail_path": str(out_p) if jpeg_bytes else None,
+            "takeover": self._read_takeover_state(),
+        }
 
     def stop_screencast(self, tab: Optional[str] = None) -> Dict[str, Any]:
-        """停止指定分頁的 CDP Page.startScreencast 串流"""
+        """停止指定分頁的常駐背景 Screencast 串流執行緒與 CDP Screencast"""
         if not self.is_running():
             return {"ok": True, "stopped": False, "port": self.port}
         tid = self._pick_target(tab)["id"]
-        with self.connect_target(tid, timeout=10.0) as session:
-            session.send("Page.stopScreencast", timeout=5.0)
+        key = self._stream_key(tid)
+        with self._stream_lock:
+            worker = self._stream_workers.pop(key, None)
+            if worker and worker.get("stop_event"):
+                worker["stop_event"].set()
+        try:
+            with self.connect_target(tid, timeout=6.0) as session:
+                session.send("Page.stopScreencast", timeout=3.0)
+        except Exception:
+            pass
         return {"ok": True, "stopped": True, "port": self.port, "target_id": tid}
 
     def inject_relative_input(
@@ -646,49 +825,184 @@ class ChromeAssistantClient:
         click_count: int = 1,
         button: str = "left",
     ) -> Dict[str, Any]:
-        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），依 Viewport 寬高換算像素後注入真實瀏覽器分頁"""
+        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），優先複用快取 Viewport 寬高零阻塞注入"""
         self.ensure_chrome()
         tid = self._pick_target(tab)["id"]
         op = (kind or "click").strip().lower()
-        with self.session_lock("browser-relay:input", timeout=20.0):
-            with self.connect_target(tid, timeout=15.0) as session:
-                if op in ("click", "long_press", "press"):
-                    if x is None or y is None:
-                        raise ValueError("點擊/長按操作必須提供相對座標 x 與 y (0.0 ~ 1.0)")
-                    eff_hold = 650 if op == "long_press" else hold_ms
-                    res = session.dispatch_relative_click(
-                        float(x),
-                        float(y),
-                        button=button,
-                        click_count=click_count,
-                        hold_ms=eff_hold,
-                    )
-                    return {**res, "kind": op, "target_id": tid, "port": self.port}
-                if op in ("scroll", "wheel"):
-                    rx = 0.5 if x is None else float(x)
-                    ry = 0.5 if y is None else float(y)
-                    res = session.dispatch_relative_scroll(
-                        rx,
-                        ry,
-                        delta_x=float(delta_x),
-                        delta_y=float(delta_y),
-                    )
-                    return {**res, "kind": op, "target_id": tid, "port": self.port}
-                if op == "text":
-                    session.insert_text(str(text or ""))
-                    return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
-                if op == "key":
-                    session.press_key(str(key or "Enter"))
-                    return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
-                raise ValueError(f"不支援的輸入類型: {kind}")
+        cached_vp = self._get_cached_viewport(tid)
+        with self.connect_target(tid, timeout=10.0) as session:
+            if op in ("click", "long_press", "press"):
+                if x is None or y is None:
+                    raise ValueError("點擊/長按操作必須提供相對座標 x 與 y (0.0 ~ 1.0)")
+                eff_hold = 650 if op == "long_press" else hold_ms
+                res = session.dispatch_relative_click(
+                    float(x),
+                    float(y),
+                    button=button,
+                    click_count=click_count,
+                    hold_ms=eff_hold,
+                    cached_viewport=cached_vp,
+                )
+                self._update_stream_cache(tid, {"viewport_width": res["viewport_width"], "viewport_height": res["viewport_height"]})
+                return {**res, "kind": op, "target_id": tid, "port": self.port}
+            if op in ("scroll", "wheel"):
+                rx = 0.5 if x is None else float(x)
+                ry = 0.5 if y is None else float(y)
+                res = session.dispatch_relative_scroll(
+                    rx,
+                    ry,
+                    delta_x=float(delta_x),
+                    delta_y=float(delta_y),
+                    cached_viewport=cached_vp,
+                )
+                self._update_stream_cache(tid, {"viewport_width": res["viewport_width"], "viewport_height": res["viewport_height"]})
+                return {**res, "kind": op, "target_id": tid, "port": self.port}
+            if op == "text":
+                session.insert_text(str(text or ""))
+                return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
+            if op == "key":
+                session.press_key(str(key or "Enter"))
+                return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
+            raise ValueError(f"不支援的輸入類型: {kind}")
+
+    @staticmethod
+    def normalize_navigation_url(raw_input: str) -> str:
+        """將網址或搜尋關鍵字正規化：非網址字串自動轉為 Google 搜尋 URL"""
+        text = (raw_input or "").strip()
+        if not text:
+            return "https://www.google.com"
+        lower = text.lower()
+        if lower.startswith(("http://", "https://")):
+            return text
+        if " " not in text and "." in text and not text.startswith(".") and not text.endswith("."):
+            return f"https://{text}"
+        encoded = urllib.parse.quote_plus(text)
+        return f"https://www.google.com/search?q={encoded}"
+
+    def open_session_tab(self, url: Optional[str] = None, background: bool = True) -> Dict[str, Any]:
+        """開啟新瀏覽器分頁（預設開啟 Google），回傳標準 Session 物件供前端直接切入控制"""
+        if self.port != CDP_PORT:
+            raise PermissionError("僅允許在互動瀏覽器實例 (9223) 開啟新分頁")
+        target_url = self.normalize_navigation_url(url or "https://www.google.com")
+        opened = self.open_tab(target_url, auto_bypass=True, background=background, capture_thumbnail=True)
+        tid = str(opened.get("tab_id") or "")
+        return {
+            "session_id": f"{self.port}:{tid}",
+            "target_id": tid,
+            "port": self.port,
+            "instance": "interactive",
+            "instance_label": "互動瀏覽器 (9223)",
+            "title": opened.get("title") or target_url,
+            "url": opened.get("url") or target_url,
+            "active": True,
+            "takeover_active": False,
+            "thumbnail_url": opened.get("thumbnail_url"),
+            "thumbnail_path": opened.get("thumbnail_path"),
+        }
+
+    def close_session_tab(self, target_id: str) -> Dict[str, Any]:
+        """直接關閉指定互動分頁（僅允許 9223；若關閉後無分頁自動補建背景 about:blank 保活頁）"""
+        if self.port != CDP_PORT:
+            raise PermissionError("拒絕關閉背景巡檢瀏覽器實例 (9227) 分頁")
+        tid = (target_id or "").strip()
+        if not tid:
+            raise ValueError("必須提供 target_id")
+        if not self.is_running():
+            return {"ok": True, "closed": False, "target_id": tid, "keepalive_created": False}
+
+        key = self._stream_key(tid)
+        with self._stream_lock:
+            worker = self._stream_workers.pop(key, None)
+            if worker and worker.get("stop_event"):
+                worker["stop_event"].set()
+            self._stream_cache.pop(key, None)
+
+        closed = self.close_target(tid)
+        keepalive_created = False
+        try:
+            remaining_pages = [t for t in self.list_targets() if t.get("type") == "page" and t.get("id")]
+            if not remaining_pages:
+                self.create_background_target("about:blank", background=True)
+                keepalive_created = True
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "closed": bool(closed),
+            "port": self.port,
+            "target_id": tid,
+            "keepalive_created": keepalive_created,
+        }
+
+    def navigate_tab(self, action: str, tab: Optional[str] = None, url: Optional[str] = None) -> Dict[str, Any]:
+        """操控分頁導覽：back | forward | reload | goto（非網址自動轉 Google 搜尋）"""
+        if self.port != CDP_PORT:
+            raise PermissionError("僅允許操控互動瀏覽器實例 (9223) 導覽")
+        self.ensure_chrome()
+        tid = self._pick_target(tab)["id"]
+        op = (action or "").strip().lower()
+        with self.connect_target(tid, timeout=15.0) as session:
+            if op == "back":
+                hist = session.send("Page.getNavigationHistory", timeout=5.0)
+                idx = int(hist.get("currentIndex", 0))
+                entries = hist.get("entries") or []
+                if idx > 0 and idx - 1 < len(entries):
+                    session.send("Page.navigateToHistoryEntry", {"entryId": entries[idx - 1]["id"]}, timeout=8.0)
+                else:
+                    session.evaluate("window.history.back()", await_promise=False, timeout=3.0)
+                time.sleep(0.35)
+            elif op == "forward":
+                hist = session.send("Page.getNavigationHistory", timeout=5.0)
+                idx = int(hist.get("currentIndex", 0))
+                entries = hist.get("entries") or []
+                if idx + 1 < len(entries):
+                    session.send("Page.navigateToHistoryEntry", {"entryId": entries[idx + 1]["id"]}, timeout=8.0)
+                else:
+                    session.evaluate("window.history.forward()", await_promise=False, timeout=3.0)
+                time.sleep(0.35)
+            elif op == "reload":
+                session.send("Page.reload", {"ignoreCache": False}, timeout=10.0)
+                time.sleep(0.35)
+            elif op == "goto":
+                target_url = self.normalize_navigation_url(url or "")
+                session.navigate(target_url, wait_sec=0.8)
+                session.wait_for_ready(timeout=6.0)
+            else:
+                raise ValueError(f"不支援的導覽操作: {action}")
+
+            cur_url = session.get_url()
+            cur_title = session.get_title()
+
+        with self._stream_lock:
+            if self._stream_key(tid) in self._stream_cache:
+                self._stream_cache[self._stream_key(tid)]["updated_at"] = 0.0
+                self._stream_cache[self._stream_key(tid)]["url"] = cur_url
+                self._stream_cache[self._stream_key(tid)]["title"] = cur_title
+
+        return {
+            "ok": True,
+            "action": op,
+            "port": self.port,
+            "target_id": tid,
+            "session_id": f"{self.port}:{tid}",
+            "url": cur_url,
+            "title": cur_title,
+        }
 
     @classmethod
-    def discover_active_sessions(cls, include_thumbnails: bool = True) -> List[Dict[str, Any]]:
-        """同時盤點互動實例 (port=9223) 與巡檢實例 (port=9227)，方案 A 過濾空白頁與內部系統頁"""
-        instances = [
-            ("interactive", cls(port=CDP_PORT, profile_dir=PROFILE_DIR)),
-            ("patrol", cls.for_patrol()),
-        ]
+    def discover_active_sessions(
+        cls,
+        include_thumbnails: bool = True,
+        ports: Optional[Tuple[int, ...]] = None,
+    ) -> List[Dict[str, Any]]:
+        """預設僅盤點互動實例 (port=9223) 的有效 http(s) 分頁，排除空白頁、系統頁與 9227 背景巡檢實例"""
+        target_ports = ports if ports is not None else (CDP_PORT,)
+        instances: List[Tuple[str, "ChromeAssistantClient"]] = []
+        for p in target_ports:
+            if int(p) == PATROL_CDP_PORT:
+                instances.append(("patrol", cls.for_patrol()))
+            else:
+                instances.append(("interactive", cls(port=int(p), profile_dir=PROFILE_DIR)))
         sessions: List[Dict[str, Any]] = []
         for inst_name, inst_client in instances:
             if not inst_client.is_running():
@@ -736,7 +1050,6 @@ class ChromeAssistantClient:
                     }
                 )
         return sessions
-
 
     def is_running(self) -> bool:
         """檢查該 Port 是否已提供 CDP 服務"""

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 統一雙向瀏覽器中繼接手視窗：等比呈現 Chrome Screencast 即時畫面，支援點擊、長按、滑動捲動、文字輸入與一鍵接手暫停／交還助理
+/// 統一雙向瀏覽器中繼接手視窗：等比呈現 Chrome Screencast 即時畫面，支援點擊、長按、滑動捲動、雙指縮放、導覽網址列與分頁管理
 struct BrowserRelayTakeoverSheetView: View {
     let initialSession: BrowserSessionInfo
     @ObservedObject var coordinator: VoiceSessionCoordinator
@@ -12,14 +12,30 @@ struct BrowserRelayTakeoverSheetView: View {
     @State private var isLoadingFrame: Bool = true
     @State private var isSendingInput: Bool = false
     @State private var isTogglingTakeover: Bool = false
+    @State private var isNavigating: Bool = false
     @State private var textToSend: String = ""
+    @State private var addressInput: String = ""
+    @State private var isEditingAddress: Bool = false
     @State private var showKeyboardBar: Bool = false
     @State private var tapIndicator: CGPoint? = nil
     @State private var statusBanner: String? = nil
+    @State private var statusBannerIsError: Bool = false
+
+    // 純前端雙指縮放與放大平移狀態（1.0x ~ 3.0x）
+    @State private var zoomScale: CGFloat = 1.0
+    @GestureState private var pinchDelta: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @GestureState private var dragPanDelta: CGSize = .zero
+
     @FocusState private var isTextFieldFocused: Bool
+    @FocusState private var isAddressFieldFocused: Bool
 
     private let haptic = UIImpactFeedbackGenerator(style: .medium)
     private let softHaptic = UIImpactFeedbackGenerator(style: .light)
+
+    private var effectiveZoom: CGFloat {
+        min(3.0, max(1.0, zoomScale * pinchDelta))
+    }
 
     private var isTakenOver: Bool {
         takeoverState?.active ?? initialSession.takeover_active ?? (initialSession.status == "takeover")
@@ -43,24 +59,34 @@ struct BrowserRelayTakeoverSheetView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                // 1. 分頁資訊與人工接手狀態列
+            VStack(spacing: 10) {
+                // 1. 分頁資訊、導覽列與人工接手狀態列
                 headerCard
 
                 if let banner = statusBanner {
-                    Text(banner)
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.cyan)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.cyan.opacity(0.12))
-                        .cornerRadius(10)
+                    HStack(spacing: 6) {
+                        Image(systemName: statusBannerIsError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                            .font(.caption)
+                        Text(banner)
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundColor(statusBannerIsError ? .orange : .cyan)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background((statusBannerIsError ? Color.orange : Color.cyan).opacity(0.14))
+                    .cornerRadius(10)
                 }
 
-                // 2. 等比鎖定 Viewport 的即時瀏覽器畫面互動區
+                // 2. 等比鎖定 Viewport 的即時瀏覽器畫面互動區（支援 1.0x~3.0x 雙指縮放與精準 0.0~1.0 相對座標）
                 GeometryReader { geo in
                     let fitted = fittedSize(container: geo.size, ratio: aspectRatio)
+                    let curZoom = effectiveZoom
+                    let curOffset = clampedPanOffset(
+                        base: CGSize(width: panOffset.width + dragPanDelta.width, height: panOffset.height + dragPanDelta.height),
+                        fitted: fitted,
+                        scale: curZoom
+                    )
                     ZStack {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .fill(Color.white.opacity(0.04))
@@ -76,14 +102,24 @@ struct BrowserRelayTakeoverSheetView: View {
                                 .resizable()
                                 .aspectRatio(aspectRatio, contentMode: .fit)
                                 .frame(width: fitted.width, height: fitted.height)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .overlay(
                                     GeometryReader { imgGeo in
                                         Color.clear
                                             .contentShape(Rectangle())
                                             .gesture(
+                                                SpatialTapGesture(count: 2)
+                                                    .onEnded { _ in
+                                                        softHaptic.impactOccurred()
+                                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                                            zoomScale = 1.0
+                                                            panOffset = .zero
+                                                        }
+                                                    }
+                                            )
+                                            .gesture(
                                                 SpatialTapGesture()
                                                     .onEnded { value in
+                                                        // GeometryReader 內嵌於經過 scaleEffect/offset 的視圖內，value.location 即為未縮放原圖局部座標
                                                         let rx = clamp01(value.location.x / max(1, imgGeo.size.width))
                                                         let ry = clamp01(value.location.y / max(1, imgGeo.size.height))
                                                         showTapFeedback(at: value.location)
@@ -103,13 +139,26 @@ struct BrowserRelayTakeoverSheetView: View {
                                                     }
                                             )
                                             .simultaneousGesture(
-                                                DragGesture(minimumDistance: 24)
+                                                DragGesture(minimumDistance: 20)
+                                                    .updating($dragPanDelta) { value, state, _ in
+                                                        if zoomScale > 1.02 {
+                                                            state = value.translation
+                                                        }
+                                                    }
                                                     .onEnded { value in
-                                                        let rx = clamp01(value.startLocation.x / max(1, imgGeo.size.width))
-                                                        let ry = clamp01(value.startLocation.y / max(1, imgGeo.size.height))
-                                                        let dx = -Double(value.translation.width) * 1.4
-                                                        let dy = -Double(value.translation.height) * 1.4
-                                                        Task { await sendScroll(rx: rx, ry: ry, deltaX: dx, deltaY: dy) }
+                                                        if zoomScale > 1.02 {
+                                                            let nextOffset = CGSize(
+                                                                width: panOffset.width + value.translation.width,
+                                                                height: panOffset.height + value.translation.height
+                                                            )
+                                                            panOffset = clampedPanOffset(base: nextOffset, fitted: fitted, scale: zoomScale)
+                                                        } else {
+                                                            let rx = clamp01(value.startLocation.x / max(1, imgGeo.size.width))
+                                                            let ry = clamp01(value.startLocation.y / max(1, imgGeo.size.height))
+                                                            let dx = -Double(value.translation.width) * 1.4
+                                                            let dy = -Double(value.translation.height) * 1.4
+                                                            Task { await sendScroll(rx: rx, ry: ry, deltaX: dx, deltaY: dy) }
+                                                        }
                                                     }
                                             )
                                             .overlay(alignment: .topLeading) {
@@ -124,6 +173,27 @@ struct BrowserRelayTakeoverSheetView: View {
                                             }
                                     }
                                 )
+                                .scaleEffect(curZoom)
+                                .offset(curOffset)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .simultaneousGesture(
+                                    MagnificationGesture()
+                                        .updating($pinchDelta) { value, state, _ in
+                                            state = value
+                                        }
+                                        .onEnded { value in
+                                            let nextZoom = min(3.0, max(1.0, zoomScale * value))
+                                            withAnimation(.easeOut(duration: 0.15)) {
+                                                zoomScale = nextZoom
+                                                if nextZoom <= 1.02 {
+                                                    zoomScale = 1.0
+                                                    panOffset = .zero
+                                                } else {
+                                                    panOffset = clampedPanOffset(base: panOffset, fitted: fitted, scale: nextZoom)
+                                                }
+                                            }
+                                        }
+                                )
                         } else if isLoadingFrame {
                             VStack(spacing: 10) {
                                 ProgressView()
@@ -137,18 +207,43 @@ struct BrowserRelayTakeoverSheetView: View {
                                 Image(systemName: "safari")
                                     .font(.system(size: 28))
                                     .foregroundColor(.secondary)
-                                Text("目前無法取得即時畫面，請點擊右上重整")
+                                Text("目前無法取得即時畫面，請點擊重整按鈕")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                         }
 
-                        if isSendingInput {
+                        if curZoom > 1.02 {
+                            VStack {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        softHaptic.impactOccurred()
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            zoomScale = 1.0
+                                            panOffset = .zero
+                                        }
+                                    } label: {
+                                        Text(String(format: "%.1fx 還原", curZoom))
+                                            .font(.caption2.weight(.bold))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(.ultraThinMaterial)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(10)
+                                }
+                                Spacer()
+                            }
+                        }
+
+                        if isSendingInput || isNavigating {
                             VStack {
                                 Spacer()
                                 HStack(spacing: 6) {
                                     ProgressView().controlSize(.mini).tint(.white)
-                                    Text("正在同步操作至 Mac mini Chrome...")
+                                    Text(isNavigating ? "正在載入目標網頁..." : "正在同步操作至 Mac mini Chrome...")
                                         .font(.caption2.weight(.semibold))
                                 }
                                 .padding(.horizontal, 12)
@@ -211,24 +306,34 @@ struct BrowserRelayTakeoverSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Task { await refreshFrame() }
+                    Button(role: .destructive) {
+                        Task { await closeCurrentTab() }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Label("關閉分頁", systemImage: "xmark.circle.fill")
+                            .foregroundColor(.red)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("關閉") {
+                    Button("完成") {
                         dismiss()
                     }
                     .bold()
                 }
             }
             .task {
+                addressInput = initialSession.url
+                // 進入接手視窗即於背景自動暫停背景自動化，避免點擊時同步阻塞等待
+                if !isTakenOver {
+                    Task {
+                        if let st = await coordinator.apiClient.pauseBrowserForTakeover(sessionId: initialSession.session_id) {
+                            takeoverState = st
+                        }
+                    }
+                }
                 await refreshFrame()
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    if !isSendingInput {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    if !isSendingInput && !isNavigating {
                         await refreshFrame(silent: true)
                     }
                 }
@@ -244,14 +349,14 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private var headerCard: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Text(initialSession.displayInstanceBadge)
                     .font(.caption2.weight(.bold))
-                    .foregroundColor(initialSession.port == 9227 ? .orange : .cyan)
+                    .foregroundColor(.cyan)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
-                    .background((initialSession.port == 9227 ? Color.orange : Color.cyan).opacity(0.16))
+                    .background(Color.cyan.opacity(0.16))
                     .clipShape(Capsule())
 
                 Text(isTakenOver ? "人工接手中（背景腳本已暫停）" : "助理即時畫面同步")
@@ -259,17 +364,88 @@ struct BrowserRelayTakeoverSheetView: View {
                     .foregroundColor(isTakenOver ? .orange : .green)
 
                 Spacer()
+
+                Text(displayTitle)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
 
-            Text(displayTitle)
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(.primary)
-                .lineLimit(1)
+            // 導覽與可編輯網址列：上一頁 / 下一頁 / 重整 / 網址輸入
+            HStack(spacing: 6) {
+                Button {
+                    softHaptic.impactOccurred()
+                    Task { await triggerNavigate(action: "back") }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .disabled(isNavigating)
 
-            Text(displayUrl)
-                .font(.caption2.monospaced())
-                .foregroundColor(.secondary)
-                .lineLimit(1)
+                Button {
+                    softHaptic.impactOccurred()
+                    Task { await triggerNavigate(action: "forward") }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .disabled(isNavigating)
+
+                Button {
+                    softHaptic.impactOccurred()
+                    Task { await triggerNavigate(action: "reload") }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.bold))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .disabled(isNavigating)
+
+                HStack(spacing: 4) {
+                    TextField("輸入網址或 Google 搜尋關鍵字...", text: $addressInput, onEditingChanged: { editing in
+                        isEditingAddress = editing
+                    })
+                    .font(.caption2.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .keyboardType(.URL)
+                    .submitLabel(.go)
+                    .focused($isAddressFieldFocused)
+                    .onSubmit {
+                        Task { await submitAddressBar() }
+                    }
+
+                    if isEditingAddress && !addressInput.isEmpty {
+                        Button {
+                            addressInput = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(Color.black.opacity(0.28))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(isAddressFieldFocused ? Color.cyan.opacity(0.7) : Color.white.opacity(0.12), lineWidth: 0.8)
+                )
+                .cornerRadius(7)
+            }
         }
         .padding(10)
         .background(Color.white.opacity(0.05))
@@ -343,6 +519,16 @@ struct BrowserRelayTakeoverSheetView: View {
         }
     }
 
+    private func clampedPanOffset(base: CGSize, fitted: CGSize, scale: CGFloat) -> CGSize {
+        guard scale > 1.01 else { return .zero }
+        let maxX = fitted.width * (scale - 1.0) * 0.5
+        let maxY = fitted.height * (scale - 1.0) * 0.5
+        return CGSize(
+            width: min(maxX, max(-maxX, base.width)),
+            height: min(maxY, max(-maxY, base.height))
+        )
+    }
+
     private func showTapFeedback(at point: CGPoint) {
         softHaptic.impactOccurred()
         tapIndicator = point
@@ -351,10 +537,18 @@ struct BrowserRelayTakeoverSheetView: View {
         }
     }
 
+    private func showBanner(_ text: String, isError: Bool = false) {
+        statusBannerIsError = isError
+        statusBanner = text
+    }
+
     private func refreshFrame(silent: Bool = false) async {
         if !silent { isLoadingFrame = true }
         if let frame = await coordinator.apiClient.fetchBrowserScreencastFrame(sessionId: initialSession.session_id) {
             currentFrame = frame
+            if !isEditingAddress && !frame.url.isEmpty {
+                addressInput = frame.url
+            }
             if let tk = frame.takeover {
                 takeoverState = tk
             }
@@ -365,11 +559,6 @@ struct BrowserRelayTakeoverSheetView: View {
     private func sendTap(rx: Double, ry: Double, kind: String) async {
         isSendingInput = true
         defer { isSendingInput = false }
-        if !isTakenOver {
-            if let st = await coordinator.apiClient.pauseBrowserForTakeover(sessionId: initialSession.session_id) {
-                takeoverState = st
-            }
-        }
         let ok = await coordinator.apiClient.sendBrowserInput(
             sessionId: initialSession.session_id,
             kind: kind,
@@ -378,8 +567,11 @@ struct BrowserRelayTakeoverSheetView: View {
             holdMs: kind == "long_press" ? 650 : 50
         )
         if ok {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if statusBannerIsError { statusBanner = nil }
+            try? await Task.sleep(nanoseconds: 140_000_000)
             await refreshFrame(silent: true)
+        } else {
+            showBanner("點擊操作同步失敗，請確認瀏覽器分頁連線後重試", isError: true)
         }
     }
 
@@ -395,8 +587,11 @@ struct BrowserRelayTakeoverSheetView: View {
             deltaY: deltaY
         )
         if ok {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if statusBannerIsError { statusBanner = nil }
+            try? await Task.sleep(nanoseconds: 140_000_000)
             await refreshFrame(silent: true)
+        } else {
+            showBanner("畫面捲動同步失敗，請稍後重試", isError: true)
         }
     }
 
@@ -412,8 +607,11 @@ struct BrowserRelayTakeoverSheetView: View {
         )
         if ok {
             textToSend = ""
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if statusBannerIsError { statusBanner = nil }
+            try? await Task.sleep(nanoseconds: 140_000_000)
             await refreshFrame(silent: true)
+        } else {
+            showBanner("文字送出失敗，請確認網頁輸入框已聚焦", isError: true)
         }
     }
 
@@ -426,8 +624,48 @@ struct BrowserRelayTakeoverSheetView: View {
             key: key
         )
         if ok {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            if statusBannerIsError { statusBanner = nil }
+            try? await Task.sleep(nanoseconds: 140_000_000)
             await refreshFrame(silent: true)
+        } else {
+            showBanner("按鍵指令送出失敗，請重試", isError: true)
+        }
+    }
+
+    private func triggerNavigate(action: String, url: String? = nil) async {
+        isNavigating = true
+        defer { isNavigating = false }
+        let res = await coordinator.apiClient.navigateBrowserSession(
+            sessionId: initialSession.session_id,
+            action: action,
+            url: url
+        )
+        if res.ok {
+            if statusBannerIsError { statusBanner = nil }
+            if let updatedUrl = res.url, !updatedUrl.isEmpty {
+                addressInput = updatedUrl
+            }
+            await refreshFrame(silent: true)
+        } else {
+            showBanner("頁面導覽失敗，請確認網址或網路狀態", isError: true)
+        }
+    }
+
+    private func submitAddressBar() async {
+        let raw = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        isAddressFieldFocused = false
+        await triggerNavigate(action: "goto", url: raw)
+    }
+
+    private func closeCurrentTab() async {
+        haptic.impactOccurred()
+        let ok = await coordinator.apiClient.closeBrowserSession(sessionId: initialSession.session_id)
+        if ok {
+            coordinator.activeBrowserSessions.removeAll { $0.session_id == initialSession.session_id }
+            dismiss()
+        } else {
+            showBanner("關閉分頁失敗，請重試", isError: true)
         }
     }
 
@@ -437,19 +675,19 @@ struct BrowserRelayTakeoverSheetView: View {
         if isTakenOver {
             if let st = await coordinator.apiClient.resumeBrowserFromTakeover(sessionId: initialSession.session_id) {
                 takeoverState = st
-                statusBanner = "✅ 已交還控制權，背景自動化腳本恢復執行"
+                showBanner("✅ 已交還控制權，背景自動化腳本恢復執行", isError: false)
             }
         } else {
             if let st = await coordinator.apiClient.pauseBrowserForTakeover(sessionId: initialSession.session_id) {
                 takeoverState = st
-                statusBanner = "✋ 已進入人工接手模式，可直接在上方畫面點擊、滑動或輸入"
+                showBanner("✋ 已進入人工接手模式，可直接在上方畫面點擊、滑動或輸入", isError: false)
             }
         }
         await refreshFrame(silent: true)
     }
 }
 
-/// 入口一總覽面板：列出互動實例 (9223) 與背景巡檢實例 (9227) 所有有效 http(s) 分頁縮圖與接手入口
+/// 入口一總覽面板：僅列出互動實例 (9223) 有效 http(s) 分頁，支援按鈕與左滑直接關閉及「＋ 新開分頁」
 struct BrowserSessionsOverviewSheet: View {
     @ObservedObject var coordinator: VoiceSessionCoordinator
     let onSelectSession: (BrowserSessionInfo) -> Void
@@ -458,54 +696,91 @@ struct BrowserSessionsOverviewSheet: View {
     @State private var sessions: [BrowserSessionInfo] = []
     @State private var thumbnails: [String: Data] = [:]
     @State private var isLoading: Bool = true
+    @State private var isOpeningTab: Bool = false
+    @State private var actionErrorMessage: String? = nil
+
+    private let haptic = UIImpactFeedbackGenerator(style: .medium)
 
     var body: some View {
         NavigationStack {
             Group {
                 if isLoading && sessions.isEmpty {
-                    ProgressView("掃描開啟中的瀏覽器分頁...")
+                    ProgressView("掃描開啟中的互動瀏覽器分頁...")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if sessions.isEmpty {
-                    ContentUnavailableView(
-                        "目前無運作中的網頁分頁",
-                        systemImage: "safari",
-                        description: Text("互動瀏覽器 (9223) 與背景巡檢 (9227) 目前皆無開啟中的 http(s) 網頁。")
-                    )
+                    ContentUnavailableView {
+                        Label("目前無開啟中的網頁分頁", systemImage: "safari")
+                    } description: {
+                        Text("互動瀏覽器 (9223) 目前無开启中的 http(s) 網頁，可點擊下方按鈕立即開啟新分頁。")
+                    } actions: {
+                        Button {
+                            Task { await openNewTabAndEnter() }
+                        } label: {
+                            Label("新開分頁", systemImage: "plus")
+                                .font(.subheadline.weight(.bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        .disabled(isOpeningTab)
+                    }
                 } else {
                     List {
+                        if let err = actionErrorMessage {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
                         ForEach(sessions) { session in
-                            Button {
-                                onSelectSession(session)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    thumbnailBox(for: session)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            Text(session.displayInstanceBadge)
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundColor(session.port == 9227 ? .orange : .cyan)
-                                            if session.takeover_active == true {
-                                                Text("人工接手中")
+                            HStack(spacing: 12) {
+                                Button {
+                                    onSelectSession(session)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        thumbnailBox(for: session)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(session.displayInstanceBadge)
                                                     .font(.caption2.weight(.bold))
-                                                    .foregroundColor(.orange)
+                                                    .foregroundColor(.cyan)
+                                                if session.takeover_active == true {
+                                                    Text("人工接手中")
+                                                        .font(.caption2.weight(.bold))
+                                                        .foregroundColor(.orange)
+                                                }
                                             }
+                                            Text(session.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+                                            Text(session.url)
+                                                .font(.caption2.monospaced())
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(1)
                                         }
-                                        Text(session.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundColor(.primary)
-                                            .lineLimit(1)
-                                        Text(session.url)
-                                            .font(.caption2.monospaced())
-                                            .foregroundColor(.secondary)
-                                            .lineLimit(1)
+                                        Spacer()
                                     }
-                                    Spacer()
-                                    Image(systemName: "hand.tap.fill")
-                                        .foregroundColor(.cyan)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.vertical, 4)
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    Task { await closeSessionDirectly(session) }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.title3)
+                                        .foregroundColor(.secondary)
+                                        .padding(4)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.vertical, 4)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    Task { await closeSessionDirectly(session) }
+                                } label: {
+                                    Label("關閉", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                     .listStyle(.insetGrouped)
@@ -516,7 +791,22 @@ struct BrowserSessionsOverviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { Task { await reload() } } label: { Image(systemName: "arrow.clockwise") }
+                    HStack(spacing: 12) {
+                        Button { Task { await reload() } } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Button {
+                            Task { await openNewTabAndEnter() }
+                        } label: {
+                            if isOpeningTab {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("新開分頁", systemImage: "plus")
+                                    .font(.caption.weight(.bold))
+                            }
+                        }
+                        .disabled(isOpeningTab)
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }.bold()
@@ -540,6 +830,32 @@ struct BrowserSessionsOverviewSheet: View {
                 .fill(Color.white.opacity(0.08))
                 .frame(width: 72, height: 48)
                 .overlay(Image(systemName: "globe").foregroundColor(.secondary))
+        }
+    }
+
+    private func closeSessionDirectly(_ target: BrowserSessionInfo) async {
+        haptic.impactOccurred()
+        let ok = await coordinator.apiClient.closeBrowserSession(sessionId: target.session_id)
+        if ok {
+            actionErrorMessage = nil
+            sessions.removeAll { $0.session_id == target.session_id }
+            coordinator.activeBrowserSessions.removeAll { $0.session_id == target.session_id }
+        } else {
+            actionErrorMessage = "關閉分頁失敗，請重試"
+        }
+    }
+
+    private func openNewTabAndEnter() async {
+        haptic.impactOccurred()
+        isOpeningTab = true
+        defer { isOpeningTab = false }
+        if let created = await coordinator.apiClient.openBrowserSession(url: "https://www.google.com") {
+            actionErrorMessage = nil
+            sessions.insert(created, at: 0)
+            coordinator.activeBrowserSessions = sessions
+            onSelectSession(created)
+        } else {
+            actionErrorMessage = "開啟新分頁失敗，請確認互動瀏覽器連線"
         }
     }
 
