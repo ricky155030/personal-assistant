@@ -151,3 +151,58 @@ def test_workers_api_endpoints_spawn_log_and_close(tmp_path, monkeypatch):
         assert close_data["closed"] is True
         assert close_data["close_reason"] == "manual_close"
         assert any(h.get("agent") == wid and h.get("close_reason") == "manual_close" for h in close_data["history"])
+
+
+def test_run_worker_lifecycle_qa_merge_and_report_params(tmp_path, monkeypatch):
+    """驗證 _run_worker_lifecycle 正確傳遞 git_evidence 與 trigger_brain_completion_report 參數"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    wm = WorkerManager(idle_timeout_seconds=60)
+
+    w = ResidentAcpWorker(
+        worker_id="backlog-test01",
+        cwd=str(tmp_path),
+        orig_cwd=str(tmp_path),
+        repo_cwd=str(tmp_path),
+        worktree_branch="feat/test-branch",
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="測試任務",
+        task_title="測試任務",
+        task_prompt="實作功能",
+        criteria="通過測試",
+        auto_review=True,
+    )
+
+    captured = {}
+
+    def _fake_review(**kwargs):
+        captured["review"] = kwargs
+        return {"verdict": "PASS", "feedback": "", "summary": "OK"}
+
+    def _fake_merge(**kwargs):
+        captured["merge"] = kwargs
+        return {"success": True, "head_commit": "abcdef123456"}
+
+    def _fake_report(**kwargs):
+        captured["report"] = kwargs
+        return True
+
+    with patch.object(w, "start", return_value="sess-1"), \
+         patch.object(w, "run_prompt", return_value={"reply": "已完成全部實作與驗證", "tool_calls": ["edit"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff evidence"), \
+         patch("scripts.herdr_coordinator.review_worker_output", side_effect=_fake_review), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", side_effect=_fake_merge), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=_fake_report):
+        wm._run_worker_lifecycle(w, "實作功能")
+
+    assert captured["review"]["git_evidence"] == "diff evidence"
+    assert "workspace_evidence" not in captured["review"]
+    assert captured["merge"]["branch_name"] == "feat/test-branch"
+    assert captured["report"]["display_title"] == "測試任務"
+    assert captured["report"]["worker_output"]
+    assert w.status == "idle"
+    assert "commit:abcdef1234" in w.artifacts

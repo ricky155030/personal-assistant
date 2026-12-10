@@ -817,91 +817,103 @@ class WorkerManager:
                 )
                 return
 
-            # QA Review loop for coding/backlog tasks with criteria
-            if worker.auto_review and worker.criteria and worker.worker_role in ("coding", "backlog"):
-                evidence = collect_workspace_evidence(worker.cwd)
-                review = review_worker_output(
-                    task_prompt=worker.task_prompt,
-                    criteria=worker.criteria,
-                    turn_data={"latest_reply": reply, "tool_calls": turn.get("tool_calls") or []},
-                    workspace_evidence=evidence,
-                )
-                if review.get("verdict") == "REJECT":
-                    if worker.retry_count < worker.max_retries:
-                        worker.retry_count += 1
-                        worker.status = "retrying"
-                        worker.reject_reason = str(review.get("feedback") or "未通過驗收")
-                        self._sync_action_queue(
-                            worker,
-                            status="retrying",
-                            question_text=f"🔁 驗收打回重修 ({worker.retry_count}/{worker.max_retries})",
-                            live_preview=f"打回原因：{worker.reject_reason[:90]}",
-                        )
-                        current_prompt = f"【驗收打回重修 {worker.retry_count}/{worker.max_retries}】\n{worker.reject_reason}\n請修復並再次驗證。"
-                        continue
-                    else:
+            try:
+                # QA Review loop for coding/backlog tasks with criteria
+                if worker.auto_review and worker.criteria and worker.worker_role in ("coding", "backlog"):
+                    evidence = collect_workspace_evidence(worker.cwd)
+                    review = review_worker_output(
+                        task_prompt=worker.task_prompt,
+                        criteria=worker.criteria,
+                        turn_data={"latest_reply": reply, "tool_calls": turn.get("tool_calls") or []},
+                        git_evidence=evidence,
+                        agent=worker.worker_id,
+                        display_title=worker.name,
+                        retries_used=worker.retry_count,
+                        max_retries=worker.max_retries,
+                        cwd=worker.cwd,
+                    )
+                    if review.get("verdict") == "REJECT":
+                        if worker.retry_count < worker.max_retries:
+                            worker.retry_count += 1
+                            worker.status = "retrying"
+                            worker.reject_reason = str(review.get("feedback") or "未通過驗收")
+                            self._sync_action_queue(
+                                worker,
+                                status="retrying",
+                                question_text=f"🔁 驗收打回重修 ({worker.retry_count}/{worker.max_retries})",
+                                live_preview=f"打回原因：{worker.reject_reason[:90]}",
+                            )
+                            current_prompt = f"【驗收打回重修 {worker.retry_count}/{worker.max_retries}】\n{worker.reject_reason}\n請修復並再次驗證。"
+                            continue
+                        else:
+                            worker.mark_idle()
+                            worker.summary = extract_completion_summary(reply) or worker.reject_reason
+                            self._sync_action_queue(
+                                worker,
+                                status="needs_attention",
+                                question_text="⚠️ 已達最大重修次數仍未通過驗收",
+                                summary=worker.summary,
+                                live_preview="⚠️ 已達最大重修次數，請主人介入檢閱",
+                            )
+                            return
+
+                # Merge worktree if isolated
+                if worker.worktree_branch and worker.repo_cwd:
+                    merge_res = merge_and_cleanup_worktree(
+                        worktree_cwd=worker.cwd,
+                        repo_cwd=worker.repo_cwd,
+                        branch_name=worker.worktree_branch,
+                    )
+                    if not merge_res.get("success"):
                         worker.mark_idle()
-                        worker.summary = extract_completion_summary(reply) or worker.reject_reason
+                        worker.summary = f"Worktree 自動合流衝突：{merge_res.get('error', '')}"
                         self._sync_action_queue(
                             worker,
                             status="needs_attention",
-                            question_text="⚠️ 已達最大重修次數仍未通過驗收",
+                            question_text=f"⚠️ 分支 `{worker.worktree_branch}` 合流衝突，請主人介入",
                             summary=worker.summary,
-                            live_preview="⚠️ 已達最大重修次數，請主人介入檢閱",
                         )
                         return
+                    if merge_res.get("head_commit"):
+                        worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
 
-            # Merge worktree if isolated
-            if worker.worktree_branch and worker.repo_cwd:
-                merge_res = merge_and_cleanup_worktree(
-                    worktree_cwd=worker.cwd,
-                    repo_cwd=worker.repo_cwd,
-                    branch_name=worker.worktree_branch,
+                # Task completed! Summarize, mark idle (resident), and notify main brain immediately
+                summary = extract_completion_summary(reply) or reply[:500] or "任務已完成"
+                worker.summary = summary
+                worker.rounds.append({
+                    "round_no": len(worker.rounds) + 1,
+                    "task_prompt": current_prompt[:300],
+                    "summary": summary[:600],
+                    "completed_at": datetime.now().isoformat(),
+                    "tool_count": len(turn.get("tool_calls") or []),
+                })
+                worker.mark_idle()
+                self._sync_action_queue(
+                    worker,
+                    status="idle",
+                    question_text="✅ 任務完成，Worker 長駐待命中（超時將自動回收）",
+                    summary=summary,
+                    live_preview="✅ 已通知主大腦統整結果；長駐待命可隨時追問或手動關閉",
                 )
-                if not merge_res.get("success"):
-                    worker.mark_idle()
-                    worker.summary = f"Worktree 自動合流衝突：{merge_res.get('error', '')}"
-                    self._sync_action_queue(
-                        worker,
-                        status="needs_attention",
-                        question_text=f"⚠️ 分支 `{worker.worktree_branch}` 合流衝突，請主人介入",
-                        summary=worker.summary,
-                    )
-                    return
-                if merge_res.get("head_commit"):
-                    worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
-
-            # Task completed! Summarize, mark idle (resident), and notify main brain immediately
-            summary = extract_completion_summary(reply) or reply[:500] or "任務已完成"
-            worker.summary = summary
-            worker.rounds.append({
-                "round_no": len(worker.rounds) + 1,
-                "task_prompt": current_prompt[:300],
-                "summary": summary[:600],
-                "completed_at": datetime.now().isoformat(),
-                "tool_count": len(turn.get("tool_calls") or []),
-            })
-            worker.mark_idle()
-            self._sync_action_queue(
-                worker,
-                status="idle",
-                question_text="✅ 任務完成，Worker 長駐待命中（超時將自動回收）",
-                summary=summary,
-                live_preview="✅ 已通知主大腦統整結果；長駐待命可隨時追問或手動關閉",
-            )
-            trigger_brain_completion_report(
-                agent=worker.worker_id,
-                title=worker.name,
-                task_prompt=worker.task_prompt,
-                summary=summary,
-                tool_count=len(worker.tool_calls),
-                elapsed_seconds=int(max(0, time.time() - worker.started_ts)),
-                cwd=worker.orig_cwd,
-                batch_id=batch_id,
-                batch_total=batch_total,
-            )
-            return
-
+                trigger_brain_completion_report(
+                    agent=worker.worker_id,
+                    display_title=worker.name,
+                    task_prompt=worker.task_prompt,
+                    worker_output=summary,
+                    is_error=False,
+                )
+                return
+            except Exception as exc:
+                worker.mark_idle()
+                worker.summary = f"任務收尾異常：{exc}"
+                self._sync_action_queue(
+                    worker,
+                    status="needs_attention",
+                    question_text=f"⚠️ 任務收尾流程異常：{exc}",
+                    summary=worker.summary,
+                    live_preview=f"⚠️ 收尾異常：{str(exc)[:80]}",
+                )
+                return
     def relay_to_worker(self, worker_id: str, answer: str, fallback_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Send an answer or follow-up prompt directly to a resident (or resumable) worker."""
         worker = self.get_worker(worker_id)
