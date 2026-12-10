@@ -1,8 +1,11 @@
 """Tests for Shopee seller pure native CDP refactor, login/OTP gate, self-healing & live matching."""
 
 import ast
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -1672,3 +1675,111 @@ def test_autofill_selector_waits_for_disabled_and_clicks_inner_eds_selector():
     assert len(unresolved_fail) == 1
     assert unresolved_fail[0]["label"] == "限制級商品"
     assert saved_rules == []
+
+
+def test_embedded_js_syntax_gate():
+    """AST-scan all standalone embedded JS arrow functions in shopee_tool.py for raw newlines in quotes and Node new Function compilation."""
+    source = SHOPEE_TOOL_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SHOPEE_TOOL_PATH))
+    parent_map = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+    arrow_re = re.compile(r"^(async\s+)?(\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>")
+    # Match JS comments and string literals so apostrophes in comments or backtick templates don't false-positive.
+    js_token_re = re.compile(
+        r"//[^\n]*"
+        r"|/\*[\s\S]*?\*/"
+        r"|`(?:\\[\s\S]|[^`\\])*`"
+        r"|\"(?:\\[\s\S]|[^\"\\])*\""
+        r"|'(?:\\[\s\S]|[^'\\])*'"
+    )
+
+    js_snippets = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if isinstance(parent_map.get(node), ast.JoinedStr):
+                continue
+            stripped = node.value.lstrip()
+            if arrow_re.match(stripped):
+                js_snippets.append((node.lineno, node.value))
+
+    assert len(js_snippets) >= 30, f"Expected >= 30 embedded JS arrow functions, found {len(js_snippets)}"
+
+    # (a) Deterministic check: no single-quoted or double-quoted JS string may contain a raw newline.
+    bad_quotes = []
+    for lineno, code in js_snippets:
+        for match in js_token_re.finditer(code):
+            tok = match.group(0)
+            if tok[0] in ("'", '"') and ("\n" in tok or "\r" in tok):
+                bad_quotes.append((lineno, tok))
+    assert not bad_quotes, f"Found unescaped newline inside quoted JS string: {bad_quotes}"
+
+    # Verify OPTIONS_JS specifically preserves escaped \\n in JS source.
+    assert any("!t.includes('\\n')" in code for _, code in js_snippets)
+
+    # (b) If node is installed, validate every standalone JS snippet compiles via new Function.
+    node_bin = shutil.which("node")
+    if node_bin:
+        payload = json.dumps([{"lineno": ln, "code": code} for ln, code in js_snippets])
+        node_script = (
+            "const items = JSON.parse(process.argv[1]);"
+            "const errs = [];"
+            "for (const it of items) {"
+            "  try { new Function('return (' + it.code + ')'); }"
+            "  catch (e) { errs.push({ lineno: it.lineno, error: e.message }); }"
+            "}"
+            "if (errs.length) { console.error(JSON.stringify(errs)); process.exit(1); }"
+        )
+        proc = subprocess.run([node_bin, "-e", node_script, payload], capture_output=True, text=True)
+        assert proc.returncode == 0, f"Node.js JS syntax check failed: {proc.stderr.strip()}"
+
+
+def test_options_js_exception_logs_to_stderr(capsys, monkeypatch):
+    """Verify OPTIONS_JS evaluation errors are logged to sys.stderr instead of being silently swallowed."""
+    ns = _load_shopee_symbols(
+        "CONDITION_FIELD_SUBSTR",
+        "auto_fill_unresolved_attributes",
+        "is_condition_field",
+        "normalize_condition",
+        "safe_default_option",
+    )
+    monkeypatch.setattr(ns["time"], "sleep", lambda _s: None)
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_expand_draft_sections_and_attributes"] = lambda s: {}
+    ns["load_precheck_fields"] = lambda category_id=None: []
+    ns["load_attribute_rules"] = lambda category_id=None: {}
+    ns["_cdp_press_escape"] = lambda s: None
+
+    scan_calls = {"count": 0}
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "salesTab" in expr or "wRow" in expr or "route-portal-product" in expr:
+            return False
+        if "expectedPrice, expectedStock" in expr or "蝦皮支援物流" in expr:
+            return 0
+        if "forcedLabels" in expr:
+            scan_calls["count"] += 1
+            if scan_calls["count"] == 1:
+                return [{"label": "限制級商品", "widget": "selector", "value": "請選擇", "error": ""}]
+            return []
+        if "found: false, disabled: false" in expr:
+            return {"found": True, "disabled": False}
+        if "dispatchEvent(new MouseEvent('mousedown'" in expr:
+            return True
+        if "eds-popper" in expr and "AI 推薦選項" in expr:
+            raise RuntimeError("SyntaxError: Invalid or unexpected token")
+        return None
+
+    ns["_cdp_eval"] = _fake_eval
+
+    learned, unresolved = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "測試書籍",
+        category_id="100777",
+        condition="全新",
+    )
+
+    err = capsys.readouterr().err
+    assert "[SelfHealing] 讀取【限制級商品】下拉選項異常: SyntaxError: Invalid or unexpected token" in err
+    assert learned == {}
+    assert len(unresolved) == 1
+    assert unresolved[0]["label"] == "限制級商品"

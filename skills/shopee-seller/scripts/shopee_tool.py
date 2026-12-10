@@ -1696,7 +1696,7 @@ def auto_fill_unresolved_attributes(
         return list;
     }"""
 
-    OPTIONS_JS = """() => {
+    OPTIONS_JS = r"""() => {
         const out = [];
         const isVisible = (el) => {
             if (!el) return false;
@@ -1968,13 +1968,15 @@ def auto_fill_unresolved_attributes(
                     continue
                 try:
                     options = _cdp_eval(draft_page, OPTIONS_JS, await_promise=False, timeout=6.0) or []
-                except Exception:
+                except Exception as e:
+                    sys.stderr.write(f"[SelfHealing] 讀取【{field_name}】下拉選項異常: {e}\n")
                     options = []
                 if not options:
                     time.sleep(0.8)
                     try:
                         options = _cdp_eval(draft_page, OPTIONS_JS, await_promise=False, timeout=6.0) or []
-                    except Exception:
+                    except Exception as e:
+                        sys.stderr.write(f"[SelfHealing] 讀取【{field_name}】下拉選項異常: {e}\n")
                         options = []
                 if not options:
                     still_open.append({**f, "note": "選項讀不到（可能 lazy-load），已跳過不硬點"})
