@@ -133,24 +133,22 @@ def run_worker(payload_file: str, task_id: str):
         login_probe = shopee_tool.ensure_shopee_logged_in()
         print(f"✅ 賣家中心登入狀態就緒: {login_probe.get('url', '')}")
 
-        # 自動保障：若商品尚未配置官方白底宣傳照（cover_ 開頭），自動依標題檢索 1 張高清官方封面照置於 Slot 1
+        # 自動保障：僅在商品完全未提供任何圖片時，才依標題檢索 1 張高清官方封面照置於 Slot 1（避免覆蓋實拍首圖）
         for it in items:
-            cur_images = it.get("images", [])
-            has_cover = any("cover_" in str(img) for img in cur_images)
-            if not has_cover and it.get("title"):
+            cur_images = [img for img in (it.get("images") or []) if str(img).strip()]
+            if not cur_images and it.get("title"):
                 clean_title = re.sub(r'[【】\[\]（）()_—\-\s]+', ' ', it["title"]).strip()
                 words = [w for w in clean_title.split() if w not in {'全新現貨', '現貨', '全新', '正版', '日本', '熱賣', '免運'}]
                 search_query = " ".join(words[:4]) if words else clean_title
-                print(f"[CoverAutoFetch] 自動為商品檢索官方清晰首圖: {search_query} ...")
+                print(f"[CoverAutoFetch] 商品無附圖，自動檢索官方清晰首圖: {search_query} ...")
                 try:
                     fetched = shopee_tool.fetch_best_cover_images(search_query, limit=1)
                     if fetched:
                         cover_path = fetched[0]["path"]
                         print(f"✅ 成功獲取官方高清首圖: {cover_path}，已置入 Slot 1 首圖！")
-                        it["images"] = [cover_path] + [img for img in cur_images if img != cover_path]
+                        it["images"] = [cover_path]
                 except Exception as cover_err:
                     print(f"[CoverAutoFetch] 官方圖檢索略過或失敗: {cover_err}")
-
         # 1. 產生 Excel (內部會自動進行平行圖床上傳)
         print("\n[步驟 1/3] 開始處理圖片平行上傳與生成批次 Excel...")
         excel_res = shopee_tool.export_items_to_excel(items, upload_images=True)
@@ -166,11 +164,11 @@ def run_worker(payload_file: str, task_id: str):
                 "condition": it.get("condition", ""),
                 "description": it.get("description", ""),
                 "price": it.get("price"),
+                "stock": it.get("stock"),
             }
             for it in items
             if it.get("title")
         ]
-        print(f"\n[步驟 2/3] 透過 Chrome-Assistant 連線蝦皮賣家中心執行匯入與自動發布 ({len(items)} 件商品)...")
         upload_res = shopee_tool.upload_excel_to_shopee(excel_path, timeout_sec=60, expected_title=all_titles, expected_meta=all_meta)
         print(f"✅ 上傳結果: {json.dumps(upload_res, ensure_ascii=False)}")
 

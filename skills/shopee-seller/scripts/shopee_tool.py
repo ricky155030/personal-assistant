@@ -1296,9 +1296,10 @@ def _dismiss_blocking_modals(draft_page) -> int:
         return 0
 
 
-def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id: Optional[str] = None, condition: Optional[str] = None, product_description: str = "") -> tuple:
+def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id: Optional[str] = None, condition: Optional[str] = None, product_description: str = "", price: Optional[Union[int, float]] = None, stock: Optional[int] = None) -> tuple:
     """
     純原生 CDP 自動巡檢草稿頁所有未填/報錯的必填欄位（支援新版 .attribute-container / .product-attribute-item-* 與舊版 .eds-form-item / .edit-row）。
+    同時支援捲動喚醒延遲載入的「銷售資訊」區塊並核對補齊價格與庫存。
     回傳 (learned_rules, unresolved_fields)：
       learned_rules: {欄位名: 選取值}（僅「驗證已選上」才會固化寫檔）
       unresolved_fields: [{label, widget, options, error}]（給 task JSON + Telegram 顯示）
@@ -1314,6 +1315,50 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
     )
     time.sleep(0.8)
 
+    # 1.5 銷售資訊延遲載入喚醒與價格/庫存防呆補填
+    try:
+        _cdp_eval(
+            draft_page,
+            """(expectedPrice, expectedStock) => {
+                const salesTab = Array.from(document.querySelectorAll('.eds-tabs__nav-tab, [role="tab"]')).find(t => (t.innerText || '').includes('銷售資訊'));
+                if (salesTab) { try { salesTab.click(); } catch (e) {} }
+                const salesPanel = document.querySelector('.product-sales-info');
+                if (salesPanel) { salesPanel.scrollIntoView({ behavior: 'instant', block: 'center' }); }
+                window.scrollBy(0, 400);
+                const panel = document.querySelector('.product-sales-info') || document.body;
+                const rows = Array.from(panel.querySelectorAll('.edit-row, .eds-form-item, .product-edit-form-item, [class*="sales-info"]'));
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                const setVal = (inp, val) => {
+                    if (!inp || val === null || val === undefined || val === '') return false;
+                    const cur = (inp.value || '').trim();
+                    if (cur && parseFloat(cur) > 0) return false;
+                    inp.focus();
+                    if (setter) setter.call(inp, String(val)); else inp.value = String(val);
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    inp.dispatchEvent(new Event('blur', { bubbles: true }));
+                    return true;
+                };
+                let updated = 0;
+                if (expectedPrice !== null && expectedPrice !== undefined) {
+                    const pRow = rows.find(r => (r.innerText || '').includes('價格') || (r.innerText || '').includes('售價'));
+                    const pInp = pRow ? pRow.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])') : panel.querySelector('input[placeholder*="價格"], input[placeholder*="金額"]');
+                    if (setVal(pInp, expectedPrice)) updated++;
+                }
+                const wantStock = (expectedStock !== null && expectedStock !== undefined) ? expectedStock : 1;
+                const sRow = rows.find(r => (r.innerText || '').includes('商品數量') || (r.innerText || '').includes('庫存'));
+                const sInp = sRow ? sRow.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])') : panel.querySelector('input[placeholder*="數量"], input[placeholder*="庫存"]');
+                if (setVal(sInp, wantStock)) updated++;
+                return updated;
+            }""",
+            price,
+            stock,
+            await_promise=False,
+            timeout=6.0,
+        )
+        time.sleep(0.5)
+    except Exception:
+        pass
     # 2. 重量防護：為空或 0 則補齊預設值，確保物流開關可正確展開
     try:
         _cdp_eval(
@@ -2314,6 +2359,7 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
     cond_map: dict = {}
     desc_map: dict = {}
     price_map: dict = {}
+    stock_map: dict = {}
     for m in (expected_meta or []):
         try:
             t = str(m.get("title", "")).strip()
@@ -2332,9 +2378,11 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                 if m.get("price") is not None:
                     price_map[t] = m.get("price")
                     price_map[t[:12]] = m.get("price")
+                if m.get("stock") is not None:
+                    stock_map[t] = m.get("stock")
+                    stock_map[t[:12]] = m.get("stock")
         except Exception:
             continue
-
     with cdp_client.session_lock("shopee-uploader", timeout=60.0):
         upload_tid = cdp_client.create_background_target("about:blank", background=True)
         draft_tid: Optional[str] = None
@@ -2500,11 +2548,17 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                                     product_info["category_id"] = cat_id
                                 item_cond = product_info.get("condition") or cond_map.get(item_title) or cond_map.get(item_title[:12])
                                 item_desc = product_info.get("description", "") or desc_map.get(item_title) or desc_map.get(item_title[:12]) or ""
-                                if product_info.get("price") is None:
-                                    product_info["price"] = price_map.get(item_title) or price_map.get(item_title[:12])
+                                item_price = product_info.get("price")
+                                if item_price is None:
+                                    item_price = price_map.get(item_title) or price_map.get(item_title[:12])
+                                    product_info["price"] = item_price
+                                item_stock = product_info.get("stock")
+                                if item_stock is None:
+                                    item_stock = stock_map.get(item_title) or stock_map.get(item_title[:12])
+                                    product_info["stock"] = item_stock
 
                                 learned_rules, unresolved = auto_fill_unresolved_attributes(
-                                    draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc
+                                    draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc, price=item_price, stock=item_stock
                                 )
                                 if learned_rules:
                                     product_info["learned_rules"] = learned_rules
@@ -2528,12 +2582,11 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                                     else:
                                         # 上架被擋：再自愈一輪（處理第一輪填完才長出來的連動欄位），重試一次
                                         second_learned, second_open = auto_fill_unresolved_attributes(
-                                            draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc
+                                            draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc, price=item_price, stock=item_stock
                                         )
                                         if second_learned:
                                             learned_rules.update(second_learned)
                                             product_info["learned_rules"] = learned_rules
-                                        if second_open:
                                             product_info["unresolved_fields"] = second_open
                                         for _retry in range(2):
                                             if product_info.get("is_published"):
