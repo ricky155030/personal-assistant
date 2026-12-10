@@ -6168,15 +6168,17 @@ private struct PendingActionsSheetView: View {
                                 }
                             }
                         }) {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 2.5) {
                                 Image(systemName: isCopied ? "checkmark" : "number")
-                                    .font(.system(size: 9, weight: .bold))
-                                Text(isCopied ? "已複製" : "#\(item.shortId)")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                Text(isCopied ? "已複製" : item.shortId)
                                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(isCopied ? .green : .white.opacity(0.88))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
                             .background(Capsule().fill(isCopied ? Color.green.opacity(0.18) : Color.white.opacity(0.1)))
                         }
                         .buttonStyle(.plain)
@@ -6186,81 +6188,105 @@ private struct PendingActionsSheetView: View {
                     Button(action: {
                         toggleCardExpansion(item, isHistoryTab: isHistoryTab)
                     }) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(st.label)
                                 .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundColor(st.color)
                                 .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
+                                .padding(.vertical, 2.5)
                                 .background(Capsule().fill(st.color.opacity(0.16)))
 
                             if !item.displayRoleBadge.isEmpty {
                                 Text(item.displayRoleBadge)
                                     .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(.white.opacity(0.85))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2.5)
                                     .background(Capsule().fill(Color.white.opacity(0.1)))
                             }
 
                             if !item.engine.isEmpty {
                                 Text(item.engine.uppercased())
                                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(.cyan.opacity(0.9))
                                     .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.vertical, 2.5)
                                     .background(Capsule().fill(Color.cyan.opacity(0.14)))
                             }
 
                             if !isHistoryTab && item.sessionAlive {
                                 Text("🟢 長駐")
                                     .font(.system(size: 9.5, weight: .bold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(.mint)
                                     .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.vertical, 2.5)
                                     .background(Capsule().fill(Color.mint.opacity(0.14)))
                             }
 
                             if item.roundNo > 1 {
                                 Text("第 \(item.roundNo) 輪")
                                     .font(.system(size: 10, weight: .bold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundColor(.cyan)
                                     .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.vertical, 2.5)
                                     .background(Capsule().fill(Color.cyan.opacity(0.16)))
                             }
+                        }
+                    }
+                    .buttonStyle(.plain)
 
+                    Spacer(minLength: 0)
+                }
+
+                // 第 3 層：輕量純文字指標列（建立時間 · 總耗時 · 工具次數 · 工作區路徑，徹底告別擠壓換行）
+                let totalElapsedStr = !item.isWorking ? formatElapsed(item.effectiveElapsedSeconds) : ""
+                let showTools = (isHistoryTab || item.isArchived || item.isCompleted) && item.toolCount > 0
+                if !timeLabel.isEmpty || !totalElapsedStr.isEmpty || showTools || showWorkspaceSubtitle {
+                    Button(action: {
+                        toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                    }) {
+                        HStack(spacing: 8) {
                             if !timeLabel.isEmpty {
                                 HStack(spacing: 3) {
                                     Image(systemName: "clock")
                                         .font(.system(size: 9.5))
                                     Text(timeLabel)
                                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .lineLimit(1)
                                 }
                                 .foregroundColor(.white.opacity(0.6))
                                 .fixedSize(horizontal: true, vertical: false)
                             }
 
-                            if !item.isWorking {
-                                let totalElapsedStr = formatElapsed(item.effectiveElapsedSeconds)
-                                if !totalElapsedStr.isEmpty {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "timer")
-                                            .font(.system(size: 9.5))
-                                        Text(totalElapsedStr)
-                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    }
-                                    .foregroundColor(.cyan.opacity(0.85))
-                                    .fixedSize(horizontal: true, vertical: false)
+                            if !totalElapsedStr.isEmpty {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "timer")
+                                        .font(.system(size: 9.5))
+                                    Text(totalElapsedStr)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
                                 }
+                                .foregroundColor(.cyan.opacity(0.85))
+                                .fixedSize(horizontal: true, vertical: false)
                             }
 
-                            if (isHistoryTab || item.isArchived || item.isCompleted) && item.toolCount > 0 {
+                            if showTools {
                                 HStack(spacing: 3) {
                                     Image(systemName: "wrench.and.screwdriver")
                                         .font(.system(size: 9))
                                     Text("\(item.toolCount) 次")
                                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .lineLimit(1)
                                 }
                                 .foregroundColor(.white.opacity(0.62))
                                 .fixedSize(horizontal: true, vertical: false)
@@ -6277,6 +6303,8 @@ private struct PendingActionsSheetView: View {
                                 }
                                 .foregroundColor(.white.opacity(0.55))
                             }
+
+                            Spacer(minLength: 0)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -6910,35 +6938,9 @@ private struct HerdrTerminalMonitorSheet: View {
 
                             Spacer()
                         }
-
-                        if !toolCalls.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 5) {
-                                    ForEach(Array(toolCalls.enumerated()), id: \.offset) { idx, toolName in
-                                        let isLatest = (idx == toolCalls.count - 1)
-                                        Text(toolName)
-                                            .font(.system(size: 11, weight: isLatest ? .bold : .medium, design: .monospaced))
-                                            .foregroundColor(isLatest ? .black : .cyan)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 3)
-                                            .background(
-                                                Capsule().fill(isLatest ? Color.cyan : Color.cyan.opacity(0.15))
-                                            )
-                                        if idx < toolCalls.count - 1 {
-                                            Image(systemName: "arrow.right")
-                                                .font(.system(size: 9, weight: .bold))
-                                                .foregroundColor(.white.opacity(0.45))
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            Text("尚無工具呼叫軌跡紀錄")
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.45))
-                        }
                     }
-                    .padding(12)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color.white.opacity(0.06))
