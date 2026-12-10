@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.16.1",
+          "buildVersion": "327",
+          "date": "2026-12-10T23:46:40Z",
+          "localizedDescription": "重新設計 Workers 卡片標籤防換行排版並移除終端機實況冗餘 tool use 膠囊列",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.1/MacMiniAssistant.ipa",
+          "size": 4559756,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.16.0",
-          "buildVersion": "325",
-          "date": "2026-12-10T15:39:33Z",
-          "localizedDescription": "升級 iOS 瀏覽器 9223 專屬顯示關閉、低延遲串流觸控與導覽縮放",
+          "buildVersion": "326",
+          "date": "2026-12-10T23:42:29Z",
+          "localizedDescription": "重新設計 Workers 卡片膠囊防換行排版並移除終端機實況冗餘 tool use 膠囊列",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.0/MacMiniAssistant.ipa",
-          "size": 4558460,
+          "size": 4559751,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "優化 iOS 回報卡片標頭布局：移除喇叭圖示並將標題獨立全寬顯示",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.30/MacMiniAssistant.ipa",
           "size": 6490051,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.29",
-          "buildVersion": "304",
-          "date": "2026-12-09T00:23:31Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.29/MacMiniAssistant.ipa",
-          "size": 5448327,
           "minOSVersion": "17.0"
         }
       ]
