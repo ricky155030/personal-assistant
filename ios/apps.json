@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.15.0",
+          "buildVersion": "324",
+          "date": "2026-12-10T14:34:30Z",
+          "localizedDescription": "新增 Workers 抽屜與無頭長駐派工系統",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.15.0/MacMiniAssistant.ipa",
+          "size": 4485460,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.14.2",
-          "buildVersion": "322",
-          "date": "2026-12-10T14:02:46Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "buildVersion": "323",
+          "date": "2026-12-10T14:24:40Z",
+          "localizedDescription": "Workers 抽屜與無頭長駐 Worker",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.2/MacMiniAssistant.ipa",
-          "size": 4477847,
+          "size": 4485458,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.28/MacMiniAssistant.ipa",
           "size": 5448325,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.27",
-          "buildVersion": "301",
-          "date": "2026-12-08T10:32:01Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.27/MacMiniAssistant.ipa",
-          "size": 6472184,
           "minOSVersion": "17.0"
         }
       ]
