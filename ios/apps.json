@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.14.1",
+          "buildVersion": "321",
+          "date": "2026-12-10T12:57:15Z",
+          "localizedDescription": "改用 Release 模式編譯並移除 debug.dylib，修復 SideStore 更新啟動閃退",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.1/MacMiniAssistant.ipa",
+          "size": 4477848,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.14.0",
-          "buildVersion": "319",
-          "date": "2026-12-10T10:02:00Z",
-          "localizedDescription": "iOS 瀏覽器狀態卡片與雙向接手互動視窗",
+          "buildVersion": "320",
+          "date": "2026-12-10T12:56:05Z",
+          "localizedDescription": "驗證 Release 模式編譯與去除 debug.dylib",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.0/MacMiniAssistant.ipa",
-          "size": 6871502,
+          "size": 4477847,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "verify herdr false alarm fix",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.26/MacMiniAssistant.ipa",
           "size": 6398973,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.25",
-          "buildVersion": "290",
-          "date": "2026-12-08T01:46:41Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.25/MacMiniAssistant.ipa",
-          "size": 5266318,
           "minOSVersion": "17.0"
         }
       ]
