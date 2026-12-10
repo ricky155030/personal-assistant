@@ -610,10 +610,9 @@ def test_upload_excel_timeout_recovers_via_draft_autofill_and_publish(monkeypatc
         return None
     autofill_calls = []
 
-    def _fake_autofill(session, title, category_id=None, condition=None, product_description=""):
+    def _fake_autofill(session, title, category_id=None, condition=None, product_description="", price=None, stock=None):
         autofill_calls.append((title, category_id, condition))
         return {"材質": "PVC"}, []
-
     ns["_cdp_eval"] = _fake_eval
     ns["auto_fill_unresolved_attributes"] = _fake_autofill
     monkeypatch.setenv("SHOPEE_SHOP_ID", "123456")
@@ -1014,12 +1013,11 @@ def test_upload_excel_avoids_old_draft_with_same_prefix_and_pairs_multi_batch(mo
 
     autofill_calls = []
 
-    def _fake_autofill(session, title, category_id=None, condition=None, product_description=""):
-        autofill_calls.append((title, category_id, condition, product_description))
+    def _fake_autofill(session, title, category_id=None, condition=None, product_description="", price=None, stock=None):
+        autofill_calls.append((title, category_id, condition, product_description, price, stock))
         return {}, []
 
     ns["auto_fill_unresolved_attributes"] = _fake_autofill
-
     state = {"uploaded": False}
 
     def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
@@ -1069,8 +1067,8 @@ def test_upload_excel_avoids_old_draft_with_same_prefix_and_pairs_multi_batch(mo
         timeout_sec=5.0,
         expected_title=[title_a, title_b],
         expected_meta=[
-            {"title": title_a, "category_id": "100111", "condition": "全新", "description": "全新陶瓷馬克杯說明", "price": 350},
-            {"title": title_b, "category_id": "100742", "condition": "二手", "description": "二手Switch卡匣說明", "price": 1100},
+            {"title": title_a, "category_id": "100111", "condition": "全新", "description": "全新陶瓷馬克杯說明", "price": 350, "stock": 2},
+            {"title": title_b, "category_id": "100742", "condition": "二手", "description": "二手Switch卡匣說明", "price": 1100, "stock": 1},
         ],
     )
 
@@ -1080,6 +1078,47 @@ def test_upload_excel_avoids_old_draft_with_same_prefix_and_pairs_multi_batch(mo
     assert [p["title"] for p in res["products"]] == [title_a, title_b]
     assert [p["item_id"] for p in res["products"]] == ["8800001111", "8800002222"]
     assert autofill_calls == [
-        (title_a, "100111", "全新", "全新陶瓷馬克杯說明"),
-        (title_b, "100742", "二手", "二手Switch卡匣說明"),
+        (title_a, "100111", "全新", "全新陶瓷馬克杯說明", 350, 2),
+        (title_b, "100742", "二手", "二手Switch卡匣說明", 1100, 1),
     ]
+
+
+def test_worker_keeps_user_photos_without_overwriting_slot1():
+    """Verify shopee_worker only fetches cover image when item has no user photos."""
+    worker_src = SHOPEE_WORKER_PATH.read_text(encoding="utf-8")
+    assert "if not cur_images and it.get(\"title\"):" in worker_src
+    assert "[cover_path] + [img for img in cur_images" not in worker_src
+
+
+def test_autofill_wakes_sales_info_panel_and_backfills_price_stock():
+    """Verify auto_fill_unresolved_attributes scrolls/activates sales panel and fills price/stock."""
+    ns = _load_shopee_symbols("auto_fill_unresolved_attributes")
+    eval_calls = []
+
+    def _fake_wait(session, selector, timeout=10.0):
+        return True
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=10.0):
+        eval_calls.append((expr, args))
+        if "product-sales-info" in expr:
+            return 2
+        return []
+
+    ns["_cdp_wait_for_selector"] = _fake_wait
+    ns["_cdp_eval"] = _fake_eval
+    ns["_cdp_press_escape"] = lambda s: None
+    ns["load_attribute_rules"] = lambda category_id=None: {}
+
+    learned, unresolved = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "測試維尼髮箍",
+        category_id="101392",
+        condition="全新",
+        price=200,
+        stock=1,
+    )
+    assert learned == {}
+    assert unresolved == []
+    sales_calls = [(e, a) for e, a in eval_calls if "product-sales-info" in e]
+    assert len(sales_calls) == 1
+    assert sales_calls[0][1] == (200, 1)

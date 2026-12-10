@@ -1886,6 +1886,27 @@ def test_project_aware_post_pipeline_resolves_run_id_for_gh_watch(tmp_path):
     assert spawned_calls[0]["cmd"] == "gh run watch 987654321 --exit-status"
     assert spawned_calls[0]["name"] == "CI 監控 987654321"
     assert spawned_calls[0]["notify"] == "none"
+
+def test_project_aware_post_pipeline_triggers_ios_bump_release(tmp_path):
+    from scripts.herdr_coordinator import run_project_aware_post_pipeline
+
+    pkg_sh = tmp_path / "package_ios.sh"
+    pkg_sh.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    pkg_sh.chmod(0o755)
+
+    recorded_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        recorded_cmds.append(list(cmd))
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("scripts.herdr_coordinator.subprocess.run", side_effect=fake_run):
+        res = run_project_aware_post_pipeline(str(tmp_path), changed_files=["ios/MacMiniAssistant/Views/HandsFreeMainView.swift"])
+
+    assert res["ios_build_triggered"] is True
+    assert "ios_package" in res["actions"]
+    assert ["./package_ios.sh", "--bump", "patch"] in recorded_cmds
+
 def test_upsert_pending_action_accumulates_elapsed_seconds_across_retries_and_rounds(tmp_path):
     import main as app_main
 

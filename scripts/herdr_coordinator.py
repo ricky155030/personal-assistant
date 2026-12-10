@@ -708,26 +708,25 @@ def run_project_aware_post_pipeline(
         except Exception:
             pass
 
-    # 3. iOS 打包感知：異動包含 ios/ 且具備打包腳本才執行本地驗證/打包
+    # 3. iOS 打包感知：異動包含 ios/ 且具備打包腳本時自動執行正式升版打包與發布
     has_ios_change = any("ios/" in f or f.startswith("ios") for f in files)
     ios_pkg = root / "package_ios.sh"
     alt_pkg = root / "package_release.sh"
     if has_ios_change and (ios_pkg.is_file() or alt_pkg.is_file()):
-        pkg_cmd = ["./package_ios.sh", "--local-only"] if ios_pkg.is_file() else ["./package_release.sh", "chore(ios): automated build verification"]
+        pkg_cmd = ["./package_ios.sh", "--bump", "patch"] if ios_pkg.is_file() else ["./package_release.sh", "chore(ios): automated release"]
         try:
             pkg_proc = subprocess.run(
                 pkg_cmd,
                 cwd=str(root),
                 capture_output=True,
                 text=True,
-                timeout=300.0,
+                timeout=360.0,
             )
             if pkg_proc.returncode == 0:
                 result["ios_build_triggered"] = True
                 result["actions"].append("ios_package")
         except Exception:
             pass
-
     return result
 
 
