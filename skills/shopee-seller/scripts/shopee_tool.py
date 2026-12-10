@@ -1060,7 +1060,7 @@ def _read_selector_value_cdp(session, label_text: str) -> str:
                     });
                 }
                 if (!row) return '';
-                const sel = row.querySelector('.eds-selector, .eds-select, [class*="selector"], [role="combobox"]');
+                const sel = row.querySelector('.eds-selector') || row.querySelector('.eds-select, [class*="selector"], [role="combobox"]');
                 if (sel) {
                     const inp = sel.querySelector('input');
                     if (inp && inp.value && inp.value.trim()) return inp.value.trim();
@@ -1867,8 +1867,59 @@ def auto_fill_unresolved_attributes(
                 if not filled_ok:
                     still_open.append({**f, "note": f"文字輸入型填入/驗證失敗（目標:{target_option or '無'}）"})
                     continue
-            else:  # selector 下拉（支援舊版 .eds-selector 與新版 .attribute-container / .product-attribute-item-*）
+            else:  # selector 下拉（優先精準點擊內層 .eds-selector，點擊前短輪詢等待解除 disabled）
                 try:
+                    sel_ready = False
+                    wait_deadline = time.perf_counter() + 5.0
+                    while True:
+                        sel_state = _cdp_eval(
+                            draft_page,
+                            r"""(rowLabel) => {
+                                const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
+                                const containers = Array.from(document.querySelectorAll(
+                                    '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                                ));
+                                let row = containers.find(c => {
+                                    const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                                    return lab && norm(lab.innerText) === rowLabel;
+                                });
+                                if (!row) {
+                                    row = containers.find(c => {
+                                        const lab = c.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
+                                        return lab && norm(lab.innerText).includes(rowLabel);
+                                    });
+                                }
+                                if (!row) return { found: false, disabled: false };
+                                const sel = row.querySelector('.eds-selector:not(.disabled)')
+                                    || row.querySelector('.eds-selector')
+                                    || row.querySelector('.eds-select:not(.disabled)')
+                                    || row.querySelector('[class*="selector"]:not(.disabled)')
+                                    || row.querySelector('.eds-select, [class*="selector"], [role="combobox"]');
+                                if (!sel) return { found: false, disabled: false };
+                                const inp = sel.querySelector('input');
+                                const isDisabled = sel.classList.contains('disabled')
+                                    || sel.getAttribute('aria-disabled') === 'true'
+                                    || Boolean(inp && (inp.disabled || inp.classList.contains('disabled')));
+                                return { found: true, disabled: isDisabled };
+                            }""",
+                            field_name,
+                            await_promise=False,
+                            timeout=4.0,
+                        )
+                        if isinstance(sel_state, dict):
+                            if not sel_state.get("found"):
+                                sel_ready = False
+                                break
+                            if not sel_state.get("disabled"):
+                                sel_ready = True
+                                break
+                        else:
+                            sel_ready = True
+                            break
+                        if time.perf_counter() >= wait_deadline:
+                            break
+                        time.sleep(0.25)
+
                     opened = bool(_cdp_eval(
                         draft_page,
                         r"""(rowLabel) => {
@@ -1887,9 +1938,19 @@ def auto_fill_unresolved_attributes(
                                 });
                             }
                             if (!row) return false;
-                            const sel = row.querySelector('.eds-selector, .eds-select, [class*="selector"], [role="combobox"]');
+                            const sel = row.querySelector('.eds-selector:not(.disabled)')
+                                || row.querySelector('.eds-selector')
+                                || row.querySelector('.eds-select:not(.disabled)')
+                                || row.querySelector('[class*="selector"]:not(.disabled)')
+                                || row.querySelector('.eds-select, [class*="selector"], [role="combobox"]');
                             if (!sel) return false;
+                            const inp = sel.querySelector('input');
+                            const isDisabled = sel.classList.contains('disabled')
+                                || sel.getAttribute('aria-disabled') === 'true'
+                                || Boolean(inp && (inp.disabled || inp.classList.contains('disabled')));
+                            if (isDisabled) return false;
                             sel.scrollIntoView({ block: 'center', inline: 'nearest' });
+                            sel.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
                             sel.click();
                             return true;
                         }""",
@@ -1898,13 +1959,13 @@ def auto_fill_unresolved_attributes(
                         timeout=6.0,
                     ))
                     if not opened:
-                        still_open.append({**f, "note": "找不到下拉元件或下拉點不開"})
+                        note_msg = "下拉元件仍為 disabled 鎖定狀態，已跳過" if not sel_ready else "找不到下拉元件或下拉點不開"
+                        still_open.append({**f, "note": note_msg})
                         continue
                     time.sleep(0.6)
                 except Exception:
                     still_open.append({**f, "note": "下拉點不開"})
                     continue
-
                 try:
                     options = _cdp_eval(draft_page, OPTIONS_JS, await_promise=False, timeout=6.0) or []
                 except Exception:
@@ -2775,7 +2836,7 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
         try:
             # 匯入前先開啟背景分頁探測既有草稿箱 item_id 快照，供匯入後差集鎖定新增商品
             try:
-                draft_tid = cdp_client.create_background_target("about:blank", background=True)
+                draft_tid = cdp_client.create_background_target("about:blank", background=False)
                 with cdp_client.connect_target(draft_tid, timeout=20.0) as pre_draft_session:
                     pre_items = _fetch_draft_list_items(pre_draft_session, max_polls=3, poll_interval=0.3)
                     pre_existing_ids = {
@@ -2890,7 +2951,7 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
             if success or (timed_out and not failed):
                 try:
                     if not draft_tid:
-                        draft_tid = cdp_client.create_background_target("about:blank", background=True)
+                        draft_tid = cdp_client.create_background_target("about:blank", background=False)
                     with cdp_client.connect_target(draft_tid, timeout=30.0) as draft_session:
                         extracted = _fetch_draft_list_items(draft_session, max_polls=15, poll_interval=0.8)
                         targets = _select_draft_targets(extracted, target_titles, pre_existing_ids=pre_existing_ids)
@@ -2903,6 +2964,12 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                             product_info["draft_url"] = f"https://seller.shopee.tw/portal/product/unpublished/{item_id}"
                             product_info["product_url"] = product_info["draft_url"]
 
+                            try:
+                                if draft_tid and hasattr(cdp_client, "connect_browser"):
+                                    with cdp_client.connect_browser(timeout=5.0) as _b_cdp:
+                                        _b_cdp.send("Target.activateTarget", {"targetId": draft_tid})
+                            except Exception:
+                                pass
                             try:
                                 draft_session.navigate(product_info["draft_url"], wait_sec=1.5)
                                 draft_session.wait_for_ready(timeout=15.0)

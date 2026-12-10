@@ -1454,3 +1454,221 @@ def test_import_shopee_tool_zero_syntax_warning():
 
     syntax_warnings = [w for w in caught if issubclass(w.category, (SyntaxWarning, DeprecationWarning))]
     assert syntax_warnings == [], f"Unexpected warnings: {[str(w.message) for w in syntax_warnings]}"
+
+
+def test_draft_tab_created_with_background_false_and_activated(monkeypatch, tmp_path):
+    """Verify draft tab uses background=False and sends Target.activateTarget before draft edit."""
+    from contextlib import contextmanager
+
+    ns = _load_shopee_symbols(
+        "GENERIC_WORDS",
+        "DRAFT_LIST_EXTRACT_JS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+        "_fetch_draft_list_items",
+        "upload_excel_to_shopee",
+        "_get_session_url",
+    )
+    ns["Path"] = Path
+
+    excel_file = tmp_path / "Shopee_Active_Draft.xlsx"
+    excel_file.write_bytes(b"PK\x03\x04dummy")
+
+    created_targets = []
+    browser_cmds = []
+
+    class _FakeSession:
+        def __init__(self, tid):
+            self.tid = tid
+            self.url = "about:blank"
+
+        def navigate(self, url, wait_sec=0.0):
+            self.url = url
+
+        def wait_for_ready(self, timeout=10.0):
+            return True
+
+        def get_url(self):
+            return self.url
+
+    class _FakeBrowserCDP:
+        def send(self, method, params=None, timeout=5.0):
+            browser_cmds.append((method, params or {}))
+            return {}
+
+    class _FakeClient:
+        def __init__(self):
+            self.counter = 0
+            self.closed = []
+
+        @contextmanager
+        def session_lock(self, name, timeout=60.0):
+            yield
+
+        def create_background_target(self, url, background=True):
+            self.counter += 1
+            tid = f"tid-{self.counter}"
+            created_targets.append((tid, url, background))
+            return tid
+
+        @contextmanager
+        def connect_target(self, tid, timeout=30.0):
+            yield _FakeSession(tid)
+
+        @contextmanager
+        def connect_browser(self, timeout=5.0):
+            yield _FakeBrowserCDP()
+
+        def close_target(self, tid):
+            self.closed.append(tid)
+
+    fake_client = _FakeClient()
+    ns["ensure_chrome_assistant"] = lambda port=9223: fake_client
+    ns["_is_shopee_login_url"] = lambda u: False
+    ns["_is_shopee_verification_url"] = lambda u: False
+    ns["normalize_condition"] = lambda raw, title="", description="": "全新"
+    ns["_cdp_set_file_input"] = lambda s, p, selector="", timeout=15.0: None
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_dismiss_blocking_modals"] = lambda s: 0
+    ns["_cleanup_shopee_cdp_targets"] = lambda: None
+    ns["_is_publish_succeeded"] = lambda s: True
+    ns["_match_live_product_row"] = lambda rows, expected_title="", expected_price=None, claimed_ids=None: "8877665544"
+
+    class _Btn:
+        def count(self):
+            return 1
+
+        def scroll_into_view_if_needed(self):
+            pass
+
+        def click(self):
+            pass
+
+    ns["_locate_publish_button"] = lambda s: _Btn()
+    ns["auto_fill_unresolved_attributes"] = lambda *a, **kw: ({}, [])
+
+    state = {"uploaded": False}
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "eds-table__body-row" in expr and "product-row" not in expr:
+            state["uploaded"] = True
+            return [[excel_file.name, "1/1", "上傳成功"]]
+        if "draft-product-list-table-row" in expr:
+            if not state["uploaded"]:
+                return []
+            return [{
+                "title": "測試前景草稿商品",
+                "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254569288",
+                "item_id": "1254569288",
+            }]
+        if "hasFilledTitle && hasPublishBtn" in expr:
+            return True
+        if "product-row" in expr:
+            return [{"text": "測試前景草稿商品\nID: 8877665544\nNT$300"}]
+        return None
+
+    ns["_cdp_eval"] = _fake_eval
+    monkeypatch.setenv("SHOPEE_SHOP_ID", "123456")
+
+    res = ns["upload_excel_to_shopee"](str(excel_file), timeout_sec=2.0, expected_title=["測試前景草稿商品"])
+    assert res["status"] == "success"
+    assert ("tid-1", "about:blank", True) in created_targets
+    assert ("tid-2", "about:blank", False) in created_targets
+    assert ("Target.activateTarget", {"targetId": "tid-2"}) in browser_cmds
+
+
+def test_autofill_selector_waits_for_disabled_and_clicks_inner_eds_selector():
+    """Verify selector autofill polls disabled state, targets inner .eds-selector, and re-verifies selected value."""
+    ns = _load_shopee_symbols(
+        "CONDITION_FIELD_SUBSTR",
+        "auto_fill_unresolved_attributes",
+        "is_condition_field",
+        "normalize_condition",
+        "safe_default_option",
+    )
+
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_expand_draft_sections_and_attributes"] = lambda s: {}
+    ns["load_precheck_fields"] = lambda category_id=None: []
+    ns["load_attribute_rules"] = lambda category_id=None: {}
+    ns["ask_agy_attribute_decision"] = lambda field_name, options, product_title, **kw: "否"
+    ns["_cdp_press_escape"] = lambda s: None
+
+    saved_rules = []
+    ns["save_attribute_rule"] = lambda f, v, category_id=None, record_precheck=False: saved_rules.append((f, v, category_id))
+
+    state = {
+        "disabled_polls": 0,
+        "opened": False,
+        "selected_value": "請選擇",
+        "open_expr": "",
+    }
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "salesTab" in expr:
+            return False
+        if "expectedPrice, expectedStock" in expr:
+            return 0
+        if "wRow" in expr:
+            return False
+        if "蝦皮支援物流" in expr:
+            return 0
+        if "forcedLabels" in expr:
+            if state["selected_value"] == "請選擇":
+                return [{"label": "限制級商品", "widget": "selector", "value": "請選擇", "error": ""}]
+            return []
+        if "found: false, disabled: false" in expr:
+            state["disabled_polls"] += 1
+            return {"found": True, "disabled": state["disabled_polls"] < 2}
+        if "dispatchEvent(new MouseEvent('mousedown'" in expr:
+            state["open_expr"] = expr
+            state["opened"] = True
+            return True
+        if "eds-popper" in expr and "AI 推薦選項" in expr:
+            return ["是", "否"] if state["opened"] else []
+        if "route-portal-product" in expr:
+            return True
+        return None
+
+    def _fake_click_option(session, target_opt):
+        if state["opened"] and target_opt == "否":
+            state["selected_value"] = "否"
+            return True
+        return False
+
+    ns["_cdp_eval"] = _fake_eval
+    ns["_click_option_exact"] = _fake_click_option
+    ns["_read_selector_value_cdp"] = lambda session, field_name: state["selected_value"]
+
+    learned, unresolved = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "測試書籍",
+        category_id="100777",
+        condition="全新",
+    )
+
+    assert state["disabled_polls"] == 2
+    assert ".eds-selector:not(.disabled)" in state["open_expr"]
+    assert state["open_expr"].index(".eds-selector:not(.disabled)") < state["open_expr"].index(".eds-select:not(.disabled)")
+    assert learned == {"限制級商品": "否"}
+    assert unresolved == []
+    assert saved_rules == [("限制級商品", "否", "100777")]
+
+    # 若點選後複檢仍為「請選擇」，不可判定成功亦不可固化規則
+    saved_rules.clear()
+    state["selected_value"] = "請選擇"
+    state["opened"] = False
+    ns["_click_option_exact"] = lambda session, target_opt: True
+
+    learned_fail, unresolved_fail = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "測試書籍二",
+        category_id="100777",
+        condition="全新",
+    )
+    assert learned_fail == {}
+    assert len(unresolved_fail) == 1
+    assert unresolved_fail[0]["label"] == "限制級商品"
+    assert saved_rules == []
