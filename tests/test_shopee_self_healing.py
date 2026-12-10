@@ -1122,3 +1122,335 @@ def test_autofill_wakes_sales_info_panel_and_backfills_price_stock():
     sales_calls = [(e, a) for e, a in eval_calls if "product-sales-info" in e]
     assert len(sales_calls) == 1
     assert sales_calls[0][1] == (200, 1)
+
+
+def test_parse_toast_field_names_variants():
+    """(a) Verify .eds-toast__content regex parsing for double-quotes, CJK brackets, and variants."""
+    ns = _load_shopee_symbols(
+        "_TOAST_FIELD_PATTERNS",
+        "_parse_toast_field_name",
+        "_extract_toast_field_names",
+    )
+    parse = ns["_parse_toast_field_name"]
+    extract = ns["_extract_toast_field_names"]
+
+    assert parse('屬性 "限制級商品" 為必填欄位，請檢查並更新') == "限制級商品"
+    assert parse("屬性「限制級商品」為必填欄位，請檢查並更新") == "限制級商品"
+    assert parse("屬性『材質』為必填欄位") == "材質"
+    assert parse("屬性【產地】不可為空") == "產地"
+    assert parse("屬性《保存期限》請檢查") == "保存期限"
+    assert parse("請填寫「品牌名稱」") == "品牌名稱"
+    assert parse("上架成功") is None
+
+    extracted = extract([
+        '屬性 "限制級商品" 為必填欄位，請檢查並更新',
+        "屬性「限制級商品」為必填欄位，請檢查並更新",
+        "請選擇「材質」",
+        "無關提示",
+    ])
+    assert extracted == ["限制級商品", "材質"]
+
+
+def test_expand_draft_sections_and_sales_split_wait():
+    """(b) Verify segmented scrolling, attribute tab/expand clicks, and split async wait for sales info."""
+    ns = _load_shopee_symbols(
+        "_expand_draft_sections_and_attributes",
+        "auto_fill_unresolved_attributes",
+    )
+    eval_calls = []
+    wait_calls = []
+
+    def _fake_wait(session, selector, timeout=10.0):
+        wait_calls.append(selector)
+        return True
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=10.0):
+        eval_calls.append((expr, args))
+        if "scrollTo" in expr:
+            return 2400
+        if "eds-tabs__nav-tab" in expr and "屬性" in expr:
+            return True
+        if "展開全部" in expr:
+            return 1
+        if "eds-tabs__nav-tab" in expr and "銷售資訊" in expr:
+            return True
+        if "product-sales-info" in expr:
+            return 2
+        return []
+
+    ns["_cdp_wait_for_selector"] = _fake_wait
+    ns["_cdp_eval"] = _fake_eval
+    ns["_cdp_press_escape"] = lambda s: None
+    ns["load_attribute_rules"] = lambda category_id=None: {}
+    ns["load_precheck_fields"] = lambda category_id=None: []
+
+    learned, unresolved = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "測試折疊屬性與延遲銷售資訊",
+        category_id="101392",
+        condition="全新",
+        price=350,
+        stock=2,
+    )
+    assert learned == {}
+    assert unresolved == []
+    scroll_calls = [a for e, a in eval_calls if "scrollTo" in e]
+    assert scroll_calls == [(0.25,), (0.55,), (0.85,), (1.0,)]
+    assert any("屬性" in e for e, _ in eval_calls)
+    assert any("展開全部" in e for e, _ in eval_calls)
+    assert any("銷售資訊" in e and "product-sales-info" not in e for e, _ in eval_calls)
+    assert any("product-sales-info" in s for s in wait_calls)
+
+
+def test_input_widget_calls_stateless_llm_and_persists_rule(tmp_path):
+    """(c) Verify widget == 'input' calls stateless LLM on rule miss, verifies, and persists rule + precheck."""
+    import json
+
+    rules_file = tmp_path / "attribute_rules.json"
+    rules_file.write_text(json.dumps({"_global": {"限制級商品": "否"}}), encoding="utf-8")
+
+    ns = _load_shopee_symbols(
+        "GLOBAL_ATTRIBUTE_FIELDS",
+        "CONDITION_FIELD_SUBSTR",
+        "is_condition_field",
+        "load_attribute_rules",
+        "load_precheck_fields",
+        "save_attribute_rule",
+        "auto_fill_unresolved_attributes",
+    )
+    ns["json"] = json
+    ns["ATTRIBUTE_RULES_PATH"] = rules_file
+    ns["_expand_draft_sections_and_attributes"] = lambda s: {"scrolled": 4, "attr_tab_clicked": True, "expanded_clicks": 0}
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_cdp_press_escape"] = lambda s: None
+
+    llm_calls = []
+
+    def _fake_llm(field_name, options, product_title, product_description="", widget="selector"):
+        llm_calls.append((field_name, options, product_title, product_description, widget))
+        return "SONY-WH1000"
+
+    ns["ask_agy_attribute_decision"] = _fake_llm
+
+    state = {"filled": False}
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=10.0):
+        if "forcedLabels" in expr:
+            if not state["filled"]:
+                return [{"label": "型號", "widget": "input", "value": "", "error": ""}]
+            return []
+        if "row.querySelector(\"input[type='text']" in expr:
+            state["filled"] = True
+            return True
+        return 0
+
+    ns["_cdp_eval"] = _fake_eval
+
+    learned, unresolved = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "Sony 無線降噪耳機",
+        category_id="100999",
+        product_description="WH-1000XM5 二手近新",
+    )
+    assert learned == {"型號": "SONY-WH1000"}
+    assert unresolved == []
+    assert len(llm_calls) == 1
+    assert llm_calls[0][0] == "型號"
+    assert llm_calls[0][4] == "input"
+
+    saved = json.loads(rules_file.read_text(encoding="utf-8"))
+    assert saved["100999"]["型號"] == "SONY-WH1000"
+    assert "型號" in saved["100999"]["_precheck"]
+
+
+def test_publish_blocked_toast_heals_and_precheck_skips_llm_next_round(monkeypatch, tmp_path):
+    """(d) Verify publish blocked -> Toast field heal -> persisted precheck -> next run skips LLM."""
+    import json
+    from contextlib import contextmanager
+
+    rules_file = tmp_path / "attribute_rules.json"
+    rules_file.write_text(json.dumps({"_global": {"禁運品": "否"}}), encoding="utf-8")
+
+    excel_file = tmp_path / "Shopee_Batch_Heal.xlsx"
+    excel_file.write_bytes(b"PK\x03\x04dummy")
+
+    ns = _load_shopee_symbols(
+        "GLOBAL_ATTRIBUTE_FIELDS",
+        "load_attribute_rules",
+        "load_precheck_fields",
+        "save_attribute_rule",
+        "auto_fill_unresolved_attributes",
+        "_TOAST_FIELD_PATTERNS",
+        "_parse_toast_field_name",
+        "_extract_toast_field_names",
+        "_collect_toast_errors",
+        "_click_edit_now_button",
+        "_collect_field_errors",
+        "GENERIC_WORDS",
+        "DRAFT_LIST_EXTRACT_JS",
+        "_extract_core_keywords",
+        "_parse_numeric_item_id",
+        "_score_draft_title_match",
+        "_select_draft_targets",
+        "_fetch_draft_list_items",
+        "upload_excel_to_shopee",
+        "_get_session_url",
+    )
+    ns["json"] = json
+    ns["Path"] = Path
+    ns["ATTRIBUTE_RULES_PATH"] = rules_file
+
+    class _FakeSession:
+        def __init__(self, tid):
+            self.tid = tid
+            self.url = "about:blank"
+
+        def navigate(self, url, wait_sec=0.0):
+            self.url = url
+
+        def wait_for_ready(self, timeout=10.0):
+            return True
+
+        def get_url(self):
+            return self.url
+
+    class _FakeClient:
+        def __init__(self):
+            self.counter = 0
+
+        @contextmanager
+        def session_lock(self, name, timeout=60.0):
+            yield
+
+        def create_background_target(self, url, background=True):
+            self.counter += 1
+            return f"tid-{self.counter}"
+
+        @contextmanager
+        def connect_target(self, tid, timeout=30.0):
+            yield _FakeSession(tid)
+
+        def close_target(self, tid):
+            pass
+
+    class _Btn:
+        def count(self):
+            return 1
+
+        def scroll_into_view_if_needed(self):
+            pass
+
+        def click(self):
+            pass
+
+    ns["ensure_chrome_assistant"] = lambda port=9223: _FakeClient()
+    ns["_is_shopee_login_url"] = lambda u: False
+    ns["_is_shopee_verification_url"] = lambda u: False
+    ns["normalize_condition"] = lambda raw, title="", description="": "全新"
+    ns["is_condition_field"] = lambda lbl: False
+    ns["_cdp_set_file_input"] = lambda s, p, selector="", timeout=15.0: None
+    ns["_cdp_wait_for_selector"] = lambda s, sel, timeout=10.0: True
+    ns["_cdp_press_escape"] = lambda s: None
+    ns["_dismiss_blocking_modals"] = lambda s: 0
+    ns["_cleanup_shopee_cdp_targets"] = lambda: None
+    ns["_locate_publish_button"] = lambda s: _Btn()
+    ns["_screenshot_evidence"] = lambda s, tag, iid: None
+    ns["_expand_draft_sections_and_attributes"] = lambda s: {"scrolled": 4, "attr_tab_clicked": True, "expanded_clicks": 1}
+    def _fake_fill_radio(s, lbl, opt):
+        if lbl == "限制級商品" and opt == "否":
+            state["healed_restricted"] = True
+            return True
+        return False
+
+    ns["_fill_radio_group_cdp"] = _fake_fill_radio
+    ns["_match_live_product_row"] = lambda rows, expected_title="", expected_price=None, claimed_ids=None: "9900001234"
+
+    llm_calls = []
+
+    def _fake_llm(field_name, options, product_title, product_description="", widget="selector"):
+        llm_calls.append(field_name)
+        return "否"
+
+    ns["ask_agy_attribute_decision"] = _fake_llm
+
+    state = {"uploaded": False, "publish_attempts": 0, "healed_restricted": False}
+    monkeypatch.setattr(ns["time"], "sleep", lambda s: None)
+
+    def _fake_publish_succeeded(sess):
+        state["publish_attempts"] += 1
+        return state["healed_restricted"]
+
+    ns["_is_publish_succeeded"] = _fake_publish_succeeded
+
+    def _fake_eval(session, expr, *args, await_promise=True, timeout=15.0):
+        if "eds-table__body-row" in expr and "product-row" not in expr:
+            state["uploaded"] = True
+            return [[excel_file.name, "1/1", "上傳成功"]]
+        if "draft-product-list-table-row" in expr:
+            if not state["uploaded"]:
+                return []
+            return [{
+                "title": "測試皮革檯燈",
+                "draft_url": "https://seller.shopee.tw/portal/product/unpublished/1254568231",
+                "item_id": "1254568231",
+            }]
+        if "hasFilledTitle && hasPublishBtn" in expr:
+            return True
+        if ".eds-toast__content" in expr and "點名" not in expr and "eds-form-item" not in expr:
+            return ['屬性 "限制級商品" 為必填欄位，請檢查並更新'] if not state["healed_restricted"] else []
+        if "立即編輯" in expr:
+            return True
+        if "eds-form-item__explain" in expr and "forcedLabels" not in expr:
+            return [{"label": "限制級商品", "error": "必填"}] if not state["healed_restricted"] else []
+        if "forcedLabels" in expr:
+            forced_labels = args[0] if args else []
+            if "限制級商品" in forced_labels and not state["healed_restricted"]:
+                return [{"label": "限制級商品", "widget": "radio", "value": "", "error": ""}]
+            return []
+        if "eds-radio" in expr:
+            state["healed_restricted"] = True
+            return ["是", "否"]
+        if "product-row" in expr:
+            return [{"text": "ok"}]
+        return 0
+
+    ns["_cdp_eval"] = _fake_eval
+    monkeypatch.setenv("SHOPEE_SHOP_ID", "123456")
+
+    res = ns["upload_excel_to_shopee"](
+        str(excel_file),
+        timeout_sec=2.0,
+        expected_title=["測試皮革檯燈"],
+        expected_meta=[{"title": "測試皮革檯燈", "category_id": "101392", "condition": "全新", "price": 500, "stock": 1}],
+    )
+    assert res["status"] == "success"
+    assert res["products"][0]["is_published"] is True
+    assert state["healed_restricted"] is True
+    assert "限制級商品" in ns["load_precheck_fields"]("101392")
+
+    # 下一輪進入同分類草稿：前置必檢直接命中「限制級商品」並從規則庫預填，免等 Toast 也免再呼叫 LLM
+    llm_calls.clear()
+    state["healed_restricted"] = False
+    learned2, unresolved2 = ns["auto_fill_unresolved_attributes"](
+        object(),
+        "測試皮革檯燈二號",
+        category_id="101392",
+        condition="全新",
+    )
+    assert unresolved2 == []
+    assert llm_calls == []
+    assert state["healed_restricted"] is True
+
+
+def test_import_shopee_tool_zero_syntax_warning():
+    """(e) Verify compiling shopee_tool.py produces zero SyntaxWarning or DeprecationWarning."""
+    import warnings
+
+    source = SHOPEE_TOOL_PATH.read_text(encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        warnings.simplefilter("always", DeprecationWarning)
+        compile(source, str(SHOPEE_TOOL_PATH), "exec")
+
+    syntax_warnings = [w for w in caught if issubclass(w.category, (SyntaxWarning, DeprecationWarning))]
+    assert syntax_warnings == [], f"Unexpected warnings: {[str(w.message) for w in syntax_warnings]}"

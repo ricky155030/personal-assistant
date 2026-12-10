@@ -810,18 +810,49 @@ def load_attribute_rules(category_id: Optional[str] = None) -> dict:
     return merged
 
 
-def save_attribute_rule(field_name: str, chosen_option: str, category_id: Optional[str] = None):
+def load_precheck_fields(category_id: Optional[str] = None) -> List[str]:
+    """讀取全域與指定分類的固定前置必檢欄位清單（自愈成功後自動內化）。"""
+    raw_rules = {}
+    if ATTRIBUTE_RULES_PATH.exists():
+        try:
+            with open(ATTRIBUTE_RULES_PATH, "r", encoding="utf-8") as f:
+                raw_rules = json.load(f)
+        except Exception as e:
+            sys.stderr.write(f"[SelfHealing] 讀取前置必檢清單失敗: {e}\n")
+
+    fields: List[str] = []
+    seen: set = set()
+    scopes = [raw_rules.get("_global")]
+    if category_id:
+        scopes.append(raw_rules.get(str(category_id)))
+    for scope in scopes:
+        if isinstance(scope, dict) and isinstance(scope.get("_precheck"), list):
+            for item in scope["_precheck"]:
+                name = str(item or "").strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    fields.append(name)
+    return fields
+
+
+def save_attribute_rule(
+    field_name: str,
+    chosen_option: str,
+    category_id: Optional[str] = None,
+    record_precheck: bool = True,
+):
     """
     將新學習到的屬性規則寫回 attribute_rules.json 固化技能。
     全域欄位寫入 _global，分類特定欄位寫入對應的 category_id 命名空間，徹底杜絕跨分類錯套。
+    同時可將欄位名記錄至該分類（或全域）之 _precheck 固定前置必檢清單。
     """
     raw_rules = {}
     if ATTRIBUTE_RULES_PATH.exists():
         try:
             with open(ATTRIBUTE_RULES_PATH, "r", encoding="utf-8") as f:
                 raw_rules = json.load(f)
-        except Exception:
-            pass
+        except Exception as e:
+            sys.stderr.write(f"[SelfHealing] 讀取既有 attribute_rules.json 失敗: {e}\n")
 
     if "_global" not in raw_rules or not isinstance(raw_rules["_global"], dict):
         raw_rules["_global"] = {
@@ -840,10 +871,23 @@ def save_attribute_rule(field_name: str, chosen_option: str, category_id: Option
             raw_rules[cat_str] = {}
         raw_rules[cat_str][field_name] = chosen_option
 
+    if record_precheck and field_name:
+        if category_id:
+            cat_str = str(category_id)
+            if cat_str not in raw_rules or not isinstance(raw_rules[cat_str], dict):
+                raw_rules[cat_str] = {}
+            precheck = raw_rules[cat_str].setdefault("_precheck", [])
+            if isinstance(precheck, list) and field_name not in precheck:
+                precheck.append(field_name)
+        else:
+            precheck = raw_rules["_global"].setdefault("_precheck", [])
+            if isinstance(precheck, list) and field_name not in precheck:
+                precheck.append(field_name)
+
     try:
         with open(ATTRIBUTE_RULES_PATH, "w", encoding="utf-8") as f:
             json.dump(raw_rules, f, ensure_ascii=False, indent=2)
-        sys.stderr.write(f"[SelfHealing] 成功將【{field_name}: {chosen_option}】固化至分類 {category_id or '_global'}\n")
+        sys.stderr.write(f"[SelfHealing] 成功將【{field_name}: {chosen_option}】固化至分類 {category_id or '_global'}（前置必檢: {record_precheck}）\n")
     except Exception as e:
         sys.stderr.write(f"[SelfHealing] 儲存 attribute_rules.json 失敗: {e}\n")
 
@@ -864,11 +908,43 @@ def safe_default_option(options: list) -> str:
                 return o
     return pool[0] if pool else "否"
 
-def ask_agy_attribute_decision(field_name: str, options: list, product_title: str) -> str:
+def ask_agy_attribute_decision(
+    field_name: str,
+    options: list,
+    product_title: str,
+    product_description: str = "",
+    widget: str = "selector",
+) -> str:
     """
-    未知必填欄位 → 本機 agy 決策。選項編號化後回傳索引，完全避開文字模糊匹配。
-    任何異常一律走 safe_default_option，絕不回傳『新增選項』這類會彈窗的值。
+    未知必填欄位 → 本機無狀態 LLM 決策。
+    - selector/radio：選項編號化後回傳索引，完全避開文字模糊匹配。
+    - input（文字/數字輸入框）：依商品標題與描述產出簡短合規填入值。
+    任何異常一律走安全後備值，絕不回傳『新增選項』這類會彈窗的值。
     """
+    if widget == "input":
+        desc_snippet = (product_description or "").strip()[:300]
+        prompt = (
+            f"你正在協助在蝦皮賣家中心上架二手出清/個人收藏商品。\n"
+            f"【商品名稱】：{product_title}\n"
+            f"【商品描述】：{desc_snippet or '無'}\n"
+            f"【必填輸入框欄位】：{field_name}\n\n"
+            f"請根據商品資訊給出一個簡短、合規且可直接填入該欄位的單一值（例如數量填純數字、品牌/材質/規格填簡短文字；若無特定值可填「無」或「其他」）。\n"
+            f"請只回傳要填入的文字本身（勿加引號、勿加說明、限 30 字以內）。"
+        )
+        try:
+            _ensure_project_sys_path()
+            from common.stateless_llm import run_stateless
+            stdout_text = run_stateless(prompt, tier="fast", timeout=25)
+            if stdout_text:
+                val = stdout_text.strip().splitlines()[0].strip().strip('"').strip("'").strip("「」")
+                if val:
+                    return val[:60]
+        except Exception as e:
+            sys.stderr.write(f"[SelfHealing] 無狀態 LLM 輸入框決策執行失敗 ({field_name}): {e}\n")
+        if any(k in field_name for k in ("數量", "件數", "入數", "頁數", "重量", "長度", "寬度", "高度", "容量", "年份")):
+            return "1"
+        return "無"
+
     clean_options = [
         str(o).strip() for o in options
         if str(o).strip() and str(o).strip() not in ["請選擇", "載入中...", "AI 推薦選項", "自填選項"]
@@ -968,7 +1044,7 @@ def _read_selector_value_cdp(session, label_text: str) -> str:
     try:
         return str(_cdp_eval(
             session,
-            """(targetLabel) => {
+            r"""(targetLabel) => {
                 const containers = Array.from(document.querySelectorAll(
                     '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
                 ));
@@ -1052,7 +1128,7 @@ def _fill_radio_group_cdp(draft_session, label_text: str, target_option: str) ->
     try:
         return bool(_cdp_eval(
             draft_session,
-            """(rowLabel, optText) => {
+            r"""(rowLabel, optText) => {
                 const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
                 const containers = Array.from(document.querySelectorAll(
                     '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
@@ -1129,7 +1205,7 @@ def _locate_publish_button(draft_page):
     try:
         info = _cdp_eval(
             draft_page,
-            """() => {
+            r"""() => {
                 const isVisible = (el) => {
                     if (!el) return false;
                     const st = window.getComputedStyle(el);
@@ -1179,7 +1255,7 @@ def _locate_publish_button(draft_page):
             def click(self) -> None:
                 clicked = bool(_cdp_eval(
                     self._sess,
-                    """() => {
+                    r"""() => {
                         const isVisible = (el) => {
                             if (!el) return false;
                             const st = window.getComputedStyle(el);
@@ -1272,7 +1348,7 @@ def _dismiss_blocking_modals(draft_page) -> int:
     try:
         return int(_cdp_eval(
             draft_page,
-            """() => {
+            r"""() => {
                 const isVisible = (el) => {
                     if (!el) return false;
                     const st = window.getComputedStyle(el);
@@ -1296,10 +1372,106 @@ def _dismiss_blocking_modals(draft_page) -> int:
         return 0
 
 
-def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id: Optional[str] = None, condition: Optional[str] = None, product_description: str = "", price: Optional[Union[int, float]] = None, stock: Optional[int] = None) -> tuple:
+def _expand_draft_sections_and_attributes(draft_page) -> dict:
+    """
+    進草稿頁後分段捲動掛載所有分頁，顯式點擊「屬性」分頁與「顯示更多／展開全部屬性」按鈕，
+    確保折疊與延遲渲染的必填屬性（如 限制級商品）完整進入 DOM。
+    """
+    summary = {"scrolled": 0, "attr_tab_clicked": False, "expanded_clicks": 0}
+    try:
+        for ratio in (0.25, 0.55, 0.85, 1.0):
+            _cdp_eval(
+                draft_page,
+                r"""(r) => {
+                    const h = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+                    window.scrollTo({ top: Math.floor(h * r), behavior: 'instant' });
+                    return h;
+                }""",
+                ratio,
+                await_promise=False,
+                timeout=4.0,
+            )
+            summary["scrolled"] += 1
+            time.sleep(0.2)
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 分段捲動草稿頁失敗: {e}\n")
+
+    try:
+        attr_clicked = bool(_cdp_eval(
+            draft_page,
+            r"""() => {
+                const tabs = Array.from(document.querySelectorAll('.eds-tabs__nav-tab, [role="tab"]'));
+                const attrTab = tabs.find(t => /屬性/.test((t.innerText || '').trim()));
+                if (attrTab) {
+                    attrTab.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    attrTab.click();
+                    return true;
+                }
+                const attrBox = document.querySelector('.attribute-container, [class*="product-attribute"]');
+                if (attrBox) {
+                    attrBox.scrollIntoView({ behavior: 'instant', block: 'center' });
+                }
+                return false;
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ))
+        summary["attr_tab_clicked"] = attr_clicked
+        if attr_clicked:
+            time.sleep(0.35)
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 點擊「屬性」分頁失敗: {e}\n")
+
+    try:
+        expanded = int(_cdp_eval(
+            draft_page,
+            r"""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const expandRe = /顯示更多|展開全部|展開.*屬性|查看更多/;
+                const candidates = Array.from(document.querySelectorAll('button, a, span, div[role="button"], .eds-button'))
+                    .filter(el => isVisible(el) && expandRe.test((el.innerText || '').trim()) && (el.innerText || '').trim().length <= 24);
+                let clicks = 0;
+                for (const btn of candidates.slice(0, 4)) {
+                    try {
+                        btn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        btn.click();
+                        clicks++;
+                    } catch (e) {}
+                }
+                return clicks;
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ) or 0)
+        summary["expanded_clicks"] = expanded
+        if expanded > 0:
+            time.sleep(0.35)
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 展開折疊屬性按鈕失敗: {e}\n")
+
+    sys.stderr.write(f"[SelfHealing] 分段捲動與屬性展開狀態: {summary}\n")
+    return summary
+
+
+def auto_fill_unresolved_attributes(
+    draft_page,
+    product_title: str,
+    category_id: Optional[str] = None,
+    condition: Optional[str] = None,
+    product_description: str = "",
+    price: Optional[Union[int, float]] = None,
+    stock: Optional[int] = None,
+    extra_required_fields: Optional[List[str]] = None,
+) -> tuple:
     """
     純原生 CDP 自動巡檢草稿頁所有未填/報錯的必填欄位（支援新版 .attribute-container / .product-attribute-item-* 與舊版 .eds-form-item / .edit-row）。
-    同時支援捲動喚醒延遲載入的「銷售資訊」區塊並核對補齊價格與庫存。
+    包含分段捲動與展開折疊屬性、拆段非同步等待喚醒「銷售資訊」並補填價格/庫存、全題型規則庫與無狀態 LLM 兜底。
     回傳 (learned_rules, unresolved_fields)：
       learned_rules: {欄位名: 選取值}（僅「驗證已選上」才會固化寫檔）
       unresolved_fields: [{label, widget, options, error}]（給 task JSON + Telegram 顯示）
@@ -1313,19 +1485,42 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
         ".eds-selector, .edit-row, .attribute-container, .product-attribute-item, [class*='product-attribute-item']",
         timeout=12.0,
     )
-    time.sleep(0.8)
+    time.sleep(0.6)
 
-    # 1.5 銷售資訊延遲載入喚醒與價格/庫存防呆補填
+    # 1.2 分段捲動掛載所有分頁，顯式點擊「屬性」分頁與「顯示更多／展開全部屬性」
+    expand_fn = globals().get("_expand_draft_sections_and_attributes")
+    if callable(expand_fn):
+        expand_fn(draft_page)
+
+    # 1.5 銷售資訊延遲載入喚醒與價格/庫存防呆補填（拆段執行：先點分頁/捲動並等待 DOM 掛載，再讀寫價格庫存）
     try:
-        _cdp_eval(
+        tab_woken = bool(_cdp_eval(
             draft_page,
-            """(expectedPrice, expectedStock) => {
-                const salesTab = Array.from(document.querySelectorAll('.eds-tabs__nav-tab, [role="tab"]')).find(t => (t.innerText || '').includes('銷售資訊'));
-                if (salesTab) { try { salesTab.click(); } catch (e) {} }
+            r"""() => {
+                const salesTab = Array.from(document.querySelectorAll('.eds-tabs__nav-tab, [role="tab"]'))
+                    .find(t => (t.innerText || '').includes('銷售資訊'));
+                if (salesTab) {
+                    salesTab.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    salesTab.click();
+                }
+                window.scrollBy(0, 400);
+                return Boolean(salesTab);
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ))
+        _cdp_wait_for_selector(
+            draft_page,
+            ".product-sales-info, input[placeholder*='價格'], input[placeholder*='數量']",
+            timeout=3.0,
+        )
+        time.sleep(0.3)
+        sales_updated = int(_cdp_eval(
+            draft_page,
+            r"""(expectedPrice, expectedStock) => {
                 const salesPanel = document.querySelector('.product-sales-info');
                 if (salesPanel) { salesPanel.scrollIntoView({ behavior: 'instant', block: 'center' }); }
-                window.scrollBy(0, 400);
-                const panel = document.querySelector('.product-sales-info') || document.body;
+                const panel = salesPanel || document.body;
                 const rows = Array.from(panel.querySelectorAll('.edit-row, .eds-form-item, .product-edit-form-item, [class*="sales-info"]'));
                 const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
                 const setVal = (inp, val) => {
@@ -1355,15 +1550,16 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             stock,
             await_promise=False,
             timeout=6.0,
-        )
-        time.sleep(0.5)
-    except Exception:
-        pass
+        ) or 0)
+        sys.stderr.write(f"[SelfHealing] 銷售資訊喚醒完成 (tab_woken={tab_woken}, updated={sales_updated})\n")
+        time.sleep(0.3)
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 銷售資訊喚醒與補填失敗: {e}\n")
     # 2. 重量防護：為空或 0 則補齊預設值，確保物流開關可正確展開
     try:
         _cdp_eval(
             draft_page,
-            """() => {
+            r"""() => {
                 const rows = Array.from(document.querySelectorAll('.edit-row, .eds-form-item, .product-edit-form-item'));
                 const wRow = rows.find(r => (r.innerText || '').includes('重量'));
                 if (!wRow) return false;
@@ -1384,14 +1580,14 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             timeout=5.0,
         )
         time.sleep(0.3)
-    except Exception:
-        pass
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 重量防護檢查失敗: {e}\n")
 
     # 3. 物流防護：依主人白名單開啟超商/店到店，關閉黑貓/宅配通
     try:
         _cdp_eval(
             draft_page,
-            """() => {
+            r"""() => {
                 const allowed = ['7-ELEVEN', '全家', '萊爾富', '蝦皮店到店'];
                 const forbidden = ['黑貓', '宅配通'];
                 const rows = Array.from(document.querySelectorAll('tr')).filter(r => (r.innerText || '').includes('蝦皮支援物流'));
@@ -1413,11 +1609,31 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             timeout=6.0,
         )
         time.sleep(0.4)
-    except Exception:
-        pass
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 物流白名單檢查失敗: {e}\n")
 
     # 4. 屬性多輪自愈巡檢（涵蓋新版 .attribute-container / .product-attribute-item-* 與舊版 .eds-form-item / .edit-row）
-    SCAN_JS = """() => {
+    precheck_fn = globals().get("load_precheck_fields")
+    precheck_fields = precheck_fn(category_id=category_id) if callable(precheck_fn) else []
+    toast_target_fields = [str(x).strip() for x in (extra_required_fields or []) if str(x or "").strip()]
+    forced_fields: List[str] = []
+    for lbl in precheck_fields + toast_target_fields:
+        if lbl and lbl not in forced_fields:
+            forced_fields.append(lbl)
+    if forced_fields:
+        sys.stderr.write(f"[SelfHealing] 本輪前置必檢/Toast點名欄位 (分類 {category_id or '_global'}): {forced_fields}\n")
+
+    SCAN_JS = r"""(forcedLabels, toastLabels) => {
+        const forcedSet = new Set(Array.isArray(forcedLabels) ? forcedLabels : []);
+        const toastSet = new Set(Array.isArray(toastLabels) ? toastLabels : []);
+        const matchSet = (setObj, lbl) => {
+            if (!lbl || setObj.size === 0) return false;
+            if (setObj.has(lbl)) return true;
+            for (const f of setObj) {
+                if (f && (lbl.includes(f) || f.includes(lbl))) return true;
+            }
+            return false;
+        };
         const seenNodes = new Set();
         const rawContainers = Array.from(document.querySelectorAll(
             '.eds-form-item, .edit-row, .product-edit-form-item, .attribute-container .product-attribute-item, .attribute-container [class*="product-attribute-item"], .product-attribute-item'
@@ -1441,6 +1657,8 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             const labelText = rawLabel.replace(/\*/g, '').trim().split('\n')[0].trim();
             if (!labelText) continue;
             const isCondition = /保存狀況|商品狀況|新舊/.test(labelText);
+            const isForced = matchSet(forcedSet, labelText);
+            const isToastTarget = matchSet(toastSet, labelText);
             const isDatePicker = !!item.querySelector('.eds-date-picker, .eds-date-picker-input');
             const selectorEl = item.querySelector('.eds-selector, .eds-select, [class*="attribute-item"] [class*="selector"], [role="combobox"]');
             const radios = item.querySelectorAll("input[type='radio'], input[type='checkbox']");
@@ -1449,8 +1667,8 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             const errText = errEl ? errEl.innerText.trim().slice(0, 120) : '';
             const isError = item.classList.contains('is-error') || item.classList.contains('error') || (!!errEl && errText.length > 0);
             const mustCheck = hasAsterisk || isError || isCondition;
-            if (!mustCheck) continue;
-            if (isDatePicker && !isError) continue;
+            if (!isForced) { if (!mustCheck) continue; }
+            if (!isToastTarget) { if (isDatePicker && !isError) continue; }
             let widget = '', value = '', filled = true;
             if (selectorEl && !isDatePicker) {
                 widget = 'selector';
@@ -1469,7 +1687,7 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
             } else {
                 continue;
             }
-            if (!filled || isError) {
+            if (!filled || isError || isToastTarget) {
                 if (!list.some(e => e.label === labelText)) {
                     list.push({label: labelText, widget, value, error: errText});
                 }
@@ -1510,8 +1728,16 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
     for attempt in range(5):
         rules = load_attribute_rules(category_id=category_id)
         try:
-            fields = _cdp_eval(draft_page, SCAN_JS, await_promise=False, timeout=8.0) or []
-        except Exception:
+            fields = _cdp_eval(
+                draft_page,
+                SCAN_JS,
+                forced_fields,
+                toast_target_fields,
+                await_promise=False,
+                timeout=8.0,
+            ) or []
+        except Exception as e:
+            sys.stderr.write(f"[SelfHealing] 掃描屬性欄位失敗 (attempt={attempt + 1}): {e}\n")
             fields = []
 
         if not fields:
@@ -1535,10 +1761,10 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                     time.sleep(0.4)
                     if filled_ok:
                         try:
-                            recheck = _cdp_eval(draft_page, SCAN_JS, await_promise=False, timeout=6.0) or []
+                            recheck = _cdp_eval(draft_page, SCAN_JS, forced_fields, [], await_promise=False, timeout=6.0) or []
                             filled_ok = not any(r.get("label") == field_name for r in recheck)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            sys.stderr.write(f"[Condition] 重新檢查新舊欄位【{field_name}】失敗: {e}\n")
                     if filled_ok:
                         made_progress = True
                     else:
@@ -1556,7 +1782,7 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                     try:
                         seen = _cdp_eval(
                             draft_page,
-                            """(rowLabel) => {
+                            r"""(rowLabel) => {
                                 const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
                                 const containers = Array.from(document.querySelectorAll(
                                     '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
@@ -1574,27 +1800,39 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                             await_promise=False,
                             timeout=6.0,
                         ) or []
-                    except Exception:
+                    except Exception as e:
+                        sys.stderr.write(f"[SelfHealing] 讀取單選選項【{field_name}】失敗: {e}\n")
                         seen = []
                     if seen:
                         sys.stderr.write(f"[SelfHealing] 未知單選必填【{field_name}】(分類: {category_id})，選項: {seen}\n")
-                        target_option = ask_agy_attribute_decision(field_name, seen, product_title)
+                        target_option = ask_agy_attribute_decision(field_name, seen, product_title, product_description=product_description, widget="radio")
                         is_new_learning = True
                 if target_option:
                     filled_ok = _fill_radio_group_cdp(draft_page, field_name, target_option)
                     time.sleep(0.4)
                     if filled_ok:
                         try:
-                            recheck = _cdp_eval(draft_page, SCAN_JS, await_promise=False, timeout=6.0) or []
+                            recheck = _cdp_eval(draft_page, SCAN_JS, forced_fields, [], await_promise=False, timeout=6.0) or []
                             filled_ok = not any(r.get("label") == field_name for r in recheck)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            sys.stderr.write(f"[SelfHealing] 重新檢查單選欄位【{field_name}】失敗: {e}\n")
             elif widget == "input":
+                if not target_option:
+                    sys.stderr.write(f"[SelfHealing] 未知文字輸入必填【{field_name}】(分類: {category_id})，呼叫無狀態 LLM 決策\n")
+                    target_option = ask_agy_attribute_decision(
+                        field_name,
+                        [],
+                        product_title,
+                        product_description=product_description,
+                        widget="input",
+                    )
+                    sys.stderr.write(f"[SelfHealing] agy 輸入框決策：【{field_name}】➔【{target_option}】\n")
+                    is_new_learning = True
                 if target_option:
                     try:
                         filled_ok = bool(_cdp_eval(
                             draft_page,
-                            """(rowLabel, val) => {
+                            r"""(rowLabel, val) => {
                                 const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
                                 const containers = Array.from(document.querySelectorAll(
                                     '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
@@ -1606,12 +1844,14 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                                 if (!row) return false;
                                 const inp = row.querySelector("input[type='text'], input:not([type]), textarea");
                                 if (!inp) return false;
+                                inp.focus();
                                 const proto = inp.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
                                 const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
                                 if (setter) setter.call(inp, String(val)); else inp.value = String(val);
                                 inp.dispatchEvent(new Event('input', { bubbles: true }));
                                 inp.dispatchEvent(new Event('change', { bubbles: true }));
-                                return true;
+                                inp.dispatchEvent(new Event('blur', { bubbles: true }));
+                                return (inp.value || '').trim() !== '';
                             }""",
                             field_name,
                             str(target_option),
@@ -1619,16 +1859,19 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
                             timeout=6.0,
                         ))
                         time.sleep(0.3)
-                    except Exception:
-                        pass
+                        if filled_ok:
+                            recheck = _cdp_eval(draft_page, SCAN_JS, forced_fields, [], await_promise=False, timeout=6.0) or []
+                            filled_ok = not any(r.get("label") == field_name for r in recheck)
+                    except Exception as e:
+                        sys.stderr.write(f"[SelfHealing] 填入文字輸入框【{field_name}】失敗: {e}\n")
                 if not filled_ok:
-                    still_open.append({**f, "note": "文字輸入型無規則可填，需人工補"})
+                    still_open.append({**f, "note": f"文字輸入型填入/驗證失敗（目標:{target_option or '無'}）"})
                     continue
             else:  # selector 下拉（支援舊版 .eds-selector 與新版 .attribute-container / .product-attribute-item-*）
                 try:
                     opened = bool(_cdp_eval(
                         draft_page,
-                        """(rowLabel) => {
+                        r"""(rowLabel) => {
                             const norm = (s) => (s || '').replace(/\*/g, '').trim().split('\n')[0].trim();
                             const containers = Array.from(document.querySelectorAll(
                                 '.edit-row, .eds-form-item, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
@@ -1728,9 +1971,16 @@ def auto_fill_unresolved_attributes(draft_page, product_title: str, category_id:
 
             if filled_ok:
                 made_progress = True
-                if is_new_learning and target_option and not is_condition_field(field_name):
+                should_persist = (
+                    not is_condition_field(field_name)
+                    and target_option
+                    and (is_new_learning or (field_name in toast_target_fields and field_name not in precheck_fields))
+                )
+                if should_persist:
                     learned_rules[field_name] = target_option
-                    save_attribute_rule(field_name, target_option, category_id=category_id)
+                    if field_name not in precheck_fields:
+                        precheck_fields.append(field_name)
+                    save_attribute_rule(field_name, target_option, category_id=category_id, record_precheck=True)
             else:
                 still_open.append({**f, "note": f"已嘗試仍未填（目標:{target_option or '無'}）"})
 
@@ -1815,7 +2065,7 @@ def _cdp_dismiss_login_modals(session) -> int:
     try:
         res = _cdp_eval(
             session,
-            """() => {
+            r"""() => {
                 const isVisible = (el) => {
                     if (!el) return false;
                     const st = window.getComputedStyle(el);
@@ -1853,7 +2103,7 @@ def _cdp_fill_login_credentials(session, username: str, password: str) -> dict:
     """原生 CDP 對齊新版蝦皮登入頁 DOM 填入帳號密碼並送出登入按鈕（React 受控欄位相容）。"""
     return _cdp_eval(
         session,
-        """(userVal, passVal) => {
+        r"""(userVal, passVal) => {
             const isVisible = (el) => {
                 if (!el) return false;
                 const st = window.getComputedStyle(el);
@@ -2070,31 +2320,166 @@ def _screenshot_evidence(draft_session, task_tag: str, item_id: str) -> Optional
         return None
 
 
+_TOAST_FIELD_PATTERNS = (
+    re.compile(r'屬性\s*["\'「『【《]([^"\'」』】》]+)["\'」』】》]\s*(?:為必填|不可為空|尚未填寫|請檢查|格式錯誤)'),
+    re.compile(r'["\'「『【《]([^"\'」』】》]+)["\'」』】》]\s*(?:為必填|不可為空|尚未填寫|請檢查|格式錯誤)'),
+    re.compile(r'(?:請填寫|請選擇|請輸入|請更新|缺少必填)\s*["\'「『【《]?([^"\'」』】》，,。！!\s]+)["\'」』】》]?'),
+    re.compile(r'屬性\s+([^\s"\'「『【《」』】》，,。！!]+)\s+(?:為必填|不可為空|尚未填寫)'),
+)
+
+
+def _parse_toast_field_name(toast_text: str) -> Optional[str]:
+    """從蝦皮頂端 .eds-toast__content 提示文字抽出被點名的必填欄位名稱（支援雙引號／單引號／書名號等變體）。"""
+    text = (toast_text or "").strip()
+    if not text:
+        return None
+    for pat in _TOAST_FIELD_PATTERNS:
+        m = pat.search(text)
+        if m:
+            name = (m.group(1) or "").strip()
+            if name:
+                return name
+    return None
+
+
+def _extract_toast_field_names(toast_texts: Union[str, List[str]]) -> List[str]:
+    """從單筆或多筆 Toast 提示文字批次萃取去重後的點名欄位清單。"""
+    items = [toast_texts] if isinstance(toast_texts, str) else list(toast_texts or [])
+    fields: List[str] = []
+    seen: set = set()
+    for txt in items:
+        name = _parse_toast_field_name(str(txt or ""))
+        if name and name not in seen:
+            seen.add(name)
+            fields.append(name)
+    return fields
+
+
+def _collect_toast_errors(draft_session) -> dict:
+    """監聽並擷取頁面頂端 .eds-toast__content 等可見 Toast 錯誤訊息與點名欄位。"""
+    try:
+        messages = _cdp_eval(
+            draft_session,
+            r"""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const nodes = Array.from(document.querySelectorAll(
+                    '.eds-toast__content, .eds-toast, .eds-message__content, .eds-message, .eds-notification__content, .product-edit__submit-bottom-tip'
+                ));
+                const out = [];
+                const seen = new Set();
+                for (const n of nodes) {
+                    if (!isVisible(n)) continue;
+                    const t = (n.innerText || '').trim();
+                    if (!t || /成功上架|上架成功|已成功上架|發布成功/.test(t)) continue;
+                    if (!seen.has(t)) {
+                        seen.add(t);
+                        out.push(t.slice(0, 240));
+                    }
+                }
+                return out;
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ) or []
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 擷取 Toast 訊息失敗: {e}\n")
+        messages = []
+
+    fields = _extract_toast_field_names(messages)
+    if messages or fields:
+        sys.stderr.write(f"[SelfHealing] 擷取 Toast 提示: {messages} -> 點名欄位: {fields}\n")
+    return {"messages": messages, "fields": fields}
+
+
+def _click_edit_now_button(draft_session) -> bool:
+    """若頁底或提示區出現「立即編輯」按鈕則點擊捲動定位到缺漏欄位。"""
+    try:
+        clicked = bool(_cdp_eval(
+            draft_session,
+            r"""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const btns = Array.from(document.querySelectorAll('button, a, [role="button"], .eds-button'));
+                const target = btns.find(b => isVisible(b) && (b.innerText || '').trim().includes('立即編輯'));
+                if (!target) return false;
+                target.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+                target.click();
+                return true;
+            }""",
+            await_promise=False,
+            timeout=5.0,
+        ))
+        if clicked:
+            sys.stderr.write("[SelfHealing] 已點擊「立即編輯」按鈕定位缺失欄位\n")
+            time.sleep(0.5)
+        return clicked
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 嘗試點擊「立即編輯」失敗: {e}\n")
+        return False
+
+
 def _collect_field_errors(draft_session) -> list:
-    """原生 CDP 抓取每個欄位旁的紅字錯誤，Publish 被擋時知道是『哪幾個』欄位。"""
+    """原生 CDP 抓取每個欄位旁的紅字錯誤（含 .is-error / .eds-form-item__explain / Toast），Publish 被擋時知道是『哪幾個』欄位。"""
     try:
         return _cdp_eval(
             draft_session,
-            """() => {
+            r"""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
                 const out = [];
+                const seen = new Set();
                 const items = Array.from(document.querySelectorAll(
-                    '.eds-form-item, .edit-row, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"]'
+                    '.eds-form-item, .edit-row, .product-edit-form-item, .product-attribute-item, [class*="product-attribute-item"], .is-error'
                 ));
                 for (const item of items) {
+                    if (!isVisible(item)) continue;
                     const errEl = item.querySelector('.eds-form-item__error, .product-edit-form-item-error, .eds-form-item__explain, [class*="error"]');
-                    if (!errEl || !errEl.innerText.trim()) continue;
+                    const hasIsError = item.classList.contains('is-error') || item.classList.contains('error');
+                    const errText = errEl ? (errEl.innerText || '').trim() : (hasIsError ? '欄位驗證未通過' : '');
+                    if (!errText) continue;
                     const labelEl = item.querySelector('label, .item-title-text, .eds-form-item__label, .edit-label, .edit-title, [class*="attribute-item-label"]');
                     const label = labelEl ? labelEl.innerText.trim().replace(/\*/g, '').split('\n')[0].trim() : '(未知欄位)';
-                    out.push({label, error: errEl.innerText.trim().slice(0, 150)});
+                    const key = `${label}::${errText.slice(0, 80)}`;
+                    if (!seen.has(key)) {
+                        seen.add(key);
+                        out.push({label, error: errText.slice(0, 150)});
+                    }
                 }
-                const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
-                if (tip && tip.innerText.trim()) out.push({label: "(頁面提示)", error: tip.innerText.trim().slice(0, 200)});
+                const tips = Array.from(document.querySelectorAll('.eds-toast__content, .product-edit__submit-bottom-tip, .eds-message'));
+                for (const tip of tips) {
+                    if (!isVisible(tip)) continue;
+                    const txt = (tip.innerText || '').trim();
+                    if (txt && !/成功上架|上架成功|已成功上架|發布成功/.test(txt)) {
+                        const key = `(頁面提示)::${txt.slice(0, 80)}`;
+                        if (!seen.has(key)) {
+                            seen.add(key);
+                            out.push({label: "(頁面提示)", error: txt.slice(0, 200)});
+                        }
+                    }
+                }
                 return out;
             }""",
             await_promise=False,
             timeout=6.0,
         ) or []
-    except Exception:
+    except Exception as e:
+        sys.stderr.write(f"[SelfHealing] 收集全頁紅字錯誤失敗: {e}\n")
         return []
 
 
@@ -2262,7 +2647,7 @@ def _fetch_draft_list_items(draft_session: Any, max_polls: int = 15, poll_interv
             break
         is_empty_list = bool(_cdp_eval(
             draft_session,
-            """() => {
+            r"""() => {
                 const txt = (document.body.innerText || '');
                 const hasLink = Boolean(document.querySelector("a[href*='/portal/product/unpublished/']"));
                 return !hasLink && /尚未刊登\s*\(0\)|無商品|找不到商品|目前沒有商品/.test(txt);
@@ -2568,74 +2953,128 @@ def upload_excel_to_shopee(excel_path: str, timeout_sec: int = 60, expected_titl
                                 time.sleep(1.2)
                                 _dismiss_blocking_modals(draft_session)
 
-                                publish_btn = _locate_publish_button(draft_session)
-                                if publish_btn is not None and publish_btn.count() > 0:
-                                    publish_btn.scroll_into_view_if_needed()
-                                    publish_btn.click()
-                                    for _ in range(18):
+                                last_toast_msgs: List[str] = []
+                                last_toast_fields: List[str] = []
+                                last_field_errs: list = []
+
+                                def _run_publish_attempt(round_num: int, poll_steps: int, allow_heal: bool) -> bool:
+                                    nonlocal last_toast_msgs, last_toast_fields, last_field_errs, unresolved
+                                    _dismiss_blocking_modals(draft_session)
+                                    btn = _locate_publish_button(draft_session)
+                                    if btn is None or btn.count() == 0:
+                                        return False
+                                    try:
+                                        btn.scroll_into_view_if_needed()
+                                        btn.click()
+                                    except Exception as click_err:
+                                        sys.stderr.write(f"[Publish] 第 {round_num} 輪點擊上架失敗: {click_err}\n")
+                                        time.sleep(1.0)
+                                        return False
+
+                                    sys.stderr.write(f"[Publish] 第 {round_num}/3 輪點擊上架，等待結果...\n")
+                                    round_toast_msgs: List[str] = []
+                                    round_toast_fields: List[str] = []
+                                    for _ in range(poll_steps):
                                         time.sleep(0.8)
                                         _dismiss_blocking_modals(draft_session)
                                         if _is_publish_succeeded(draft_session):
                                             product_info["is_published"] = True
                                             product_info["status"] = "published"
-                                            break
-                                    else:
-                                        # 上架被擋：再自愈一輪（處理第一輪填完才長出來的連動欄位），重試一次
-                                        second_learned, second_open = auto_fill_unresolved_attributes(
-                                            draft_session, item_title, category_id=cat_id, condition=item_cond, product_description=item_desc, price=item_price, stock=item_stock
-                                        )
-                                        if second_learned:
-                                            learned_rules.update(second_learned)
-                                            product_info["learned_rules"] = learned_rules
-                                            product_info["unresolved_fields"] = second_open
-                                        for _retry in range(2):
-                                            if product_info.get("is_published"):
-                                                break
-                                            _dismiss_blocking_modals(draft_session)
-                                            time.sleep(1.8)
-                                            retry_btn = _locate_publish_button(draft_session)
-                                            if retry_btn is None or retry_btn.count() == 0:
-                                                break
-                                            try:
-                                                retry_btn.scroll_into_view_if_needed()
-                                                retry_btn.click()
-                                            except Exception as click_err:
-                                                sys.stderr.write(f"[Publish] 第 {_retry + 2} 次點擊上架失敗: {click_err}\n")
-                                                continue
-                                            sys.stderr.write(f"[Publish] 首次上架未生效，第 {_retry + 2} 次重試點擊\n")
-                                            for _ in range(15):
-                                                time.sleep(0.8)
-                                                if _is_publish_succeeded(draft_session):
-                                                    product_info["is_published"] = True
-                                                    product_info["status"] = "published"
-                                                    break
-                                                _dismiss_blocking_modals(draft_session)
+                                            return True
+                                        snap_toast = _collect_toast_errors(draft_session)
+                                        for m in snap_toast.get("messages", []):
+                                            if m not in round_toast_msgs:
+                                                round_toast_msgs.append(m)
+                                        for fn in snap_toast.get("fields", []):
+                                            if fn not in round_toast_fields:
+                                                round_toast_fields.append(fn)
 
-                                        if not product_info.get("is_published"):
-                                            field_errs = _collect_field_errors(draft_session)
-                                            if field_errs:
-                                                product_info["field_errors"] = field_errs
-                                                product_info["pending_reason"] = "；".join(
-                                                    f"【{e.get('label')}】{e.get('error')}" for e in field_errs[:5]
-                                                )
-                                                if second_open:
-                                                    labels = "、".join(f"【{f.get('label')}】" for f in second_open[:5])
-                                                    product_info["pending_reason"] += f"（未填欄位：{labels}）"
-                                            else:
-                                                err_tip = _cdp_eval(
-                                                    draft_session,
-                                                    """() => {
-                                                        const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
-                                                        return tip ? tip.innerText.trim() : null;
-                                                    }""",
-                                                    await_promise=False,
-                                                    timeout=4.0,
-                                                )
-                                                product_info["pending_reason"] = err_tip
-                                            shot = _screenshot_evidence(draft_session, excel_p.stem, str(item_id))
-                                            if shot:
-                                                product_info["evidence_screenshot"] = shot
-                                            product_info["is_published"] = False
+                                    end_toast = _collect_toast_errors(draft_session)
+                                    for m in end_toast.get("messages", []):
+                                        if m not in round_toast_msgs:
+                                            round_toast_msgs.append(m)
+                                    for fn in end_toast.get("fields", []):
+                                        if fn not in round_toast_fields:
+                                            round_toast_fields.append(fn)
+
+                                    last_toast_msgs = round_toast_msgs
+                                    last_toast_fields = round_toast_fields
+                                    last_field_errs = _collect_field_errors(draft_session)
+                                    clicked_edit = _click_edit_now_button(draft_session)
+
+                                    diag_fields: List[str] = []
+                                    for fn in round_toast_fields + [
+                                        str(e.get("label") or "").strip()
+                                        for e in last_field_errs
+                                        if e.get("label") not in ("(未知欄位)", "(頁面提示)")
+                                    ]:
+                                        if fn and fn not in diag_fields:
+                                            diag_fields.append(fn)
+
+                                    sys.stderr.write(
+                                        f"[SelfHealing] 第 {round_num} 輪上架被擋：Toast點名={round_toast_fields}, "
+                                        f"紅字欄位={len(last_field_errs)}, 立即編輯={clicked_edit}\n"
+                                    )
+                                    if allow_heal:
+                                        round_learned, round_open = auto_fill_unresolved_attributes(
+                                            draft_session,
+                                            item_title,
+                                            category_id=cat_id,
+                                            condition=item_cond,
+                                            product_description=item_desc,
+                                            price=item_price,
+                                            stock=item_stock,
+                                            extra_required_fields=diag_fields or None,
+                                        )
+                                        if round_learned:
+                                            learned_rules.update(round_learned)
+                                            product_info["learned_rules"] = learned_rules
+                                        unresolved = round_open
+                                        product_info["unresolved_fields"] = round_open
+                                        time.sleep(0.8)
+                                    return False
+
+                                if not _run_publish_attempt(1, poll_steps=18, allow_heal=True):
+                                    for _retry in range(2):
+                                        if product_info.get("is_published"):
+                                            break
+                                        _dismiss_blocking_modals(draft_session)
+                                        if _run_publish_attempt(_retry + 2, poll_steps=15, allow_heal=(_retry == 0)):
+                                            break
+
+                                if not product_info.get("is_published"):
+                                    if last_toast_msgs:
+                                        product_info["toast_errors"] = last_toast_msgs
+                                    if last_toast_fields:
+                                        product_info["toast_fields"] = last_toast_fields
+                                    if last_field_errs:
+                                        product_info["field_errors"] = last_field_errs
+                                        product_info["pending_reason"] = "；".join(
+                                            f"【{e.get('label')}】{e.get('error')}" for e in last_field_errs[:5]
+                                        )
+                                        if last_toast_fields:
+                                            t_labels = "、".join(f"【{fn}】" for fn in last_toast_fields[:5])
+                                            product_info["pending_reason"] += f"（Toast點名：{t_labels}）"
+                                        if unresolved:
+                                            labels = "、".join(f"【{f.get('label')}】" for f in unresolved[:5])
+                                            product_info["pending_reason"] += f"（未填欄位：{labels}）"
+                                    elif last_toast_msgs:
+                                        product_info["pending_reason"] = "；".join(last_toast_msgs[:3])
+                                    else:
+                                        err_tip = _cdp_eval(
+                                            draft_session,
+                                            r"""() => {
+                                                const tip = document.querySelector(".product-edit__submit-bottom-tip, .eds-message");
+                                                return tip ? tip.innerText.trim() : null;
+                                            }""",
+                                            await_promise=False,
+                                            timeout=4.0,
+                                        )
+                                        product_info["pending_reason"] = err_tip
+                                    shot = _screenshot_evidence(draft_session, excel_p.stem, str(item_id))
+                                    if shot:
+                                        product_info["evidence_screenshot"] = shot
+                                    product_info["is_published"] = False
 
                                 if product_info.get("is_published") and learned_rules:
                                     sys.stderr.write(f"[SelfHealing] 技能庫已自主演進！新增規則已固化至分類 {cat_id or '_global'}: {learned_rules}\n")
