@@ -730,17 +730,59 @@ def run_project_aware_post_pipeline(
     return result
 
 
+_SUPPORTED_WORKER_KINDS = ("omp", "agy")
+
+
+def _get_brain_prefs_path() -> Path:
+    """取得主大腦引擎偏好設定檔路徑（brain_prefs.json）。"""
+    try:
+        from config import settings
+        return Path(settings.DATA_DIR) / "brain_prefs.json"
+    except Exception:
+        return BASE_DIR / "data" / "brain_prefs.json"
+
+
+def resolve_default_worker_kind(
+    prefs_path: Optional[Path] = None,
+    default: str = "omp",
+) -> str:
+    """讀取主大腦持久化狀態的 active_engine（僅接受 agy / omp），否則安全回退至 default。"""
+    target_path = Path(prefs_path) if prefs_path is not None else _get_brain_prefs_path()
+    try:
+        if target_path.exists():
+            data = json.loads(target_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                eng = str(data.get("active_engine") or "").strip().lower()
+                if eng in _SUPPORTED_WORKER_KINDS:
+                    return eng
+    except Exception:
+        pass
+    return default if default in _SUPPORTED_WORKER_KINDS else "omp"
+
+
+def resolve_worker_kind(
+    kind: Optional[str] = None,
+    prefs_path: Optional[Path] = None,
+) -> str:
+    """解析派工目標引擎：未指定或 auto 時跟隨主大腦，顯式指定 omp/agy 時維持原值。"""
+    raw = str(kind or "").strip().lower()
+    if raw in _SUPPORTED_WORKER_KINDS:
+        return raw
+    return resolve_default_worker_kind(prefs_path=prefs_path)
+
+
 def spawn_herdr_agent(
     cwd: str,
     label: Optional[str] = None,
-    kind: str = "omp",
+    kind: Optional[str] = None,
     model: Optional[str] = None,
     thinking: Optional[str] = None,
     startup_timeout: float = 45.0,
     use_worktree: bool = False,
     worktree_slug: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """原子化於目標專案目錄（或隔離 Git Worktree）開啟全新 Herdr 分頁並啟動互動式 Agent（預設 OMP）。"""
+    """原子化於目標專案目錄（或隔離 Git Worktree）開啟全新 Herdr 分頁並啟動互動式 Agent（預設跟隨主大腦引擎）。"""
+    kind = resolve_worker_kind(kind)
     orig_cwd_path = Path(cwd).expanduser().resolve()
     if not orig_cwd_path.is_dir():
         return {"success": False, "error": f"cwd_not_found: {orig_cwd_path}"}
@@ -3010,7 +3052,7 @@ def spawn_and_dispatch(
     cwd: str,
     prompt: str,
     label: Optional[str] = None,
-    kind: str = "omp",
+    kind: Optional[str] = None,
     model: Optional[str] = None,
     thinking: Optional[str] = None,
     name: Optional[str] = None,
@@ -3028,11 +3070,12 @@ def spawn_and_dispatch(
     worktree_slug: Optional[str] = None,
 ) -> Dict[str, Any]:
     """原子化在目標專案目錄（或隔離 Git Worktree）建立全新 Herdr 分頁 + 啟動子代理並立即派發任務。"""
+    resolved_kind = resolve_worker_kind(kind)
     orig_cwd = str(Path(cwd).expanduser().resolve()) if Path(cwd).expanduser().exists() else cwd
     spawned = spawn_herdr_agent(
         cwd=cwd,
         label=label,
-        kind=kind,
+        kind=resolved_kind,
         model=model,
         thinking=thinking,
         startup_timeout=startup_timeout,
@@ -3047,7 +3090,7 @@ def spawn_and_dispatch(
     pane_id = spawned["pane_id"]
     resolved_cwd = spawned["cwd"]
     project_name = Path(orig_cwd).name
-    eff_name = name or f"{project_name} · {label or kind}"
+    eff_name = name or f"{project_name} · {label or resolved_kind}"
 
     dispatch_kwargs: Dict[str, Any] = {
         "agent": agent_name,
@@ -3077,7 +3120,7 @@ def spawn_and_dispatch(
                 subprocess.run(["git", "branch", "-D", spawned["branch_name"]], cwd=spawned["repo_cwd"], capture_output=True, timeout=10.0)
     else:
         res["tab_id"] = spawned.get("tab_id", "")
-        res["kind"] = kind
+        res["kind"] = resolved_kind
         res["spawned"] = True
         for wt_key in ("worktree_cwd", "repo_cwd", "branch_name", "base_branch"):
             if spawned.get(wt_key):
@@ -3672,7 +3715,7 @@ def main():
     sub_dispatch.add_argument("--agent", "-a", default=None, help="目標既有 Agent 名稱或 Pane ID（未提供時須指定 --cwd）")
     sub_dispatch.add_argument("--cwd", default=None, help="目標專案絕對路徑；指定時自動開新 Herdr 分頁與全新子代理")
     sub_dispatch.add_argument("--label", default=None, help="新開子代理的標籤名稱（搭配 --cwd 使用）")
-    sub_dispatch.add_argument("--kind", default="omp", choices=["omp", "agy"], help="新開子代理引擎（預設 omp）")
+    sub_dispatch.add_argument("--kind", default=None, choices=["auto", "omp", "agy"], help="新開子代理引擎（預設跟隨主大腦 active_engine，無設定時回退 omp）")
     sub_dispatch.add_argument("--model", default=None, help="新開子代理模型（選填）")
     sub_dispatch.add_argument("--thinking", default=None, help="OMP 思考強度（預設 medium）")
     sub_dispatch.add_argument("--prompt", "-p", required=True, help="要派發的任務 Prompt")
@@ -3693,7 +3736,7 @@ def main():
     sub_spawn.add_argument("--cwd", required=True, help="目標專案絕對路徑")
     sub_spawn.add_argument("--prompt", "-p", required=True, help="要派發的任務 Prompt")
     sub_spawn.add_argument("--label", default=None, help="新開子代理標籤名稱")
-    sub_spawn.add_argument("--kind", default="omp", choices=["omp", "agy"], help="子代理引擎（預設 omp）")
+    sub_spawn.add_argument("--kind", default=None, choices=["auto", "omp", "agy"], help="子代理引擎（預設跟隨主大腦 active_engine，無設定時回退 omp）")
     sub_spawn.add_argument("--model", default=None, help="指定模型（選填）")
     sub_spawn.add_argument("--thinking", default=None, help="OMP 思考強度（預設 medium）")
     sub_spawn.add_argument("--name", "-n", default=None, help="自訂顯示名稱")

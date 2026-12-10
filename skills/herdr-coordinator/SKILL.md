@@ -6,7 +6,7 @@ description: 透過 Herdr 開設獨立視窗派發跨專案或耗時開發/調�
 # Herdr 派工協調與背景品管技能 (`herdr-coordinator`)
 
 ## 1. 派工黃金鐵律
-- **預設一任務一全新 OMP 子代理**：除非主人明確要求沿用既有視窗，否則每個單一任務一律視為獨立子代理，直接於目標專案目錄開啟全新 Herdr 分頁與 OMP Agent（自動載入該專案的 Skills 與 `AGENTS.md` / `agent.md`），不共用舊對話上下文。
+- **預設一任務一全新子代理（引擎自動跟隨主大腦）**：除非主人明確要求沿用既有視窗，否則每個單一任務一律視為獨立子代理，直接於目標專案目錄開啟全新 Herdr 分頁與子代理（未指定 `--kind` 時自動跟隨目前主大腦啟用的 `agy` 或 `omp` 引擎，無狀態設定時安全回退至 `omp`，並自動載入該專案的 Skills 與 `AGENTS.md` / `agent.md`），不共用舊對話上下文。
 - **嚴禁阻塞主大腦**：凡涉及深度調研、多檔開發、編譯打包或耗時回測，嚴禁在主對話 turn 內直接執行或使用原生子代理，一律透過 `scripts/herdr_coordinator.py` 在背景派工執行。
 
 ## 2. 一鍵原子化開新子代理並派工（首選）
@@ -20,7 +20,7 @@ python3 scripts/herdr_coordinator.py spawn-dispatch \
   --criteria "<具體可驗證的完工標準>" \
   --max-retries 3
 ```
-- 亦可於 `dispatch` 直接帶 `--cwd` 達成相同效果；可選參數：`--kind omp|agy`（預設 `omp`）、`--model <Provider/Model>`、`--thinking <low|medium|high>`、`--no-review`、`--batch-id <id> --batch-total <N>`。
+- 亦可於 `dispatch` 直接帶 `--cwd` 達成相同效果；可選參數：`--kind auto|omp|agy`（未指定或 `auto` 時預設跟隨主大腦當前引擎 `agy` / `omp`，無設定時回退 `omp`）、`--model <Provider/Model>`、`--thinking <low|medium|high>`、`--no-review`、`--batch-id <id> --batch-total <N>`。
 
 ## 3. 沿用既有視窗派工（僅主人明確要求時）
 ```bash

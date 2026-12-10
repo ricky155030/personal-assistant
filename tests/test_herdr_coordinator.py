@@ -2636,3 +2636,77 @@ def test_watch_agent_max_retries_failure_sets_needs_attention_and_counts(tmp_pat
     attention, working = app_main._compute_action_counts([{"status": pushed_payloads[0]["status"]}])
     assert attention == 1
     assert working == 0
+
+
+def test_resolve_default_worker_kind(tmp_path):
+    from scripts.herdr_coordinator import resolve_default_worker_kind, resolve_worker_kind
+
+    prefs = tmp_path / "brain_prefs.json"
+
+    # 狀態檔不存在時安全回退 omp
+    assert resolve_default_worker_kind(prefs_path=prefs) == "omp"
+
+    # active_engine = agy
+    prefs.write_text(json.dumps({"active_engine": "agy"}), encoding="utf-8")
+    assert resolve_default_worker_kind(prefs_path=prefs) == "agy"
+    assert resolve_worker_kind(None, prefs_path=prefs) == "agy"
+    assert resolve_worker_kind("auto", prefs_path=prefs) == "agy"
+    assert resolve_worker_kind("omp", prefs_path=prefs) == "omp"
+
+    # active_engine = omp
+    prefs.write_text(json.dumps({"active_engine": "omp"}), encoding="utf-8")
+    assert resolve_default_worker_kind(prefs_path=prefs) == "omp"
+    assert resolve_worker_kind(None, prefs_path=prefs) == "omp"
+    assert resolve_worker_kind("agy", prefs_path=prefs) == "agy"
+
+    # 非 agy/omp（如 claude）或損毀 JSON 時安全回退 omp
+    prefs.write_text(json.dumps({"active_engine": "claude"}), encoding="utf-8")
+    assert resolve_default_worker_kind(prefs_path=prefs) == "omp"
+
+    prefs.write_text("{invalid json", encoding="utf-8")
+    assert resolve_default_worker_kind(prefs_path=prefs) == "omp"
+
+
+def test_spawn_and_dispatch_follows_active_engine_and_respects_explicit_kind(tmp_path):
+    from scripts.herdr_coordinator import spawn_and_dispatch
+
+    prefs = tmp_path / "brain_prefs.json"
+
+    def _fake_spawn(**kwargs):
+        k = kwargs.get("kind") or "omp"
+        return {
+            "success": True,
+            "agent": f"proj-{k}-123456",
+            "pane_id": "w30:p1",
+            "tab_id": "w30:t1",
+            "cwd": str(tmp_path),
+            "kind": k,
+            "ephemeral": True,
+        }
+
+    with patch("scripts.herdr_coordinator._get_brain_prefs_path", return_value=prefs), \
+         patch("scripts.herdr_coordinator.spawn_herdr_agent", side_effect=_fake_spawn) as mock_spawn, \
+         patch("scripts.herdr_coordinator.dispatch_task", return_value={"success": True, "agent": "proj-agy-123456"}):
+        # 1. active_engine=agy 且未傳 kind -> 跟隨 agy
+        prefs.write_text(json.dumps({"active_engine": "agy"}), encoding="utf-8")
+        res_agy = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試")
+        assert res_agy["success"] is True
+        assert res_agy["kind"] == "agy"
+        assert mock_spawn.call_args.kwargs["kind"] == "agy"
+
+        # 2. active_engine=agy 但顯式指定 kind="omp" -> 不被覆蓋
+        res_explicit_omp = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試", kind="omp")
+        assert res_explicit_omp["kind"] == "omp"
+        assert mock_spawn.call_args.kwargs["kind"] == "omp"
+
+        # 3. active_engine=omp 且未傳 kind -> 跟隨 omp
+        prefs.write_text(json.dumps({"active_engine": "omp"}), encoding="utf-8")
+        res_omp = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試")
+        assert res_omp["kind"] == "omp"
+        assert mock_spawn.call_args.kwargs["kind"] == "omp"
+
+        # 4. active_engine=omp 但顯式指定 kind="agy" -> 不被覆蓋
+        res_explicit_agy = spawn_and_dispatch(cwd=str(tmp_path), prompt="跑測試", kind="agy")
+        assert res_explicit_agy["kind"] == "agy"
+        assert mock_spawn.call_args.kwargs["kind"] == "agy"
+
