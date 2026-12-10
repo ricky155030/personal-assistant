@@ -743,7 +743,6 @@ class WorkerManager:
             _triage_question_via_main_brain,
             collect_workspace_evidence,
             detect_question_or_confirmation,
-            extract_completion_summary,
             inject_coordination_rule,
             merge_and_cleanup_worktree,
             review_worker_output,
@@ -847,7 +846,7 @@ class WorkerManager:
                             continue
                         else:
                             worker.mark_idle()
-                            worker.summary = extract_completion_summary(reply) or worker.reject_reason
+                            worker.summary = (reply or "").strip()[:2000] or worker.reject_reason
                             self._sync_action_queue(
                                 worker,
                                 status="needs_attention",
@@ -878,7 +877,7 @@ class WorkerManager:
                         worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
 
                 # Task completed! Summarize, mark idle (resident), and notify main brain immediately
-                summary = extract_completion_summary(reply) or reply[:500] or "任務已完成"
+                summary = (reply or "").strip()[:2000] or "任務已完成"
                 worker.summary = summary
                 worker.rounds.append({
                     "round_no": len(worker.rounds) + 1,
