@@ -14,11 +14,11 @@
       "versions": [
         {
           "version": "1.14.0",
-          "buildVersion": "318",
-          "date": "2026-12-10T06:58:50Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "buildVersion": "319",
+          "date": "2026-12-10T10:02:00Z",
+          "localizedDescription": "iOS 瀏覽器狀態卡片與雙向接手互動視窗",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.0/MacMiniAssistant.ipa",
-          "size": 5829915,
+          "size": 6871502,
           "minOSVersion": "17.0"
         },
         {
