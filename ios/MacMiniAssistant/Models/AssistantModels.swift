@@ -1177,6 +1177,15 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     public let modelName: String
     public let thinkingLevel: String
     public let contextTokens: Int
+    public let workerRole: String
+    public let origin: String
+    public let engine: String
+    public let worktreeBranch: String
+    public let sessionAlive: Bool
+    public let idleExpiresAt: String
+    public let closeReason: String
+    public let closedAt: String
+    public let artifacts: [String]
     public var isWaitingDecision: Bool {
         status == "waiting_decision"
     }
@@ -1190,7 +1199,11 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var isCompleted: Bool {
-        status == "completed"
+        status == "completed" || status == "idle"
+    }
+
+    public var isIdle: Bool {
+        status == "idle"
     }
 
     public var isNeedsAttention: Bool {
@@ -1198,7 +1211,27 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var isArchived: Bool {
-        status == "archived"
+        status == "archived" || status == "closed"
+    }
+
+    public var displayRoleBadge: String {
+        switch workerRole.lowercased() {
+        case "research": return "🔍 探索"
+        case "coding": return "🛠 開發"
+        case "backlog": return "📋 Backlog"
+        case "general": return "⚙️ 任務"
+        default: return ""
+        }
+    }
+
+    public var displayCloseReason: String {
+        switch closeReason.lowercased() {
+        case "manual_close": return "手動關閉"
+        case "idle_timeout": return "超時回收"
+        case "aborted": return "手動中止"
+        case "error": return "異常終止"
+        default: return ""
+        }
     }
 
     public var shortId: String {
@@ -1209,9 +1242,10 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
 
     public var displayStatusLabel: String {
         switch status {
-        case "archived": return "已結案歸檔"
+        case "archived", "closed": return "已關閉"
         case "waiting_decision": return "待您決策"
         case "failed", "needs_attention": return "待處理"
+        case "idle": return "長駐待命"
         case "completed": return "完工待檢閱"
         case "retrying": return "重修 \(retryCount)/\(maxRetries)"
         default: return "執行中"
@@ -1328,6 +1362,15 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         case modelName = "model_name"
         case thinkingLevel = "thinking_level"
         case contextTokens = "context_tokens"
+        case workerRole = "worker_role"
+        case origin
+        case engine
+        case worktreeBranch = "worktree_branch"
+        case sessionAlive = "session_alive"
+        case idleExpiresAt = "idle_expires_at"
+        case closeReason = "close_reason"
+        case closedAt = "closed_at"
+        case artifacts
     }
 
     public init(from decoder: Decoder) throws {
@@ -1363,6 +1406,15 @@ public struct PendingActionItem: Codable, Identifiable, Equatable, Sendable {
         self.modelName = (try? c.decodeIfPresent(String.self, forKey: .modelName)) ?? ""
         self.thinkingLevel = (try? c.decodeIfPresent(String.self, forKey: .thinkingLevel)) ?? ""
         self.contextTokens = (try? c.decodeIfPresent(Int.self, forKey: .contextTokens)) ?? 0
+        self.workerRole = (try? c.decodeIfPresent(String.self, forKey: .workerRole)) ?? ""
+        self.origin = (try? c.decodeIfPresent(String.self, forKey: .origin)) ?? ""
+        self.engine = (try? c.decodeIfPresent(String.self, forKey: .engine)) ?? ""
+        self.worktreeBranch = (try? c.decodeIfPresent(String.self, forKey: .worktreeBranch)) ?? ""
+        self.sessionAlive = (try? c.decodeIfPresent(Bool.self, forKey: .sessionAlive)) ?? false
+        self.idleExpiresAt = (try? c.decodeIfPresent(String.self, forKey: .idleExpiresAt)) ?? ""
+        self.closeReason = (try? c.decodeIfPresent(String.self, forKey: .closeReason)) ?? ""
+        self.closedAt = (try? c.decodeIfPresent(String.self, forKey: .closedAt)) ?? ""
+        self.artifacts = (try? c.decodeIfPresent([String].self, forKey: .artifacts)) ?? []
     }
 }
 

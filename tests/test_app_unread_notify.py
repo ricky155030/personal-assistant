@@ -97,41 +97,39 @@ def test_internal_unread_notify_and_task_manager_unified_channel():
 
 
 def test_api_herdr_agents_endpoint():
-    import json
-    import subprocess
+    from worker_manager import worker_manager
 
     assert main._extract_model_from_terminal_text("模型: Gemini 3.8 Flash (High) │ 上下文: 13.3%") == "Gemini 3.8 Flash (High)"
     assert main._extract_model_from_terminal_text("> /model\n  ⎿  Model set to Gemini 3.8 Flash (Medium)") == "Gemini 3.8 Flash (Medium)"
     assert main._extract_model_from_terminal_text(" 󰵗 · 󰪣 Muse Spark 1.3 (C) · ~/Workspace/trading_system · 9.2%/1M") == "Muse Spark 1.3 (C)"
 
-    fake_payload = {
-        "result": {
-            "agents": [
-                {
-                    "agent": "omp",
-                    "agent_status": "idle",
-                    "cwd": "/tmp/trading_system",
-                    "pane_id": "w12:p1",
-                    "focused": False,
-                },
-                {
-                    "agent": "agy",
-                    "agent_status": "busy",
-                    "cwd": "/tmp/finlab_assistant",
-                    "name": "finlab-gemini",
-                    "pane_id": "w14:p1",
-                    "focused": True,
-                },
-            ]
-        }
-    }
-    fake_proc = MagicMock(returncode=0, stdout=json.dumps(fake_payload), stderr="")
+    fake_workers = [
+        {
+            "id": "w-omp-1",
+            "name": "trading_system",
+            "cwd": "/tmp/trading_system",
+            "engine": "omp",
+            "model_name": "Muse Spark 1.3 (C)",
+            "status": "idle",
+            "worker_role": "coding",
+            "session_alive": True,
+        },
+        {
+            "id": "w-agy-2",
+            "name": "finlab-gemini",
+            "cwd": "/tmp/finlab_assistant",
+            "engine": "agy",
+            "model_name": "Gemini 3.8 Flash (High)",
+            "status": "working",
+            "worker_role": "research",
+            "session_alive": True,
+        },
+    ]
 
     client = TestClient(main.app)
     main.app.dependency_overrides[main.verify_token] = lambda: True
     try:
-        with patch.object(subprocess, "run", return_value=fake_proc), \
-             patch("main._detect_herdr_agent_model", side_effect=["Muse Spark 1.3 (C)", "Gemini 3.8 Flash (High)"]):
+        with patch.object(worker_manager, "list_workers", return_value=fake_workers):
             resp = client.get("/api/herdr/agents")
         assert resp.status_code == 200
         agents = resp.json()["agents"]
@@ -142,14 +140,14 @@ def test_api_herdr_agents_endpoint():
         assert agents[0]["status"] == "idle"
         assert agents[1]["name"] == "finlab-gemini"
         assert agents[1]["model"] == "Gemini 3.8 Flash (High)"
-        assert agents[1]["focused"] is True
+        assert agents[1]["worker_role"] == "research"
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
 
 
 def test_pending_action_queue_lifecycle(tmp_path):
-    import subprocess
     from config import settings
+    from worker_manager import worker_manager
 
     orig_data_dir = settings.DATA_DIR
     settings.DATA_DIR = tmp_path
@@ -162,7 +160,7 @@ def test_pending_action_queue_lifecycle(tmp_path):
             "title": "market-ticker · agy",
             "question": "Q1: 請選擇方案？",
             "options": ["選項 1: 同意", "選項 2: 微調"],
-            "source": "herdr:w13:p1",
+            "source": "main_brain",
         })
         assert resp_create.status_code == 200
         assert resp_create.json()["count"] == 1
@@ -174,9 +172,8 @@ def test_pending_action_queue_lifecycle(tmp_path):
         assert resp_list.json()["count"] == 1
         assert resp_list.json()["actions"][0]["options"] == ["選項 1: 同意", "選項 2: 微調"]
 
-        # 3. 回覆並透過 relay 寫回、移出佇列
-        fake_proc = MagicMock(returncode=0, stdout="ok", stderr="")
-        with patch.object(subprocess, "run", return_value=fake_proc) as mock_run:
+        # 3. 回覆並透過 worker_manager.relay_to_worker 寫回、移出佇列
+        with patch.object(worker_manager, "relay_to_worker", return_value={"success": True}) as mock_relay:
             resp_resolve = client.post(f"/api/actions/pending/{action_id}/resolve", json={
                 "answer": "選項 1: 同意",
                 "dismiss": False,
@@ -184,7 +181,7 @@ def test_pending_action_queue_lifecycle(tmp_path):
         assert resp_resolve.status_code == 200
         assert resp_resolve.json()["relayed"] is True
         assert resp_resolve.json()["count"] == 0
-        mock_run.assert_called_once()
+        mock_relay.assert_called_once()
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
@@ -248,9 +245,9 @@ def test_pending_action_brain_self_contained_context(tmp_path):
 
 
 def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
-    """驗證 Herdr 督工抽屜全週期：執行中進度 -> 待決策解鎖 -> 完工待檢閱 -> 同卡多輪續派 -> 結案歸檔與歷史續派。"""
-    import subprocess
+    """驗證 Workers 抽屜全週期：執行中進度 -> 待決策解鎖 -> 完工待檢閱 -> 同卡多輪續派 -> 關閉歸檔與歷史續派。"""
     from config import settings
+    from worker_manager import worker_manager
 
     orig_data_dir = settings.DATA_DIR
     settings.DATA_DIR = tmp_path
@@ -260,7 +257,7 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         # 1. 派工啟動 (working)
         r1 = client.post("/api/actions/pending", json={
             "agent": "w13:p1",
-            "title": "market-ticker · agy · w13:p1",
+            "title": "market-ticker · agy",
             "question": "🔨 工人正在執行任務...",
             "status": "working",
             "task_prompt": "實作平行抓取報價與單元測試",
@@ -279,7 +276,7 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         # 2. 中途卡住請示 (waiting_decision)
         r2 = client.post("/api/actions/pending", json={
             "agent": "w13:p1",
-            "title": "market-ticker · agy · w13:p1",
+            "title": "market-ticker · agy",
             "question": "【背景】報價模組已完成\n是否啟用快取？",
             "options": ["選項 1：啟用", "選項 2：不啟用"],
             "status": "waiting_decision",
@@ -292,8 +289,7 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         assert body2["working_count"] == 0
 
         # 3. 主人點擊選項解鎖 -> 卡片不消失，轉回 working 狀態
-        fake_proc = MagicMock(returncode=0, stdout="ok", stderr="")
-        with patch.object(subprocess, "run", return_value=fake_proc):
+        with patch.object(worker_manager, "relay_to_worker", return_value={"success": True}):
             r_unlock = client.post(f"/api/actions/pending/{action_id}/resolve", json={
                 "answer": "選項 1：啟用",
                 "dismiss": False,
@@ -309,7 +305,7 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         summary_text = "✅ 完成項目\n- 完成平行抓取與快取機制\n🧪 驗證結果\n- pytest 6 passed"
         r3 = client.post("/api/actions/pending", json={
             "agent": "w13:p1",
-            "title": "market-ticker · agy · w13:p1",
+            "title": "market-ticker · agy",
             "question": summary_text,
             "summary": summary_text,
             "status": "completed",
@@ -320,7 +316,7 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         assert r3.json()["attention_count"] == 1
 
         # 5. 主人直接在完工卡片輸入 Follow-up 續派第 2 輪
-        with patch.object(subprocess, "run", return_value=fake_proc) as mock_dispatch:
+        with patch.object(worker_manager, "relay_to_worker", return_value={"success": True}) as mock_relay:
             r_followup = client.post(f"/api/actions/pending/{action_id}/resolve", json={
                 "answer": "再幫我加上超時重試機制",
                 "dismiss": False,
@@ -328,7 +324,7 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
             })
         assert r_followup.status_code == 200
         b_fu = r_followup.json()
-        assert b_fu["dispatched_to"] == "herdr_followup"
+        assert b_fu["dispatched_to"] == "worker_followup"
         card_r2 = b_fu["actions"][0]
         assert card_r2["status"] == "working"
         assert card_r2["round_no"] == 2
@@ -336,12 +332,12 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         assert len(card_r2["rounds"]) == 1
         assert card_r2["rounds"][0]["round_no"] == 1
         assert "完成平行抓取" in card_r2["rounds"][0]["summary"]
-        assert "dispatch" in mock_dispatch.call_args[0][0]
+        mock_relay.assert_called_once()
 
-        # 6. 第 2 輪完工後點「結案歸檔」(dismiss=True) -> 移入 history 永久保存
+        # 6. 第 2 輪完工後點「關閉 Worker」(dismiss=True) -> 移入 history 永久保存
         client.post("/api/actions/pending", json={
             "agent": "w13:p1",
-            "title": "market-ticker · agy · w13:p1",
+            "title": "market-ticker · agy",
             "question": "✅ 完成項目\n- 新增超時重試\n🧪 驗證結果\n- pytest 8 passed",
             "status": "completed",
         })
@@ -354,10 +350,10 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
         assert b_arch["count"] == 0
         assert len(b_arch["history"]) == 1
         assert b_arch["history"][0]["id"] == action_id
-        assert b_arch["history"][0]["status"] == "archived"
+        assert b_arch["history"][0]["status"] in ("archived", "closed")
 
-        # 7. 從歷史紀錄卡片直接點擊續派第 3 輪 -> 自動喚醒回目前派工清單
-        with patch.object(subprocess, "run", return_value=fake_proc):
+        # 7. 從歷史紀錄卡片直接點擊續派第 3 輪 -> 自動喚醒回目前清單
+        with patch.object(worker_manager, "relay_to_worker", return_value={"success": True}):
             r_revive = client.post(f"/api/actions/pending/{action_id}/resolve", json={
                 "answer": "幫我補上 Prometheus metrics",
                 "dismiss": False,
@@ -375,10 +371,9 @@ def test_herdr_dispatch_hub_lifecycle_followup_and_archive(tmp_path):
 
 
 def test_pending_action_ephemeral_auto_close_and_respawn_followup(tmp_path):
-    """驗證 ephemeral 暫時派工在結案歸檔時自動關閉 Herdr 分頁，且歷史續派時自動重開新子代理。"""
-    import json
-    import subprocess
+    """驗證關閉 Worker 歸檔後，從歷史續派時透過 worker_manager 喚醒接續。"""
     from config import settings
+    from worker_manager import worker_manager
 
     orig_data_dir = settings.DATA_DIR
     settings.DATA_DIR = tmp_path
@@ -387,38 +382,28 @@ def test_pending_action_ephemeral_auto_close_and_respawn_followup(tmp_path):
     try:
         r_create = client.post("/api/actions/pending", json={
             "agent": "demo-omp-090000",
-            "title": "demo · omp · w22:p1",
+            "title": "demo · omp",
             "question": "✅ 完成項目\n- 已完成",
-            "status": "completed",
+            "status": "idle",
             "task_prompt": "新增單元測試",
-            "pane_id": "w22:p1",
-            "ephemeral": True,
+            "session_alive": True,
             "cwd": str(tmp_path),
         })
         assert r_create.status_code == 200
         act = r_create.json()["action"]
-        assert act["pane_id"] == "w22:p1"
-        assert act["ephemeral"] is True
         assert act["cwd"] == str(tmp_path)
 
-        # 結案歸檔應自動執行 herdr_coordinator.py close --pane w22:p1
-        close_proc = MagicMock(returncode=0, stdout="closed", stderr="")
-        with patch.object(subprocess, "run", return_value=close_proc) as mock_close:
-            r_arch = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
-                "answer": "",
-                "dismiss": True,
-            })
+        r_arch = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
+            "answer": "",
+            "dismiss": True,
+        })
         assert r_arch.status_code == 200
         body_arch = r_arch.json()
         assert body_arch["pane_closed"] is True
-        assert body_arch["history"][0]["pane_closed"] is True
-        close_args = mock_close.call_args[0][0]
-        assert "close" in close_args and "--pane" in close_args and "w22:p1" in close_args
+        assert body_arch["history"][0]["close_reason"] == "manual_close"
+        assert body_arch["history"][0]["session_alive"] is False
 
-        # 從已關窗的歷史卡片喚醒續派 -> 自動走 spawn-dispatch 重開新視窗
-        respawn_stdout = json.dumps({"success": True, "agent": "demo-omp-090500", "pane_id": "w22:p9"})
-        respawn_proc = MagicMock(returncode=0, stdout=respawn_stdout, stderr="")
-        with patch.object(subprocess, "run", return_value=respawn_proc) as mock_respawn:
+        with patch.object(worker_manager, "relay_to_worker", return_value={"success": True}) as mock_relay:
             r_fu = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
                 "answer": "補上錯誤處理",
                 "dismiss": False,
@@ -426,21 +411,18 @@ def test_pending_action_ephemeral_auto_close_and_respawn_followup(tmp_path):
             })
         assert r_fu.status_code == 200
         body_fu = r_fu.json()
-        assert body_fu["dispatched_to"] == "herdr_followup_respawn"
-        assert body_fu["actions"][0]["agent"] == "demo-omp-090500"
-        assert body_fu["actions"][0]["pane_id"] == "w22:p9"
-        assert body_fu["actions"][0]["pane_closed"] is False
-        assert "spawn-dispatch" in mock_respawn.call_args[0][0]
+        assert body_fu["dispatched_to"] == "worker_followup"
+        assert body_fu["actions"][0]["session_alive"] is True
+        mock_relay.assert_called_once()
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
 
 
 def test_pending_action_reject_reason_and_abort(tmp_path):
-    """驗證品管打回原因欄位持久化，以及一鍵中止派工 (action='abort') 歸檔並關窗。"""
-    import json
-    import subprocess
+    """驗證品管打回原因欄位持久化，以及一鍵中止派工 (action='abort') 歸檔並關閉 Worker。"""
     from config import settings
+    from worker_manager import worker_manager
 
     orig_data_dir = settings.DATA_DIR
     settings.DATA_DIR = tmp_path
@@ -449,25 +431,19 @@ def test_pending_action_reject_reason_and_abort(tmp_path):
     try:
         r1 = client.post("/api/actions/pending", json={
             "agent": "proj-omp-111111",
-            "title": "proj · omp · w26:p1",
+            "title": "proj · omp",
             "question": "🔁 監工品管未過，第 1/3 次打回重修中...",
             "status": "retrying",
             "task_prompt": "新增功能",
             "retry_count": 1,
             "max_retries": 3,
             "reject_reason": "缺少邊界條件單元測試",
-            "pane_id": "w26:p1",
-            "ephemeral": True,
-            "watch_task_id": "task_20261129_111111",
         })
         assert r1.status_code == 200
         act = r1.json()["action"]
         assert act["reject_reason"] == "缺少邊界條件單元測試"
-        assert act["watch_task_id"] == "task_20261129_111111"
 
-        abort_stdout = json.dumps({"success": True, "pane_closed": True})
-        abort_proc = MagicMock(returncode=0, stdout=abort_stdout, stderr="")
-        with patch.object(subprocess, "run", return_value=abort_proc) as mock_abort:
+        with patch.object(worker_manager, "close_worker", wraps=worker_manager.close_worker) as mock_close:
             r_abort = client.post(f"/api/actions/pending/{act['id']}/resolve", json={
                 "answer": "",
                 "dismiss": False,
@@ -480,18 +456,17 @@ def test_pending_action_reject_reason_and_abort(tmp_path):
         assert body["count"] == 0
         assert len(body["history"]) == 1
         assert body["history"][0]["aborted"] is True
-        abort_cmd = mock_abort.call_args[0][0]
-        assert "abort" in abort_cmd and "--watch-task-id" in abort_cmd and "--close-pane" in abort_cmd
+        assert body["history"][0]["close_reason"] == "aborted"
+        mock_close.assert_called_once()
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
 
 
 def test_herdr_projects_and_spawn_dispatch_api(tmp_path):
-    """驗證 /api/herdr/projects 掃描工作區專案，以及 /api/herdr/spawn-dispatch 原子化派工端點。"""
-    import json
-    import subprocess
+    """驗證 /api/herdr/projects 掃描工作區專案，以及 /api/herdr/spawn-dispatch 走無頭 WorkerManager。"""
     from config import settings
+    from worker_manager import worker_manager
 
     proj_a = tmp_path / "demo_alpha"
     (proj_a / ".git").mkdir(parents=True)
@@ -514,9 +489,7 @@ def test_herdr_projects_and_spawn_dispatch_api(tmp_path):
         assert projs[0]["has_git"] is True
         assert projs[0]["has_agents_md"] is True
 
-        fake_out = json.dumps({"success": True, "agent": "demo_alpha-omp-120000", "pane_id": "w30:p1"})
-        fake_proc = MagicMock(returncode=0, stdout=fake_out, stderr="")
-        with patch.object(subprocess, "run", return_value=fake_proc) as mock_run:
+        with patch.object(worker_manager, "spawn_worker", return_value={"success": True, "agent": "demo_alpha-omp-120000"}) as mock_spawn:
             r_spawn = client.post("/api/herdr/spawn-dispatch", json={
                 "cwd": str(proj_a),
                 "prompt": "補齊 API 單元測試",
@@ -526,17 +499,16 @@ def test_herdr_projects_and_spawn_dispatch_api(tmp_path):
         body = r_spawn.json()
         assert body["status"] == "ok"
         assert body["agent"] == "demo_alpha-omp-120000"
-        assert body["pane_id"] == "w30:p1"
-        cmd = mock_run.call_args[0][0]
-        assert "spawn-dispatch" in cmd and str(proj_a.resolve()) in cmd
+        assert mock_spawn.call_args.kwargs["engine"] == "omp"
     finally:
         main.app.dependency_overrides.pop(main.verify_token, None)
         settings.DATA_DIR = orig_data_dir
 
 
 def test_herdr_agent_terminal_endpoint(tmp_path):
-    """驗證 GET /api/herdr/agents/{agent}/terminal 回傳即時終端輸出、耗時與結構化工具軌跡，及查無代理回傳 404。"""
+    """驗證 GET /api/herdr/agents/{agent}/terminal 與 /api/workers/{id}/log 回傳即時日誌、離線回退及 404。"""
     from config import settings
+    from worker_manager import worker_manager
 
     orig_data_dir = settings.DATA_DIR
     settings.DATA_DIR = tmp_path
@@ -545,8 +517,7 @@ def test_herdr_agent_terminal_endpoint(tmp_path):
     try:
         client.post("/api/actions/pending", json={
             "agent": "demo-omp-101010",
-            "pane_id": "w12:p1",
-            "title": "demo · omp · w12:p1",
+            "title": "demo · omp",
             "question": "🔨 工人正在執行任務...",
             "status": "working",
             "elapsed_seconds": 42,
@@ -555,25 +526,25 @@ def test_herdr_agent_terminal_endpoint(tmp_path):
             "terminal_tail": "fallback tail",
         })
 
-        fake_agent = {
+        fake_log = {
+            "found": True,
             "agent": "demo-omp-101010",
-            "pane_id": "w12:p1",
-            "agent_status": "working",
+            "title": "demo · omp",
             "cwd": "/tmp/demo",
-        }
-        fake_turns = {
+            "model_name": "Gemini-GW-LB/gemini-4-hydrogen",
+            "status": "working",
+            "elapsed_seconds": 42,
+            "tool_count": 3,
             "tool_calls": ["read", "edit", "bash"],
-            "latest_reply": "正在跑測試",
+            "terminal": "Running pytest...\n3 passed in 0.12s",
+            "lines": 2,
+            "is_live": True,
         }
-        with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=fake_agent), \
-             patch("scripts.herdr_coordinator.read_herdr_agent_visible", return_value="\x1b[32mRunning pytest...\x1b[0m\n3 passed in 0.12s"), \
-             patch("scripts.herdr_coordinator.read_session_turns", return_value=fake_turns), \
-             patch("main._detect_herdr_agent_model", return_value="Gemini-GW-LB/gemini-4-hydrogen"):
+        with patch.object(worker_manager, "get_worker_log", return_value=fake_log):
             resp = client.get("/api/herdr/agents/demo-omp-101010/terminal?lines=80")
         assert resp.status_code == 200
         body = resp.json()
         assert body["agent"] == "demo-omp-101010"
-        assert body["pane_id"] == "w12:p1"
         assert body["status"] == "working"
         assert body["elapsed_seconds"] == 42
         assert body["tool_count"] == 3
@@ -582,8 +553,8 @@ def test_herdr_agent_terminal_endpoint(tmp_path):
         assert "3 passed in 0.12s" in body["terminal"]
         assert body["is_live"] is True
 
-        # 終端已離線時仍可從 pending_actions 回退讀取紀錄並回報 is_live=False
-        with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=None):
+        # 離線時仍可從 pending_actions 回退讀取紀錄並回報 is_live=False
+        with patch.object(worker_manager, "get_worker_log", return_value={"found": False}):
             resp_offline = client.get("/api/herdr/agents/demo-omp-101010/terminal")
         assert resp_offline.status_code == 200
         offline_body = resp_offline.json()
@@ -592,7 +563,7 @@ def test_herdr_agent_terminal_endpoint(tmp_path):
         assert offline_body["tool_calls"] == ["read", "edit"]
 
         # 完全不存在的 Agent 回傳 404
-        with patch("scripts.herdr_coordinator.get_herdr_agent", return_value=None):
+        with patch.object(worker_manager, "get_worker_log", return_value={"found": False}):
             resp_404 = client.get("/api/herdr/agents/nonexistent-agent/terminal")
         assert resp_404.status_code == 404
     finally:

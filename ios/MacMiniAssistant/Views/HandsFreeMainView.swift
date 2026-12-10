@@ -972,7 +972,7 @@ struct HandsFreeMainView: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Herdr 派工督工抽屜，目前 \(pendingActions.count) 項活躍任務")
+            .accessibilityLabel("Workers 抽屜，目前 \(pendingActions.count) 項任務")
 
             // 設定按鈕
             Button(action: {
@@ -5851,7 +5851,7 @@ private struct PendingActionsSheetView: View {
 
                 VStack(spacing: 0) {
                     Picker("檢視分頁", selection: $selectedTab) {
-                        Text("📌 目前派工 (\(actions.count + subagents.count))").tag(HubTab.active)
+                        Text("📌 進行中 / 待命 (\(actions.count + subagents.count))").tag(HubTab.active)
                         Text("🕘 歷史紀錄 (\(history.count))").tag(HubTab.history)
                     }
                     .pickerStyle(.segmented)
@@ -5868,13 +5868,13 @@ private struct PendingActionsSheetView: View {
                             Image(systemName: selectedTab == .active ? "checkmark.seal.fill" : "clock.arrow.circlepath")
                                 .font(.system(size: 40))
                                 .foregroundColor(.cyan.opacity(0.8))
-                            Text(selectedTab == .active ? "目前沒有進行中或待處理的派工" : "尚無已結案的歷史派工紀錄")
+                            Text(selectedTab == .active ? "目前沒有執行中或待命的 Workers" : "尚無已關閉的歷史 Worker 紀錄")
                                 .font(.headline)
                                 .foregroundColor(.white)
                             Text(
                                 selectedTab == .active
-                                    ? "當主大腦派工給 Herdr 工人或子代理時，這裡會即時顯示執行進度、待拍板問題與完工檢閱卡片。"
-                                    : "在目前派工卡片點擊「結案歸檔」後，所有派工與驗收紀錄都會永久保存在這裡，隨時可喚醒續派。"
+                                    ? "當主大腦派出探索、調研、開發或 Backlog Worker 時，這裡會即時顯示進度、待拍板問題、長駐狀態與結果。"
+                                    : "手動關閉或超時自動回收的 Workers 都會永久保存在這裡，包含主大腦統整結果與產出，隨時可喚醒續派。"
                             )
                             .font(.subheadline)
                             .foregroundColor(.white.opacity(0.6))
@@ -5916,7 +5916,7 @@ private struct PendingActionsSheetView: View {
                     }
                 }
             }
-            .navigationTitle("Herdr 派工督工中心")
+            .navigationTitle("Workers")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -6040,13 +6040,17 @@ private struct PendingActionsSheetView: View {
 
     private func statusInfo(for item: PendingActionItem, isHistoryTab: Bool) -> (label: String, color: Color) {
         if isHistoryTab || item.isArchived {
-            return ("已結案歸檔", .gray)
+            let reason = item.displayCloseReason
+            return (reason.isEmpty ? "已關閉" : "已關閉 · \(reason)", .gray)
         }
         if item.isWaitingDecision {
             return ("待您決策", .orange)
         }
         if item.isNeedsAttention {
             return ("待處理", Color(red: 1.0, green: 0.36, blue: 0.24))
+        }
+        if item.isIdle {
+            return ("長駐待命", .mint)
         }
         if item.isCompleted {
             return ("完工待檢閱", .cyan)
@@ -6189,6 +6193,33 @@ private struct PendingActionsSheetView: View {
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(st.color.opacity(0.16)))
+
+                            if !item.displayRoleBadge.isEmpty {
+                                Text(item.displayRoleBadge)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.85))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.white.opacity(0.1)))
+                            }
+
+                            if !item.engine.isEmpty {
+                                Text(item.engine.uppercased())
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.cyan.opacity(0.9))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.14)))
+                            }
+
+                            if !isHistoryTab && item.sessionAlive {
+                                Text("🟢 長駐")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(.mint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.mint.opacity(0.14)))
+                            }
 
                             if item.roundNo > 1 {
                                 Text("第 \(item.roundNo) 輪")
@@ -6632,7 +6663,7 @@ private struct PendingActionsSheetView: View {
             let isCompletedPrimary = item.isCompleted && !isHistoryTab
             let archiveTitle = isHistoryTab
                 ? "刪除紀錄"
-                : (item.isCompleted ? (item.ephemeral ? "✅ 結案關窗" : "✅ 結案歸檔") : "歸檔")
+                : (item.isCompleted ? "⏹️ 關閉 Worker" : "關閉並歸檔")
             HStack(spacing: 8) {
                 Button(action: {
                     onDiscussAction(item)

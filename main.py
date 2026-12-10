@@ -244,6 +244,32 @@ class PendingActionCreateRequest(BaseModel):
     thinking_level: str = ""
     context_tokens: int = 0
     question_items: List[dict] = []
+    worker_role: str = ""
+    origin: str = ""
+    engine: str = ""
+    worktree_branch: str = ""
+    session_alive: Optional[bool] = None
+    idle_expires_at: str = ""
+    close_reason: str = ""
+    closed_at: str = ""
+    artifacts: List[str] = []
+
+
+class WorkerSpawnRequest(BaseModel):
+    cwd: str = ""
+    project: str = ""
+    prompt: str
+    worker_role: str = "general"  # research | coding | backlog | general
+    origin: str = "ios"           # main_brain | backlog | ios | cli
+    engine: Optional[str] = None  # auto | agy | omp
+    label: str = ""
+    name: str = ""
+    task_title: str = ""
+    criteria: str = ""
+    max_retries: int = 3
+    no_review: bool = False
+    use_worktree: bool = False
+    model: str = ""
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
@@ -464,6 +490,9 @@ def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
         st = (x.get("status") or "waiting_decision").strip().lower()
         if st in ("working", "retrying"):
             working += 1
+        elif st in ("idle", "closed"):
+            # 長駐待命或已關閉不計入需注意紅點
+            continue
         else:
             # waiting_decision / completed / failed / needs_attention 皆計入需主人注意
             attention += 1
@@ -530,6 +559,15 @@ def _upsert_pending_action(
     thinking_level: str = "",
     context_tokens: int = 0,
     question_items: Optional[List[dict]] = None,
+    worker_role: str = "",
+    origin: str = "",
+    engine: str = "",
+    worktree_branch: str = "",
+    session_alive: Optional[bool] = None,
+    idle_expires_at: str = "",
+    close_reason: str = "",
+    closed_at: str = "",
+    artifacts: Optional[List[str]] = None,
 ) -> dict:
     import uuid
     now_iso = datetime.now().isoformat()
@@ -639,6 +677,15 @@ def _upsert_pending_action(
             "model_name": (model_name or "").strip() or ((existing or {}).get("model_name") or ""),
             "thinking_level": (thinking_level or "").strip() or ((existing or {}).get("thinking_level") or ""),
             "context_tokens": int(context_tokens) if int(context_tokens or 0) > 0 else int((existing or {}).get("context_tokens") or 0),
+            "worker_role": (worker_role or "").strip() or ((existing or {}).get("worker_role") or ""),
+            "origin": (origin or "").strip() or ((existing or {}).get("origin") or ""),
+            "engine": (engine or "").strip() or ((existing or {}).get("engine") or ""),
+            "worktree_branch": (worktree_branch or "").strip() or ((existing or {}).get("worktree_branch") or ""),
+            "session_alive": bool(session_alive) if session_alive is not None else bool((existing or {}).get("session_alive", False)),
+            "idle_expires_at": (idle_expires_at or "").strip() if effective_status in ("idle", "closed") or (idle_expires_at or "").strip() else ((existing or {}).get("idle_expires_at") or ""),
+            "close_reason": (close_reason or "").strip() or ((existing or {}).get("close_reason") or ""),
+            "closed_at": (closed_at or "").strip() or ((existing or {}).get("closed_at") or ""),
+            "artifacts": [str(a).strip() for a in (artifacts or []) if str(a).strip()] or list((existing or {}).get("artifacts") or []),
         }
         items = [x for x in items if x.get("agent") != agent_clean]
         items.insert(0, item)
@@ -3050,152 +3097,99 @@ def _detect_herdr_agent_model(pane_id: str, engine: str, agent_session: Optional
     return ""
 
 
+@app.get("/api/workers")
+def list_workers_api(_authorized: bool = Depends(verify_token)):
+    """列出所有活躍與長駐待命的無頭 Workers（含角色、引擎、長駐狀態）。"""
+    from worker_manager import worker_manager
+    workers = worker_manager.list_workers()
+    return {"workers": workers, "agents": workers, "count": len(workers)}
+
+
 @app.get("/api/herdr/agents")
 def list_herdr_agents(_authorized: bool = Depends(verify_token)):
-    """即時查詢本機線上 Herdr Agent 清單，供 iOS 輸入框 @ 選單挑選派工目標。"""
-    import subprocess
-    from pathlib import Path
-
-    try:
-        proc = subprocess.run(
-            ["herdr", "agent", "list"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if proc.returncode != 0:
-            return {"agents": [], "error": proc.stderr.strip() or "herdr exited non-zero"}
-        raw = json.loads(proc.stdout or "{}")
-        raw_agents = raw.get("result", {}).get("agents", [])
-        agents = []
-        for item in raw_agents:
-            cwd = item.get("cwd") or item.get("foreground_cwd") or ""
-            project = Path(cwd).name if cwd else (item.get("name") or item.get("pane_id") or "unknown")
-            name = item.get("name") or project
-            pane_id = item.get("pane_id") or project
-            engine = item.get("agent") or ""
-            model_name = _detect_herdr_agent_model(pane_id, engine, item.get("agent_session"))
-            agents.append({
-                "id": pane_id,
-                "label": project,
-                "name": name,
-                "project": project,
-                "engine": engine,
-                "model": model_name,
-                "status": item.get("agent_status") or "unknown",
-                "pane_id": pane_id,
-                "cwd": cwd,
-                "focused": bool(item.get("focused", False)),
-            })
-        return {"agents": agents}
-    except Exception as ex:
-        return {"agents": [], "error": str(ex)}
+    """向下相容端點：改由無頭 WorkerManager 回傳活躍 Workers 清單。"""
+    from worker_manager import worker_manager
+    workers = worker_manager.list_workers()
+    agents = []
+    for w in workers:
+        cwd = str(w.get("cwd") or "")
+        project = Path(cwd).name if cwd else str(w.get("name") or w.get("id") or "worker")
+        agents.append({
+            "id": w.get("id", ""),
+            "label": project,
+            "name": w.get("name", project),
+            "project": project,
+            "engine": w.get("engine", ""),
+            "model": w.get("model_name", ""),
+            "status": w.get("status", "unknown"),
+            "pane_id": "",
+            "cwd": cwd,
+            "focused": False,
+            "worker_role": w.get("worker_role", "general"),
+            "session_alive": bool(w.get("session_alive", False)),
+        })
+    return {"agents": agents}
 
 
+@app.get("/api/workers/{worker_id}/log")
 @app.get("/api/herdr/agents/{agent}/terminal")
-def get_herdr_agent_terminal(
-    agent: str,
+def get_worker_log_api(
+    worker_id: Optional[str] = None,
+    agent: Optional[str] = None,
     lines: int = 120,
     _authorized: bool = Depends(verify_token),
 ):
-    """零 Token 即時讀取指定 Herdr Agent/窗格最新終端可視輸出、累計耗時與結構化工具軌跡。"""
-    from scripts.herdr_coordinator import (
-        clean_terminal_text,
-        get_herdr_agent,
-        read_herdr_agent_visible,
-        read_session_turns,
-        resolve_workspace_label,
-    )
+    """直接讀取無頭 Worker 的 ACP 事件緩衝與底層 JSONL Session Log 最後 N 行。"""
+    from worker_manager import worker_manager
 
-    target = (agent or "").strip()
+    target = (worker_id or agent or "").strip()
     if not target:
-        raise HTTPException(status_code=400, detail="Agent 識別碼不可為空")
+        raise HTTPException(status_code=400, detail="Worker 識別碼不可為空")
 
-    safe_lines = max(20, min(400, int(lines or 120)))
+    safe_lines = max(20, min(300, int(lines or 120)))
+    live_log = worker_manager.get_worker_log(target, lines=safe_lines)
+
     with _PENDING_ACTIONS_LOCK:
         pending_items = _load_pending_actions()
         history_items = _load_herdr_history()
-    matched_action = next((x for x in pending_items if (x.get("agent") or "").strip() == target), None)
+    matched_action = next((x for x in pending_items if (x.get("agent") or "").strip() == target or (x.get("id") or "").strip() == target), None)
     if not matched_action:
-        matched_action = next((x for x in history_items if (x.get("agent") or "").strip() == target), None)
+        matched_action = next((x for x in history_items if (x.get("agent") or "").strip() == target or (x.get("id") or "").strip() == target), None)
 
-    agent_info = get_herdr_agent(target)
-    if not agent_info and matched_action:
-        pane_fallback = (matched_action.get("pane_id") or "").strip()
-        if pane_fallback and pane_fallback != target:
-            agent_info = get_herdr_agent(pane_fallback)
+    if not live_log.get("found") and not matched_action:
+        raise HTTPException(status_code=404, detail=f"找不到 Worker：{target}")
 
-    if not agent_info and not matched_action:
-        raise HTTPException(status_code=404, detail=f"找不到 Herdr Agent：{target}")
+    if live_log.get("found"):
+        terminal_text = (live_log.get("terminal") or "").strip() or (matched_action or {}).get("terminal_tail", "")
+        return {
+            "agent": target,
+            "pane_id": "",
+            "title": live_log.get("title") or (matched_action or {}).get("title") or target,
+            "cwd": live_log.get("cwd") or (matched_action or {}).get("cwd") or "",
+            "model_name": live_log.get("model_name") or (matched_action or {}).get("model_name") or "",
+            "status": live_log.get("status") or (matched_action or {}).get("status") or "unknown",
+            "elapsed_seconds": live_log.get("elapsed_seconds") or _resolve_elapsed_seconds(matched_action, allow_now_fallback=True),
+            "tool_count": max(int(live_log.get("tool_count") or 0), int((matched_action or {}).get("tool_count") or 0)),
+            "tool_calls": live_log.get("tool_calls") or (matched_action or {}).get("tool_calls") or [],
+            "terminal": terminal_text,
+            "lines": len(terminal_text.splitlines()) if terminal_text else 0,
+            "is_live": bool(live_log.get("is_live")),
+        }
 
-    query_target = (agent_info.get("agent") or agent_info.get("pane_id") or target) if isinstance(agent_info, dict) else target
-    raw_visible = read_herdr_agent_visible(query_target, lines=safe_lines) if agent_info else ""
-    cleaned_terminal = clean_terminal_text(raw_visible)
-    if not cleaned_terminal and matched_action:
-        cleaned_terminal = (matched_action.get("terminal_tail") or "").strip()
-
-    turns = read_session_turns(query_target, agent_info=agent_info, baseline_lines=0) if agent_info else {}
-    raw_tools = [str(t).strip() for t in (turns.get("tool_calls") or []) if str(t).strip()]
-    if not raw_tools and matched_action:
-        raw_tools = [str(t).strip() for t in (matched_action.get("tool_calls") or []) if str(t).strip()]
-
-    tool_count = max(
-        len(raw_tools),
-        int((matched_action or {}).get("tool_count") or 0),
-    )
-    recent_tools = raw_tools[-8:]
-
-    status_val = ""
-    if isinstance(agent_info, dict):
-        status_val = str(agent_info.get("agent_status") or "").strip()
-    if not status_val and matched_action:
-        status_val = str(matched_action.get("status") or "unknown").strip()
-    if not status_val:
-        status_val = "unknown"
-
-    elapsed_seconds = _resolve_elapsed_seconds(matched_action, allow_now_fallback=True) if matched_action else 0
-
-    title_val = (
-        (matched_action or {}).get("title")
-        or (resolve_workspace_label(query_target, agent_info=agent_info) if agent_info else target)
-    )
-    pane_id_val = (
-        (agent_info.get("pane_id") if isinstance(agent_info, dict) else "")
-        or (matched_action or {}).get("pane_id")
-        or ""
-    )
-    cwd_val = (
-        ((agent_info.get("cwd") or agent_info.get("foreground_cwd")) if isinstance(agent_info, dict) else "")
-        or (matched_action or {}).get("cwd")
-        or ""
-    )
-    model_val = (
-        (matched_action or {}).get("model_name")
-        or (
-            _detect_herdr_agent_model(
-                pane_id_val,
-                str(agent_info.get("agent") or ""),
-                agent_info.get("agent_session"),
-            )
-            if isinstance(agent_info, dict)
-            else ""
-        )
-    )
-
+    tail_text = (matched_action.get("terminal_tail") or "").strip()
     return {
         "agent": target,
-        "pane_id": pane_id_val,
-        "title": title_val,
-        "cwd": cwd_val,
-        "model_name": model_val,
-        "status": status_val,
-        "elapsed_seconds": elapsed_seconds,
-        "tool_count": tool_count,
-        "tool_calls": recent_tools,
-        "terminal": cleaned_terminal,
-        "lines": len(cleaned_terminal.splitlines()) if cleaned_terminal else 0,
-        "is_live": bool(agent_info),
+        "pane_id": "",
+        "title": matched_action.get("title") or target,
+        "cwd": matched_action.get("cwd") or "",
+        "model_name": matched_action.get("model_name") or "",
+        "status": matched_action.get("status") or "unknown",
+        "elapsed_seconds": _resolve_elapsed_seconds(matched_action, allow_now_fallback=False),
+        "tool_count": int(matched_action.get("tool_count") or 0),
+        "tool_calls": [str(t).strip() for t in (matched_action.get("tool_calls") or []) if str(t).strip()][-8:],
+        "terminal": tail_text,
+        "lines": len(tail_text.splitlines()) if tail_text else 0,
+        "is_live": False,
     }
 
 
@@ -3247,11 +3241,91 @@ def list_herdr_projects(_authorized: bool = Depends(verify_token)):
     return {"projects": projects}
 
 
+@app.post("/api/workers/spawn")
+def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify_token)):
+    """通用無頭長駐 Worker 派工端點（支援 research / coding / backlog / general）。"""
+    from worker_manager import worker_manager
+
+    prompt_clean = (req.prompt or "").strip()
+    if not prompt_clean:
+        raise HTTPException(status_code=400, detail="任務指令不可為空")
+
+    cwd_str = (req.cwd or "").strip()
+    if not cwd_str and (req.project or "").strip():
+        cwd_str = str(_get_herdr_workspace_root() / req.project.strip())
+    if not cwd_str:
+        cwd_str = str(settings.BASE_DIR)
+
+    cwd_path = Path(cwd_str).expanduser()
+    if not cwd_path.is_dir():
+        raise HTTPException(status_code=400, detail=f"找不到專案目錄：{cwd_str}")
+
+    sdata = worker_manager.spawn_worker(
+        cwd=str(cwd_path.resolve()),
+        prompt=prompt_clean,
+        worker_role=(req.worker_role or "general").strip().lower(),
+        origin=(req.origin or "ios").strip().lower(),
+        engine=req.engine,
+        label=(req.label or "").strip() or None,
+        name=(req.name or "").strip() or None,
+        task_title=(req.task_title or "").strip() or None,
+        criteria=(req.criteria or "").strip() or None,
+        max_retries=max(0, int(req.max_retries)),
+        auto_review=not req.no_review,
+        use_worktree=bool(req.use_worktree),
+        model=(req.model or "").strip() or None,
+    )
+    if not sdata.get("success"):
+        raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動 Worker 失敗"))
+
+    with _PENDING_ACTIONS_LOCK:
+        remaining = _load_pending_actions()
+        history_out = _load_herdr_history()
+    attention_count, working_count = _compute_action_counts(remaining)
+    return {
+        "status": "ok",
+        "worker_id": sdata.get("worker_id", ""),
+        "agent": sdata.get("agent", ""),
+        "pane_id": "",
+        "cwd": str(cwd_path.resolve()),
+        "actions": remaining,
+        "count": len(remaining),
+        "attention_count": attention_count,
+        "working_count": working_count,
+        "history": history_out,
+    }
+
+
+@app.post("/api/workers/{worker_id}/close")
+def close_worker_api(worker_id: str, _authorized: bool = Depends(verify_token)):
+    """手動關閉指定的長駐 Worker 進程並歸檔至歷史紀錄。"""
+    from worker_manager import worker_manager
+
+    target_id = (worker_id or "").strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail="Worker 識別碼不可為空")
+    res = worker_manager.close_worker(target_id, reason="manual_close")
+    with _PENDING_ACTIONS_LOCK:
+        remaining = _load_pending_actions()
+        history_out = _load_herdr_history()
+    attention_count, working_count = _compute_action_counts(remaining)
+    return {
+        "status": "ok",
+        "closed": True,
+        "worker_id": target_id,
+        "close_reason": res.get("close_reason", "manual_close"),
+        "actions": remaining,
+        "count": len(remaining),
+        "attention_count": attention_count,
+        "working_count": working_count,
+        "history": history_out,
+    }
+
+
 @app.post("/api/herdr/spawn-dispatch")
 def spawn_herdr_dispatch_api(req: HerdrSpawnDispatchRequest, _authorized: bool = Depends(verify_token)):
-    """於指定專案目錄原子化開啟全新 Herdr OMP 子代理並直接派發任務。"""
-    import subprocess
-    import sys
+    """向下相容端點：改由無頭長駐 WorkerManager 啟動新 Worker 執行任務。"""
+    from worker_manager import worker_manager
 
     prompt_clean = (req.prompt or "").strip()
     if not prompt_clean:
@@ -3265,52 +3339,21 @@ def spawn_herdr_dispatch_api(req: HerdrSpawnDispatchRequest, _authorized: bool =
     if not cwd_path or not cwd_path.is_dir():
         raise HTTPException(status_code=400, detail=f"找不到專案目錄：{cwd_str}")
 
-    kind_val = (req.kind or "omp").strip().lower()
-    if kind_val not in ("omp", "agy"):
-        kind_val = "omp"
-
-    cmd = [
-        sys.executable,
-        "scripts/herdr_coordinator.py",
-        "spawn-dispatch",
-        "--cwd", str(cwd_path.resolve()),
-        "--prompt", prompt_clean,
-        "--kind", kind_val,
-        "--max-retries", str(max(0, int(req.max_retries))),
-        "--json",
-    ]
-    if (req.label or "").strip():
-        cmd.extend(["--label", req.label.strip()])
-    if (req.name or "").strip():
-        cmd.extend(["--name", req.name.strip()])
-    if (req.criteria or "").strip():
-        cmd.extend(["--criteria", req.criteria.strip()])
-    if req.no_review:
-        cmd.append("--no-review")
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(settings.BASE_DIR),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=75,
-        )
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="啟動新子代理逾時，請稍後再試")
-
-    if proc.returncode != 0:
-        err_detail = (proc.stderr or proc.stdout or "啟動新子代理失敗").strip()
-        raise HTTPException(status_code=502, detail=err_detail[:300])
-
-    sdata: dict = {}
-    try:
-        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-        if lines:
-            sdata = json.loads(lines[-1])
-    except Exception:
-        sdata = {}
+    kind_val = (req.kind or "").strip().lower() or None
+    sdata = worker_manager.spawn_worker(
+        cwd=str(cwd_path.resolve()),
+        prompt=prompt_clean,
+        worker_role="coding",
+        origin="ios",
+        engine=kind_val,
+        label=(req.label or "").strip() or None,
+        name=(req.name or "").strip() or None,
+        criteria=(req.criteria or "").strip() or None,
+        max_retries=max(0, int(req.max_retries)),
+        auto_review=not req.no_review,
+    )
+    if not sdata.get("success"):
+        raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動新 Worker 失敗"))
 
     with _PENDING_ACTIONS_LOCK:
         remaining = _load_pending_actions()
@@ -3319,7 +3362,7 @@ def spawn_herdr_dispatch_api(req: HerdrSpawnDispatchRequest, _authorized: bool =
     return {
         "status": "ok",
         "agent": sdata.get("agent", ""),
-        "pane_id": sdata.get("pane_id", ""),
+        "pane_id": "",
         "cwd": str(cwd_path.resolve()),
         "actions": remaining,
         "count": len(remaining),
@@ -3415,6 +3458,15 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
         model_name=req.model_name,
         thinking_level=req.thinking_level,
         context_tokens=req.context_tokens,
+        worker_role=req.worker_role,
+        origin=req.origin,
+        engine=req.engine,
+        worktree_branch=req.worktree_branch,
+        session_alive=req.session_alive,
+        idle_expires_at=req.idle_expires_at,
+        close_reason=req.close_reason,
+        closed_at=req.closed_at,
+        artifacts=req.artifacts,
     )
     with _PENDING_ACTIONS_LOCK:
         items = _load_pending_actions()
@@ -3454,56 +3506,35 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
     dispatched_to = None
     now_iso = datetime.now().isoformat()
     target_status = (target.get("status") or "waiting_decision").strip().lower()
-    is_tracked_lifecycle = bool(target.get("task_prompt") or target.get("rounds") or target_status in ("working", "retrying", "completed", "archived"))
-    if (req.action or "").strip().lower() == "abort":
-        pane_closed = False
-        pane_id_val = (target.get("pane_id") or "").strip()
+    is_tracked_lifecycle = bool(target.get("task_prompt") or target.get("rounds") or target_status in ("working", "retrying", "completed", "idle", "archived", "closed"))
+    req_action_lower = (req.action or "").strip().lower()
+    if req_action_lower in ("abort", "close"):
+        from worker_manager import worker_manager
         agent_val = (target.get("agent") or "").strip()
-        watch_id_val = (target.get("watch_task_id") or "").strip()
-        should_close = req.close_pane if req.close_pane is not None else bool(target.get("ephemeral"))
-        abort_cmd = [sys.executable, "scripts/herdr_coordinator.py", "abort", "--json"]
-        if agent_val:
-            abort_cmd.extend(["--agent", agent_val])
-        if pane_id_val:
-            abort_cmd.extend(["--pane", pane_id_val])
-        if watch_id_val:
-            abort_cmd.extend(["--watch-task-id", watch_id_val])
-        if should_close:
-            abort_cmd.append("--close-pane")
-        try:
-            aproc = subprocess.run(
-                abort_cmd,
-                cwd=str(settings.BASE_DIR),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if aproc.returncode == 0:
-                lines = [ln.strip() for ln in (aproc.stdout or "").splitlines() if ln.strip()]
-                if lines:
-                    adata = json.loads(lines[-1])
-                    pane_closed = bool(adata.get("pane_closed"))
-        except Exception:
-            pane_closed = False
-
+        close_reason = "aborted" if req_action_lower == "abort" else "manual_close"
+        worker_manager.close_worker(agent_val or action_id, reason=close_reason)
         with _PENDING_ACTIONS_LOCK:
-            archived_target = dict(target)
-            archived_target["aborted"] = True
-            if pane_closed:
+            remaining = _load_pending_actions()
+            if any(x.get("id") == action_id for x in remaining):
+                archived_target = dict(target)
+                archived_target["aborted"] = (req_action_lower == "abort")
+                archived_target["status"] = "closed"
+                archived_target["session_alive"] = False
+                archived_target["close_reason"] = close_reason
+                archived_target["closed_at"] = now_iso
                 archived_target["pane_closed"] = True
-            if not archived_target.get("summary"):
-                archived_target["summary"] = "⏹️ 已由主人手動中止任務"
-            _archive_herdr_action(archived_target)
-            remaining = [x for x in _load_pending_actions() if x.get("id") != action_id]
-            _save_pending_actions(remaining)
+                if req_action_lower == "abort" and not archived_target.get("summary"):
+                    archived_target["summary"] = "⏹️ 已由主人手動中止任務"
+                _archive_herdr_action(archived_target)
+                remaining = [x for x in remaining if x.get("id") != action_id]
+                _save_pending_actions(remaining)
             history_out = _load_herdr_history()
         attention_count, working_count = _compute_action_counts(remaining)
         return {
             "status": "ok",
             "relayed": True,
-            "dispatched_to": "aborted",
-            "pane_closed": pane_closed,
+            "dispatched_to": close_reason,
+            "pane_closed": True,
             "actions": remaining,
             "count": len(remaining),
             "attention_count": attention_count,
@@ -3512,30 +3543,10 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
         }
 
     if req.dismiss:
-        pane_closed = False
+        from worker_manager import worker_manager
         if not from_history and is_tracked_lifecycle and not (target.get("source") or "").startswith("brain"):
-            should_close = req.close_pane if req.close_pane is not None else bool(target.get("ephemeral"))
-            if should_close:
-                pane_id_val = (target.get("pane_id") or "").strip()
-                agent_val = (target.get("agent") or "").strip()
-                close_cmd = [sys.executable, "scripts/herdr_coordinator.py", "close"]
-                if pane_id_val:
-                    close_cmd.extend(["--pane", pane_id_val])
-                elif agent_val:
-                    close_cmd.extend(["--agent", agent_val])
-                if len(close_cmd) > 3:
-                    try:
-                        cproc = subprocess.run(
-                            close_cmd,
-                            cwd=str(settings.BASE_DIR),
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
-                        )
-                        pane_closed = (cproc.returncode == 0)
-                    except Exception:
-                        pane_closed = False
+            agent_val = (target.get("agent") or "").strip()
+            worker_manager.close_worker(agent_val or action_id, reason="manual_close")
 
         with _PENDING_ACTIONS_LOCK:
             if from_history:
@@ -3543,20 +3554,25 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 _save_herdr_history(new_hist)
                 remaining = _load_pending_actions()
             else:
-                if is_tracked_lifecycle and not (target.get("source") or "").startswith("brain"):
-                    archived_target = dict(target)
-                    if pane_closed:
+                remaining = _load_pending_actions()
+                if any(x.get("id") == action_id for x in remaining):
+                    if is_tracked_lifecycle and not (target.get("source") or "").startswith("brain"):
+                        archived_target = dict(target)
+                        archived_target["status"] = "closed"
+                        archived_target["session_alive"] = False
+                        archived_target["close_reason"] = archived_target.get("close_reason") or "manual_close"
+                        archived_target["closed_at"] = archived_target.get("closed_at") or now_iso
                         archived_target["pane_closed"] = True
-                    _archive_herdr_action(archived_target)
-                remaining = [x for x in _load_pending_actions() if x.get("id") != action_id]
-                _save_pending_actions(remaining)
+                        _archive_herdr_action(archived_target)
+                    remaining = [x for x in remaining if x.get("id") != action_id]
+                    _save_pending_actions(remaining)
             history_out = _load_herdr_history()
         attention_count, working_count = _compute_action_counts(remaining)
         return {
             "status": "ok",
             "relayed": False,
             "dispatched_to": "archived" if is_tracked_lifecycle else None,
-            "pane_closed": pane_closed,
+            "pane_closed": True,
             "actions": remaining,
             "count": len(remaining),
             "attention_count": attention_count,
@@ -3594,76 +3610,18 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
             history_out = _load_herdr_history()
     else:
         agent_target = (target.get("agent") or "").strip()
-        is_followup = (req.action == "followup") or (target_status in ("completed", "archived")) or from_history
+        is_followup = (req.action == "followup") or (target_status in ("completed", "idle", "closed", "archived")) or from_history
 
+        from worker_manager import worker_manager
         if is_followup:
-            target_cwd = (target.get("cwd") or "").strip()
-            new_agent_target = agent_target
-            new_pane_id = (target.get("pane_id") or "").strip()
-            new_ephemeral = bool(target.get("ephemeral", False))
-
-            use_spawn_fallback = bool(target.get("pane_closed") and target_cwd)
-            if agent_target and not use_spawn_fallback:
-                followup_cmd = [
-                    sys.executable,
-                    "scripts/herdr_coordinator.py",
-                    "dispatch",
-                    "--agent",
-                    agent_target,
-                    "--prompt",
-                    answer_text,
-                    "--force",
-                ]
-                if target_cwd:
-                    followup_cmd.extend(["--cwd", target_cwd])
-                proc = subprocess.run(
-                    followup_cmd,
-                    cwd=str(settings.BASE_DIR),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
-                if proc.returncode == 0:
-                    relayed = True
-                    dispatched_to = "herdr_followup"
-                elif target_cwd:
-                    use_spawn_fallback = True
-                else:
-                    raise HTTPException(status_code=502, detail=proc.stderr.strip() or "續派任務失敗")
-
-            if use_spawn_fallback and target_cwd:
-                sproc = subprocess.run(
-                    [
-                        sys.executable,
-                        "scripts/herdr_coordinator.py",
-                        "spawn-dispatch",
-                        "--cwd",
-                        target_cwd,
-                        "--prompt",
-                        answer_text,
-                        "--json",
-                    ],
-                    cwd=str(settings.BASE_DIR),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=75,
-                )
-                if sproc.returncode != 0:
-                    raise HTTPException(status_code=502, detail=sproc.stderr.strip() or "原視窗已關閉且重開子代理續派失敗")
-                try:
-                    lines = [ln.strip() for ln in (sproc.stdout or "").splitlines() if ln.strip()]
-                    sdata = json.loads(lines[-1]) if lines else {}
-                    if sdata.get("agent"):
-                        new_agent_target = str(sdata["agent"])
-                    if sdata.get("pane_id"):
-                        new_pane_id = str(sdata["pane_id"])
-                    new_ephemeral = True
-                except Exception:
-                    pass
-                relayed = True
-                dispatched_to = "herdr_followup_respawn"
+            relay_res = worker_manager.relay_to_worker(agent_target or action_id, answer_text, fallback_meta=target)
+            if not relay_res.get("success"):
+                raise HTTPException(status_code=502, detail=str(relay_res.get("error") or "續派任務失敗"))
+            relayed = True
+            dispatched_to = "worker_followup"
+            new_agent_target = agent_target or action_id
+            new_pane_id = ""
+            new_ephemeral = False
 
             with _PENDING_ACTIONS_LOCK:
                 current_items = _load_pending_actions()
@@ -3686,6 +3644,9 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 updated_card["pane_id"] = new_pane_id
                 updated_card["ephemeral"] = new_ephemeral
                 updated_card["pane_closed"] = False
+                updated_card["session_alive"] = True
+                updated_card["close_reason"] = ""
+                updated_card["closed_at"] = ""
                 updated_card["status"] = "working"
                 updated_card["round_no"] = prev_round_no + 1
                 updated_card["rounds"] = prev_rounds
@@ -3714,18 +3675,11 @@ def resolve_pending_action(action_id: str, req: PendingActionResolveRequest, _au
                 history_out = _load_herdr_history()
         else:
             if agent_target:
-                proc = subprocess.run(
-                    [sys.executable, "scripts/herdr_coordinator.py", "relay", "--agent", agent_target, "--answer", answer_text],
-                    cwd=str(settings.BASE_DIR),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if proc.returncode != 0:
-                    raise HTTPException(status_code=502, detail=proc.stderr.strip() or "relay 回寫失敗")
+                relay_res = worker_manager.relay_to_worker(agent_target, answer_text, fallback_meta=target)
+                if not relay_res.get("success"):
+                    raise HTTPException(status_code=502, detail=str(relay_res.get("error") or "Worker 回寫失敗"))
                 relayed = True
-                dispatched_to = "herdr"
+                dispatched_to = "worker"
 
             with _PENDING_ACTIONS_LOCK:
                 current_items = _load_pending_actions()
