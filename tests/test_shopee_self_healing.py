@@ -1721,7 +1721,8 @@ def test_embedded_js_syntax_gate():
     if node_bin:
         payload = json.dumps([{"lineno": ln, "code": code} for ln, code in js_snippets])
         node_script = (
-            "const items = JSON.parse(process.argv[1]);"
+            "const fs = require('fs');"
+            "const items = JSON.parse(fs.readFileSync(0, 'utf8'));"
             "const errs = [];"
             "for (const it of items) {"
             "  try { new Function('return (' + it.code + ')'); }"
@@ -1729,7 +1730,7 @@ def test_embedded_js_syntax_gate():
             "}"
             "if (errs.length) { console.error(JSON.stringify(errs)); process.exit(1); }"
         )
-        proc = subprocess.run([node_bin, "-e", node_script, payload], capture_output=True, text=True)
+        proc = subprocess.run([node_bin, "-e", node_script], input=payload, capture_output=True, text=True, encoding="utf-8")
         assert proc.returncode == 0, f"Node.js JS syntax check failed: {proc.stderr.strip()}"
 
 
