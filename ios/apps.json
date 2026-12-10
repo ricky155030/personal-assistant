@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.16.0",
+          "buildVersion": "325",
+          "date": "2026-12-10T15:39:33Z",
+          "localizedDescription": "升級 iOS 瀏覽器 9223 專屬顯示關閉、低延遲串流觸控與導覽縮放",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.0/MacMiniAssistant.ipa",
+          "size": 4558460,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.15.0",
           "buildVersion": "324",
           "date": "2026-12-10T14:34:30Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.29/MacMiniAssistant.ipa",
           "size": 5448327,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.28",
-          "buildVersion": "303",
-          "date": "2026-12-09T00:23:00Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.28/MacMiniAssistant.ipa",
-          "size": 5448325,
           "minOSVersion": "17.0"
         }
       ]
