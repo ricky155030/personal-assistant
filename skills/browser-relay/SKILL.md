@@ -20,9 +20,9 @@ description: 透過本機真實 Google Chrome（Chrome-Assistant）自動化操�
    - 啟動時自動抹除 `--disable-blink-features=AutomationControlled`，`navigator.webdriver = false`。
    - **底層自動偵測通用驗證盾**：遇到 PerimeterX「按住不放 (Press & Hold)」時，底層自動精準計算中心座標並執行 11 秒物理模擬長按；遇到 Cloudflare Turnstile 自動點擊核取，完全不需上層模型手動摸索。
 4. **高階通用 AI 介面（AI-Friendly Primitives）**：
-   - **`inspect`（元素語意快照）**：1 秒列出畫面所有按鈕、輸入欄位、選單與建議定位器，彻底告別盲寫 JavaScript 試探。
-   - **`click` / `type`（智慧語意定位）**：支援人類可讀的文字（`--text`）、標籤（`--label`）、預設提示（`--placeholder`），免猜動態 CSS class。
-   - **`batch`（批次動作管線）**：一次傳入連續操作清單（選日期 $\rightarrow$ 選時段 $\rightarrow$ 填資料 $\rightarrow$ 送出），2~3 秒內流水線跑完，減少 80% 的模型往返與等待。
+   - **`inspect`（元素語意快照 + `ref` 短編號）**：1 秒列出畫面所有按鈕、輸入欄位、選單並配置 `[e1]`、`[e2]` 短編號，徹底告別盲寫 JavaScript 試探。
+   - **`click` / `type` / `select`（支援 `--ref` 與語意定位）**：支援直接傳入 `--ref e1`、人類可讀文字（`--text`）、標籤（`--label`）、預設提示（`--placeholder`）。
+   - **`batch`（極速批次動作管線，預設 `--fast`）**：一次傳入連續操作清單（`ref` 填多個欄位 $\rightarrow$ 送出），預設跳過冗餘延遲 1 秒內跑完；高防爬蟲站自動或手動 `--stealth` 啟用擬真延遲。
 
 ---
 

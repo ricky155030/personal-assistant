@@ -16,6 +16,7 @@ Antigravity (agy) 專屬真實 Chrome 瀏覽器自動化客戶端 (Chrome-Assist
 
 import sys
 import os
+import re
 import json
 import time
 import shutil
@@ -276,10 +277,25 @@ class CDPSession:
             vh = max(1, int(metrics.get("height") or 900))
         px = round(nx * vw, 1)
         py = round(ny * vh, 1)
+        left_btn = (button or "left").lower() == "left"
         self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
-        self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": px, "y": py, "button": button, "clickCount": max(1, int(click_count))})
+        self.send("Input.dispatchMouseEvent", {
+            "type": "mousePressed",
+            "x": px,
+            "y": py,
+            "button": button,
+            "buttons": 1 if left_btn else 2,
+            "clickCount": max(1, int(click_count)),
+        })
         time.sleep(max(0.03, min(15.0, float(hold_ms) / 1000.0)))
-        self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": px, "y": py, "button": button, "clickCount": max(1, int(click_count))})
+        self.send("Input.dispatchMouseEvent", {
+            "type": "mouseReleased",
+            "x": px,
+            "y": py,
+            "button": button,
+            "buttons": 0,
+            "clickCount": max(1, int(click_count)),
+        })
         return {"ok": True, "x": px, "y": py, "viewport_width": vw, "viewport_height": vh}
 
     def dispatch_relative_scroll(
@@ -830,8 +846,17 @@ class ChromeAssistantClient:
         tid = self._pick_target(tab)["id"]
         op = (kind or "click").strip().lower()
         cached_vp = self._get_cached_viewport(tid)
+        if op in ("click", "long_press", "press"):
+            try:
+                self.activate_target(tid)
+            except Exception:
+                pass
         with self.connect_target(tid, timeout=10.0) as session:
             if op in ("click", "long_press", "press"):
+                try:
+                    session.send("Page.bringToFront", timeout=2.0)
+                except Exception:
+                    pass
                 if x is None or y is None:
                     raise ValueError("點擊/長按操作必須提供相對座標 x 與 y (0.0 ~ 1.0)")
                 eff_hold = 650 if op == "long_press" else hold_ms
@@ -1498,6 +1523,11 @@ class ChromeAssistantClient:
                 };
 
                 const findEl = () => {
+                    let refId = (cfg.ref || '').trim();
+                    if (refId) {
+                        const byRef = document.querySelector('[data-ag-ref="' + refId + '"]');
+                        if (byRef && isVisible(byRef)) return byRef;
+                    }
                     let sel = (cfg.selector || '').trim();
                     let text = cfg.text || '';
                     let label = cfg.label || '';
@@ -1689,13 +1719,69 @@ class ChromeAssistantClient:
                 "text": text,
             }
 
+    _STEALTH_DOMAINS = ("inline.app", "opentable.", "tixcraft.com", "kktix.", "shopee.tw", "facebook.com")
+
+    def _should_use_stealth(self, url: str = "", fast: Optional[bool] = None, stealth: Optional[bool] = None) -> bool:
+        if stealth:
+            return True
+        if fast:
+            return False
+        lower_url = (url or "").lower()
+        return any(dom in lower_url for dom in self._STEALTH_DOMAINS)
+
+    def _ref_cache_file(self, target_id: str) -> Path:
+        safe_tid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(target_id or "default"))
+        return TEMP_DIR / f"browser_relay_refs_{self.port}_{safe_tid}.json"
+
+    def _save_ref_map(self, target_id: str, elements: List[Dict[str, Any]]) -> None:
+        try:
+            ref_map = {
+                str(el["ref"]): {
+                    "selector": el.get("suggested") or el.get("id") or "",
+                    "text": el.get("text") or "",
+                    "label": el.get("label") or "",
+                    "placeholder": el.get("placeholder") or "",
+                    "tag": el.get("tag") or "",
+                }
+                for el in elements
+                if el.get("ref")
+            }
+            self._ref_cache_file(target_id).write_text(json.dumps(ref_map, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _apply_ref_to_payload(self, target_id: str, payload: Dict[str, Any], ref: Optional[str]) -> Dict[str, Any]:
+        raw_ref = str(ref or "").strip()
+        if not raw_ref:
+            return payload
+        norm_ref = f"e{raw_ref}" if raw_ref.isdigit() else raw_ref
+        out = dict(payload)
+        out["ref"] = norm_ref
+        try:
+            cache_path = self._ref_cache_file(target_id)
+            if cache_path.exists():
+                ref_map = json.loads(cache_path.read_text(encoding="utf-8"))
+                meta = ref_map.get(norm_ref)
+                if isinstance(meta, dict):
+                    if not out.get("selector") and meta.get("selector"):
+                        out["selector"] = meta["selector"]
+                    if not out.get("text") and meta.get("text"):
+                        out["text"] = meta["text"]
+                    if not out.get("label") and meta.get("label"):
+                        out["label"] = meta["label"]
+                    if not out.get("placeholder") and meta.get("placeholder"):
+                        out["placeholder"] = meta["placeholder"]
+        except Exception:
+            pass
+        return out
+
     def inspect_page(
         self,
         tab: Optional[str] = None,
         interactive_only: bool = True,
         auto_bypass: bool = True,
     ) -> Dict[str, Any]:
-        """可互動元素語意快照 (Semantic DOM Snapshot)"""
+        """可互動元素語意快照 (Semantic DOM Snapshot，含 ref 短編號)"""
         self.ensure_chrome()
         tid = self._pick_target(tab)["id"]
         with self.connect_target(tid, timeout=20.0) as session:
@@ -1715,8 +1801,12 @@ class ChromeAssistantClient:
                 const query = 'button, a[href], input, select, textarea, [role="button"], [role="checkbox"], [role="tab"], [role="link"], [data-cy], [data-date]';
                 const all = Array.from(document.querySelectorAll(query));
 
+                let refIdx = 0;
                 for (const el of all) {
                     if (!isVisible(el)) continue;
+                    refIdx += 1;
+                    const refId = 'e' + refIdx;
+                    el.setAttribute('data-ag-ref', refId);
                     const tag = el.tagName.toLowerCase();
                     const role = el.getAttribute('role') || '';
                     const type = el.getAttribute('type') || '';
@@ -1750,6 +1840,7 @@ class ChromeAssistantClient:
                     else if (name) suggested = '[name="' + name + '"]';
 
                     elements.push({
+                        ref: refId,
                         tag, type, role, text: rawText, id, name,
                         placeholder, label: labelText, disabled, suggested
                     });
@@ -1758,6 +1849,7 @@ class ChromeAssistantClient:
             }"""
 
             items = session.evaluate(js_code, await_promise=False, timeout=10.0) or []
+            self._save_ref_map(tid, items)
             return {
                 "title": session.get_title(),
                 "url": session.get_url(),
@@ -1773,18 +1865,25 @@ class ChromeAssistantClient:
         placeholder: Optional[str] = None,
         role: Optional[str] = None,
         name: Optional[str] = None,
+        ref: Optional[str] = None,
         tab: Optional[str] = None,
-        auto_bypass: bool = True,
-        wait_after: int = 1000,
+        auto_bypass: Optional[bool] = None,
+        wait_after: Optional[int] = None,
+        fast: Optional[bool] = None,
+        stealth: Optional[bool] = None,
     ) -> bool:
         self.ensure_chrome()
         with self.session_lock("browser-relay:click", timeout=30.0):
-            tid = self._pick_target(tab)["id"]
+            target_info = self._pick_target(tab)
+            tid = target_info["id"]
+            use_stealth = self._should_use_stealth(str(target_info.get("url") or ""), fast=fast, stealth=stealth)
+            eff_bypass = use_stealth if auto_bypass is None else bool(auto_bypass)
+            eff_wait = (1000 if use_stealth else 50) if wait_after is None else int(wait_after)
             with self.connect_target(tid, timeout=20.0) as session:
-                if auto_bypass:
+                if eff_bypass:
                     self.check_and_bypass_captcha(session)
-                res = self._js_dom_action(
-                    session,
+                payload = self._apply_ref_to_payload(
+                    tid,
                     {
                         "op": "click",
                         "selector": selector,
@@ -1792,35 +1891,44 @@ class ChromeAssistantClient:
                         "label": label,
                         "placeholder": placeholder,
                     },
+                    ref,
                 )
+                res = self._js_dom_action(session, payload)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "點擊失敗"))
-                if wait_after > 0:
-                    time.sleep(wait_after / 1000.0)
-                if auto_bypass:
+                if eff_wait > 0:
+                    time.sleep(eff_wait / 1000.0)
+                if eff_bypass:
                     self.check_and_bypass_captcha(session)
             try:
                 self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
             except Exception:
                 pass
             return True
+
     def type_text(
         self,
         text_to_type: str,
         selector: Optional[str] = None,
         label: Optional[str] = None,
         placeholder: Optional[str] = None,
+        ref: Optional[str] = None,
         tab: Optional[str] = None,
         clear: bool = True,
         press_enter: bool = False,
-        wait_after: int = 500,
+        wait_after: Optional[int] = None,
+        fast: Optional[bool] = None,
+        stealth: Optional[bool] = None,
     ) -> bool:
         self.ensure_chrome()
         with self.session_lock("browser-relay:type", timeout=30.0):
-            tid = self._pick_target(tab)["id"]
+            target_info = self._pick_target(tab)
+            tid = target_info["id"]
+            use_stealth = self._should_use_stealth(str(target_info.get("url") or ""), fast=fast, stealth=stealth)
+            eff_wait = (500 if use_stealth else 0) if wait_after is None else int(wait_after)
             with self.connect_target(tid, timeout=20.0) as session:
-                res = self._js_dom_action(
-                    session,
+                payload = self._apply_ref_to_payload(
+                    tid,
                     {
                         "op": "fill" if clear else "type",
                         "value": text_to_type,
@@ -1829,58 +1937,76 @@ class ChromeAssistantClient:
                         "label": label,
                         "placeholder": placeholder,
                     },
+                    ref,
                 )
+                res = self._js_dom_action(session, payload)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "填寫失敗"))
                 if press_enter:
                     session.press_key("Enter")
-                if wait_after > 0:
-                    time.sleep(wait_after / 1000.0)
+                if eff_wait > 0:
+                    time.sleep(eff_wait / 1000.0)
             try:
                 self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
             except Exception:
                 pass
             return True
+
     def select_option(
         self,
         value: str,
         selector: Optional[str] = None,
         label: Optional[str] = None,
+        ref: Optional[str] = None,
         tab: Optional[str] = None,
-        wait_after: int = 500,
+        wait_after: Optional[int] = None,
+        fast: Optional[bool] = None,
+        stealth: Optional[bool] = None,
     ) -> bool:
         self.ensure_chrome()
         with self.session_lock("browser-relay:select", timeout=30.0):
-            tid = self._pick_target(tab)["id"]
+            target_info = self._pick_target(tab)
+            tid = target_info["id"]
+            use_stealth = self._should_use_stealth(str(target_info.get("url") or ""), fast=fast, stealth=stealth)
+            eff_wait = (500 if use_stealth else 0) if wait_after is None else int(wait_after)
             with self.connect_target(tid, timeout=20.0) as session:
-                res = self._js_dom_action(
-                    session,
+                payload = self._apply_ref_to_payload(
+                    tid,
                     {
                         "op": "select",
                         "value": value,
                         "selector": selector,
                         "label": label,
                     },
+                    ref,
                 )
+                res = self._js_dom_action(session, payload)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "選取失敗"))
-                if wait_after > 0:
-                    time.sleep(wait_after / 1000.0)
+                if eff_wait > 0:
+                    time.sleep(eff_wait / 1000.0)
             try:
                 self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
             except Exception:
                 pass
             return True
+
     def batch_run(
         self,
         steps: List[Dict[str, Any]],
         tab: Optional[str] = None,
         stop_on_error: bool = True,
+        fast: Optional[bool] = None,
+        stealth: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """連鎖動作批次執行管線 (純原生 CDP 實作)"""
+        """連鎖動作批次執行管線 (純原生 CDP 實作，預設極速無冗餘等待)"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:batch", timeout=45.0):
-            tid = self._pick_target(tab)["id"]
+            target_info = self._pick_target(tab)
+            tid = target_info["id"]
+            use_stealth = self._should_use_stealth(str(target_info.get("url") or ""), fast=fast, stealth=stealth)
+            default_step_wait = 500 if use_stealth else 0
+            default_click_wait = 1000 if use_stealth else 0
             with self.connect_target(tid, timeout=30.0) as session:
                 executed_logs = []
                 start_all = time.perf_counter()
@@ -1893,12 +2019,13 @@ class ChromeAssistantClient:
 
                     try:
                         if action == "goto":
-                            session.navigate(step.get("url", ""), wait_sec=step.get("wait_after", 1500) / 1000.0)
-                            self.check_and_bypass_captcha(session)
+                            session.navigate(step.get("url", ""), wait_sec=step.get("wait_after", 1500 if use_stealth else 400) / 1000.0)
+                            if use_stealth:
+                                self.check_and_bypass_captcha(session)
 
                         elif action == "click":
-                            res = self._js_dom_action(
-                                session,
+                            payload = self._apply_ref_to_payload(
+                                tid,
                                 {
                                     "op": "click",
                                     "selector": step.get("selector"),
@@ -1906,16 +2033,21 @@ class ChromeAssistantClient:
                                     "label": step.get("label"),
                                     "placeholder": step.get("placeholder"),
                                 },
+                                step.get("ref"),
                             )
+                            res = self._js_dom_action(session, payload)
                             if not res.get("ok"):
                                 raise RuntimeError(res.get("error", "點擊失敗"))
-                            time.sleep(step.get("wait_after", 1000) / 1000.0)
-                            self.check_and_bypass_captcha(session)
+                            w_ms = step.get("wait_after", default_click_wait)
+                            if w_ms > 0:
+                                time.sleep(w_ms / 1000.0)
+                            if use_stealth:
+                                self.check_and_bypass_captcha(session)
 
                         elif action in ("type", "fill"):
                             val = str(step.get("value", step.get("text", "")))
-                            res = self._js_dom_action(
-                                session,
+                            payload = self._apply_ref_to_payload(
+                                tid,
                                 {
                                     "op": "fill",
                                     "value": val,
@@ -1924,30 +2056,40 @@ class ChromeAssistantClient:
                                     "label": step.get("label"),
                                     "placeholder": step.get("placeholder"),
                                 },
+                                step.get("ref"),
                             )
+                            res = self._js_dom_action(session, payload)
                             if not res.get("ok"):
                                 raise RuntimeError(res.get("error", "填寫失敗"))
                             if step.get("press_enter", False):
                                 session.press_key("Enter")
-                            time.sleep(step.get("wait_after", 500) / 1000.0)
+                            w_ms = step.get("wait_after", default_step_wait)
+                            if w_ms > 0:
+                                time.sleep(w_ms / 1000.0)
 
                         elif action == "select":
-                            res = self._js_dom_action(
-                                session,
+                            payload = self._apply_ref_to_payload(
+                                tid,
                                 {
                                     "op": "select",
                                     "value": str(step.get("value", "")),
                                     "selector": step.get("selector"),
                                     "label": step.get("label"),
                                 },
+                                step.get("ref"),
                             )
+                            res = self._js_dom_action(session, payload)
                             if not res.get("ok"):
                                 raise RuntimeError(res.get("error", "選取失敗"))
-                            time.sleep(step.get("wait_after", 500) / 1000.0)
+                            w_ms = step.get("wait_after", default_step_wait)
+                            if w_ms > 0:
+                                time.sleep(w_ms / 1000.0)
 
                         elif action == "press":
                             session.press_key(step.get("key", "Enter"))
-                            time.sleep(step.get("wait_after", 500) / 1000.0)
+                            w_ms = step.get("wait_after", default_step_wait)
+                            if w_ms > 0:
+                                time.sleep(w_ms / 1000.0)
 
                         elif action == "wait":
                             ms = int(step.get("ms", step.get("time", 1000)))
@@ -2074,6 +2216,8 @@ def main():
     parser = argparse.ArgumentParser(description="Antigravity 專屬真實 Chrome 原生 CDP 自動化客戶端")
     parser.add_argument("--patrol", action="store_true", help="切換至背景自動巡檢專用 Chrome 實例 (port 9227)")
     parser.add_argument("--port", type=int, default=None, help="指定 CDP Port")
+    parser.add_argument("--fast", action="store_true", help="強制啟用極速模式（跳過冗餘延遲與防盾檢測）")
+    parser.add_argument("--stealth", action="store_true", help="強制啟用擬真防盾模式（保留等待與防盾檢測）")
     subparsers = parser.add_subparsers(dest="command")
 
     subparsers.add_parser("status", help="檢查 Chrome CDP 運行狀態與連線")
@@ -2095,33 +2239,44 @@ def main():
 
     p_click = subparsers.add_parser("click", help="點擊 DOM 元素")
     p_click.add_argument("selector", nargs="?", default=None, help="CSS 或語意 Selector")
+    p_click.add_argument("--ref", default=None, help="inspect 產出的元素短編號（如 e1）")
     p_click.add_argument("--text", help="以可視文字模糊匹配點擊")
     p_click.add_argument("--label", help="以表單 label 文字定位")
     p_click.add_argument("--placeholder", help="以 placeholder 定位")
     p_click.add_argument("--role", help="以 ARIA role 定位")
     p_click.add_argument("--name", help="搭配 role 的可視名稱")
     p_click.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
-    p_click.add_argument("--wait", type=int, default=1000, help="點擊後等候毫秒數")
+    p_click.add_argument("--wait", type=int, default=None, help="點擊後等候毫秒數（極速模式預設 50ms）")
+    p_click.add_argument("--fast", action="store_true", help="強制極速模式")
+    p_click.add_argument("--stealth", action="store_true", help="強制擬真防盾模式")
 
     p_type = subparsers.add_parser("type", help="在輸入框填入文字")
     p_type.add_argument("text", help="欲輸入的文字")
+    p_type.add_argument("--ref", default=None, help="inspect 產出的元素短編號（如 e2）")
     p_type.add_argument("--selector", "-s", default=None, help="CSS Selector")
     p_type.add_argument("--label", help="以表單 label 定位輸入框")
     p_type.add_argument("--placeholder", help="以 placeholder 定位輸入框")
     p_type.add_argument("--no-clear", action="store_true", help="不預先清空現有文字")
     p_type.add_argument("--enter", action="store_true", help="輸入完成後按下 Enter 鍵")
     p_type.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
+    p_type.add_argument("--fast", action="store_true", help="強制極速模式")
+    p_type.add_argument("--stealth", action="store_true", help="強制擬真防盾模式")
 
     p_select = subparsers.add_parser("select", help="在下拉選單選取值")
     p_select.add_argument("value", help="選取的 option value 或可視文字")
+    p_select.add_argument("--ref", default=None, help="inspect 產出的元素短編號（如 e3）")
     p_select.add_argument("--selector", "-s", default=None, help="CSS Selector")
     p_select.add_argument("--label", help="以表單 label 定位下拉選單")
     p_select.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
+    p_select.add_argument("--fast", action="store_true", help="強制極速模式")
+    p_select.add_argument("--stealth", action="store_true", help="強制擬真防盾模式")
 
     p_batch = subparsers.add_parser("batch", help="連鎖動作批次執行管線")
     p_batch.add_argument("pipeline", nargs="?", default=None, help="JSON 格式的動作陣列字串")
     p_batch.add_argument("--file", "-f", default=None, help="包含 JSON 動作陣列的檔案路徑")
     p_batch.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
+    p_batch.add_argument("--fast", action="store_true", help="強制極速模式")
+    p_batch.add_argument("--stealth", action="store_true", help="強制擬真防盾模式")
 
     p_bypass = subparsers.add_parser("bypass", help="手動觸發防爬蟲驗證盾解鎖")
     p_bypass.add_argument("--tab", "-t", default=None, help="目標分頁索引或關鍵字")
@@ -2206,9 +2361,10 @@ def main():
             print(f"🔗 網址：{res['url']}\n")
             for el in res["elements"]:
                 dis = " (🚫 停用/額滿)" if el["disabled"] else ""
+                ref_badge = f"[{el['ref']}] " if el.get("ref") else ""
                 tag_badge = f"[{el['tag'].upper()}]"
-                sugg = f" ➔ 操作建議: {el['suggested']}" if el["suggested"] else ""
-                print(f"• {tag_badge:<9} \"{el['text']}\"{dis}{sugg}")
+                sugg = f" ➔ {el['suggested']}" if el["suggested"] else ""
+                print(f"• {ref_badge}{tag_badge:<9} \"{el['text']}\"{dis}{sugg}")
 
     elif args.command == "click":
         ok = client.click_element(
@@ -2218,11 +2374,14 @@ def main():
             placeholder=args.placeholder,
             role=args.role,
             name=args.name,
+            ref=args.ref,
             tab=args.tab,
             wait_after=args.wait,
+            fast=getattr(args, "fast", False),
+            stealth=getattr(args, "stealth", False),
         )
         if ok:
-            target_desc = args.text or args.label or args.selector or "元素"
+            target_desc = args.ref or args.text or args.label or args.selector or "元素"
             print(f"✅ 成功點擊：{target_desc}")
         else:
             print("❌ 點擊失敗")
@@ -2234,12 +2393,15 @@ def main():
             selector=args.selector,
             label=args.label,
             placeholder=args.placeholder,
+            ref=args.ref,
             tab=args.tab,
             clear=(not args.no_clear),
             press_enter=args.enter,
+            fast=getattr(args, "fast", False),
+            stealth=getattr(args, "stealth", False),
         )
         if ok:
-            target_desc = args.label or args.placeholder or args.selector or "輸入框"
+            target_desc = args.ref or args.label or args.placeholder or args.selector or "輸入框"
             print(f"✅ 成功填入「{target_desc}」➔ \"{args.text}\"")
         else:
             print("❌ 填寫失敗")
@@ -2250,10 +2412,13 @@ def main():
             value=args.value,
             selector=args.selector,
             label=args.label,
+            ref=args.ref,
             tab=args.tab,
+            fast=getattr(args, "fast", False),
+            stealth=getattr(args, "stealth", False),
         )
         if ok:
-            target_desc = args.label or args.selector or "下拉選單"
+            target_desc = args.ref or args.label or args.selector or "下拉選單"
             print(f"✅ 成功在「{target_desc}」選取 ➔ \"{args.value}\"")
         else:
             print("❌ 選取失敗")
@@ -2277,7 +2442,12 @@ def main():
             print(f"❌ JSON 解析失敗: {e}", file=sys.stderr)
             sys.exit(1)
 
-        res = client.batch_run(steps, tab=args.tab)
+        res = client.batch_run(
+            steps,
+            tab=args.tab,
+            fast=getattr(args, "fast", False),
+            stealth=getattr(args, "stealth", False),
+        )
         print("⚡ 【批次管線執行結果】")
         print(f"• 狀態: {'🟢 成功完成' if res['ok'] else '❌ 執行失敗'}")
         print(f"• 總耗時: {res['total_elapsed_s']} 秒")
