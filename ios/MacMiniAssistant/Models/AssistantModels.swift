@@ -235,6 +235,77 @@ public struct TurnUsage: Codable, Equatable {
     public var total_tokens: Int?
 }
 
+public struct BrowserTakeoverState: Codable, Equatable {
+    public var active: Bool
+    public var port: Int?
+    public var tab_id: String?
+    public var reason: String?
+    public var paused_at: String?
+    public var resumed_at: String?
+}
+
+public struct BrowserSessionInfo: Codable, Equatable, Identifiable {
+    public var session_id: String
+    public var target_id: String
+    public var port: Int
+    public var instance: String
+    public var instance_label: String?
+    public var title: String
+    public var url: String
+    public var active: Bool?
+    public var takeover_active: Bool?
+    public var thumbnail_url: String?
+    public var thumbnail_path: String?
+    public var image_url: String?
+    public var status: String?
+    public var updated_at_iso: String?
+
+    public var id: String { session_id }
+
+    public var displayInstanceBadge: String {
+        if let lbl = instance_label, !lbl.isEmpty {
+            return lbl
+        }
+        return port == 9227 ? "背景巡檢 (9227)" : "互動瀏覽器 (\(port))"
+    }
+
+    public var displayStatusLabel: String {
+        if takeover_active == true || status == "takeover" {
+            return "人工接手中"
+        }
+        switch (status ?? "").lowercased() {
+        case "running":
+            return "進行中"
+        case "completed":
+            return "已完成"
+        default:
+            return "運作中"
+        }
+    }
+
+    public var preferredThumbnailPath: String? {
+        if let t = thumbnail_url, !t.isEmpty { return t }
+        if let img = image_url, !img.isEmpty { return img }
+        return nil
+    }
+}
+
+public struct BrowserScreencastFrame: Codable, Equatable {
+    public var ok: Bool
+    public var port: Int
+    public var instance: String?
+    public var target_id: String
+    public var url: String
+    public var title: String
+    public var viewport_width: Int
+    public var viewport_height: Int
+    public var format: String?
+    public var quality: Int?
+    public var frame_b64: String?
+    public var thumbnail_path: String?
+    public var takeover: BrowserTakeoverState?
+}
+
 public struct TurnMetadata: Codable, Equatable {
     public var model: String?
     public var thinking_level: String?
@@ -248,6 +319,7 @@ public struct TurnMetadata: Codable, Equatable {
     public var task_status: String?
     public var exit_code: Int?
     public var proactive_report: Bool?
+    public var browser_session: BrowserSessionInfo?
     public var summaryText: String {
         var parts: [String] = []
         var modelAlreadyShowsThinking = false
@@ -481,6 +553,7 @@ public enum SSEEvent {
     case ttsSentence(sentence: String)
     case audioChunk(seq: Int, sentence: String, audioData: Data)
     case done(fullReply: String, latency: Double, thinkingLevel: String, reportUrl: String, quickReplies: [String], metadata: TurnMetadata?, turnId: Int?)
+    case browserStatus(browser: BrowserSessionInfo)
     case error(message: String)
 }
 

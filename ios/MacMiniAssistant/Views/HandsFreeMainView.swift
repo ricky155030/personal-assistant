@@ -167,6 +167,8 @@ struct HandsFreeMainView: View {
     @State private var showBacklogDrawer: Bool = false
     @State private var showBackgroundTasksSheet: Bool = false
     @State private var showConversationQueueSheet: Bool = false
+    @State private var showBrowserOverviewSheet: Bool = false
+    @State private var activeBrowserTakeoverSession: BrowserSessionInfo? = nil
     @State private var quickPrompts: [QuickPromptPreset] = QuickPromptStore.loadPresets()
     @State private var showSettings: Bool = false
     @State private var showSearchSheet: Bool = false
@@ -354,6 +356,21 @@ struct HandsFreeMainView: View {
         .sheet(isPresented: $showBackgroundTasksSheet) {
             BackgroundTasksSheetView(coordinator: coordinator)
                 .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showBrowserOverviewSheet) {
+            BrowserSessionsOverviewSheet(coordinator: coordinator) { selected in
+                showBrowserOverviewSheet = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    activeBrowserTakeoverSession = selected
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $activeBrowserTakeoverSession) { session in
+            BrowserRelayTakeoverSheetView(initialSession: session, coordinator: coordinator)
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showConversationQueueSheet) {
@@ -1355,6 +1372,10 @@ struct HandsFreeMainView: View {
                                         text: msg.content
                                     )
                                 }
+                                ,
+                                onOpenBrowserTakeover: { session in
+                                    activeBrowserTakeoverSession = session
+                                }
                             )
                             .id(msg.id)
                             .contextMenu {
@@ -2143,6 +2164,44 @@ struct HandsFreeMainView: View {
                             .liquidGlass(in: Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        if !coordinator.activeBrowserSessions.isEmpty {
+                            let browserCount = coordinator.activeBrowserSessions.count
+                            Button(action: {
+                                haptic.impactOccurred()
+                                isInputFocused = false
+                                showBrowserOverviewSheet = true
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "safari.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.cyan)
+                                    Text("瀏覽器")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.9)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text("\(browserCount)")
+                                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                                        .foregroundColor(.cyan)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .background(
+                                            Capsule()
+                                                .fill(Color.cyan.opacity(0.18))
+                                                .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 0.8))
+                                        )
+                                        .monospacedDigit()
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: 34)
+                                .liquidGlass(in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .transition(.scale(scale: 0.88).combined(with: .opacity))
+                        }
 
                         if !coordinator.conversationQueue.isEmpty {
                             let queueCount = coordinator.conversationQueue.totalCount
@@ -3485,6 +3544,7 @@ struct GeminiMessageRow: View {
     let onTapSpeak: () -> Void
     var onTapQuickReply: ((String) -> Void)? = nil
     var onTapSelectText: (() -> Void)? = nil
+    var onOpenBrowserTakeover: ((BrowserSessionInfo) -> Void)? = nil
 
     @State private var isThoughtExpanded: Bool = false
     @State private var isToolsExpanded: Bool = false
@@ -3896,30 +3956,7 @@ struct GeminiMessageRow: View {
                         .buttonStyle(.plain)
 
                         if isToolsExpanded {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(Array(message.toolHistory.enumerated()), id: \.offset) { idx, tool in
-                                    HStack(spacing: 6) {
-                                        Text("\(idx + 1).")
-                                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                            .foregroundColor(.secondary)
-                                        Text(tool)
-                                            .font(.system(size: 12))
-                                            .foregroundColor(Color(white: 0.72))
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(Color.white.opacity(0.04))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .stroke(Color.white.opacity(0.08), lineWidth: 0.8)
-                                    )
-                            )
+                            toolHistoryExpandedList
                         }
                     }
                 }
@@ -4145,6 +4182,13 @@ struct GeminiMessageRow: View {
                     }
                     .padding(.top, 4)
                 }
+                if let browserSession = message.metadata?.browser_session {
+                    LiveBrowserSessionCard(session: browserSession) { selected in
+                        onOpenBrowserTakeover?(selected)
+                    }
+                    .padding(.top, 4)
+                }
+
 
                 // HTML 報告連結（若有）
                 if let widgetHtml = message.widgetHtml {
@@ -4201,6 +4245,35 @@ struct GeminiMessageRow: View {
                 FullScreenPhotoViewer(photos: item.photos, initialIndex: item.initialIndex)
             }
         }
+    }
+
+    @ViewBuilder
+    private var toolHistoryExpandedList: some View {
+        let indexedTools: [(Int, String)] = Array(message.toolHistory.enumerated())
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(indexedTools, id: \.0) { idx, tool in
+                HStack(spacing: 6) {
+                    Text("\(idx + 1).")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundColor(.secondary)
+                    Text(tool)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(white: 0.72))
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.8)
+                )
+        )
     }
 }
 

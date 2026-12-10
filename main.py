@@ -1504,6 +1504,14 @@ async def voice_chat_stream(
                     status_text = ev_data
                     _TURN_QUEUE.update_active(active_turn_id, tool_status=status_text)
                     clean_status = sanitize_for_tts(status_text)
+                    if "browser_relay" in status_text or "browser-relay" in status_text or "瀏覽器" in status_text:
+                        b_card = _build_live_browser_card_snapshot()
+                        if b_card:
+                            b_card["status"] = "running"
+                            loop.call_soon_threadsafe(
+                                event_queue.put_nowait,
+                                {"type": "browser_status", "browser": b_card}
+                            )
                     actions.append(f"tool: {status_text[:30]}")
                     loop.call_soon_threadsafe(
                         event_queue.put_nowait,
@@ -1613,6 +1621,16 @@ async def voice_chat_stream(
                 meta_payload["widget_html"] = extracted_widget
             if extracted_image_urls and not meta_payload.get("image_urls"):
                 meta_payload["image_urls"] = extracted_image_urls
+            if any("browser_relay" in a or "browser-relay" in a or "瀏覽器" in a for a in actions):
+                b_card = _build_live_browser_card_snapshot()
+                if b_card:
+                    b_card["status"] = "completed"
+                    meta_payload["browser_session"] = b_card
+                    if b_card.get("image_url"):
+                        urls = list(meta_payload.get("image_urls") or [])
+                        if b_card["image_url"] not in urls:
+                            urls.append(b_card["image_url"])
+                        meta_payload["image_urls"] = urls
             done_payload = {
                 "type": "done",
                 "full_reply": clean_reply,
@@ -1965,6 +1983,266 @@ def get_history_image(
     if img_path.parent != img_dir or not img_path.exists():
         raise HTTPException(status_code=404, detail="Image not found")
     return FileResponse(str(img_path), media_type="image/jpeg")
+
+
+def _get_browser_relay_client(port: Optional[int] = None):
+    import sys
+    from pathlib import Path
+    scripts_dir = str((settings.BASE_DIR / "skills" / "browser-relay" / "scripts").resolve())
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import browser_relay
+    if port == browser_relay.PATROL_CDP_PORT:
+        return browser_relay.ChromeAssistantClient.for_patrol()
+    if port:
+        return browser_relay.ChromeAssistantClient(port=int(port))
+    return browser_relay.ChromeAssistantClient()
+
+
+def _parse_browser_session_id(session_id: Optional[str], port: Optional[int] = None, target_id: Optional[str] = None) -> tuple[int, Optional[str]]:
+    eff_port = int(port) if port else 9223
+    eff_target = (target_id or "").strip() or None
+    raw = (session_id or "").strip()
+    if raw:
+        if ":" in raw:
+            p_part, t_part = raw.split(":", 1)
+            if p_part.isdigit():
+                eff_port = int(p_part)
+            if t_part.strip():
+                eff_target = t_part.strip()
+        elif not eff_target:
+            eff_target = raw
+    return eff_port, eff_target
+
+
+def _list_browser_sessions(include_thumbnails: bool = True) -> List[dict]:
+    try:
+        import sys
+        scripts_dir = str((settings.BASE_DIR / "skills" / "browser-relay" / "scripts").resolve())
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import browser_relay
+        return browser_relay.ChromeAssistantClient.discover_active_sessions(include_thumbnails=include_thumbnails)
+    except Exception:
+        return []
+
+
+def _build_live_browser_card_snapshot() -> Optional[dict]:
+    import tempfile
+    from pathlib import Path
+    status_path = Path(tempfile.gettempdir()) / "chrome_assistant_live_status.json"
+    if status_path.exists():
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("url") and str(data.get("url")).startswith(("http://", "https://")):
+                return data
+        except Exception:
+            pass
+    sessions = _list_browser_sessions(include_thumbnails=True)
+    if sessions:
+        first = dict(sessions[0])
+        first["status"] = "active"
+        return first
+    return None
+
+
+def _match_task_browser_session(task: dict, sessions: List[dict]) -> Optional[dict]:
+    if not sessions:
+        return None
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    explicit_sid = str(task.get("browser_session_id") or meta.get("browser_session_id") or "").strip()
+    explicit_tid = str(task.get("browser_tab_id") or meta.get("browser_tab_id") or "").strip()
+    if explicit_sid:
+        for s in sessions:
+            if s.get("session_id") == explicit_sid:
+                return s
+    if explicit_tid:
+        for s in sessions:
+            if s.get("target_id") == explicit_tid:
+                return s
+
+    combined = f"{task.get('name', '')} {task.get('script', '')} {task.get('last_stage', '')}".lower()
+    domain_hints = {
+        "shopee": ("shopee.tw", "seller.shopee"),
+        "蝦皮": ("shopee.tw", "seller.shopee"),
+        "coupang": ("coupang.com",),
+        "酷澎": ("coupang.com",),
+        "momo": ("momoshop.com.tw",),
+        "inline": ("inline.app",),
+        "opentable": ("opentable.com",),
+        "tixcraft": ("tixcraft.com",),
+        "拓元": ("tixcraft.com",),
+        "kktix": ("kktix.com", "kktix.cc"),
+    }
+    for kw, domains in domain_hints.items():
+        if kw in combined:
+            for s in sessions:
+                u = str(s.get("url") or "").lower()
+                if any(d in u for d in domains):
+                    return s
+
+    is_patrol_task = any(k in combined for k in ("patrol", "tracker", "monitor", "巡檢", "監控", "蝦皮", "酷澎", "momo"))
+    if is_patrol_task:
+        for s in sessions:
+            if s.get("port") == 9227:
+                return s
+    if any(k in combined for k in ("browser", "relay", "訂位", "搶票", "上架")):
+        return sessions[0]
+    return None
+
+
+class BrowserInputDispatchRequest(BaseModel):
+    session_id: Optional[str] = None
+    port: Optional[int] = None
+    target_id: Optional[str] = None
+    kind: str = "click"
+    x: Optional[float] = None
+    y: Optional[float] = None
+    delta_x: float = 0.0
+    delta_y: float = 0.0
+    text: Optional[str] = None
+    key: Optional[str] = None
+    hold_ms: int = 50
+    click_count: int = 1
+    button: str = "left"
+
+
+class BrowserTakeoverRequest(BaseModel):
+    session_id: Optional[str] = None
+    port: Optional[int] = None
+    target_id: Optional[str] = None
+    reason: str = "iOS 端人工接手操作"
+
+
+@app.get("/api/browser/sessions")
+async def list_browser_sessions(
+    include_thumbnails: bool = True,
+    _authorized: bool = Depends(verify_token),
+):
+    """盤點互動實例 (9223) 與背景巡檢實例 (9227) 的有效 http(s) 分頁（方案 A 過濾空白頁）"""
+    sessions = await asyncio.to_thread(_list_browser_sessions, include_thumbnails)
+    return {
+        "sessions": sessions,
+        "count": len(sessions),
+    }
+
+
+@app.get("/api/browser/thumbnails/{filename}")
+def get_browser_thumbnail(
+    filename: str,
+    _authorized: bool = Depends(verify_token),
+):
+    """安全讀取 browser-relay 擷取之 JPEG 60% 輕量縮圖"""
+    import tempfile
+    from pathlib import Path
+    safe_name = os.path.basename(filename)
+    if not safe_name or safe_name != filename or ".." in safe_name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    thumb_dir = (Path(tempfile.gettempdir()) / "chrome_relay_thumbs").resolve()
+    thumb_path = (thumb_dir / safe_name).resolve()
+    if thumb_path.parent != thumb_dir or not thumb_path.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
+    return FileResponse(str(thumb_path), media_type="image/jpeg")
+
+
+@app.get("/api/browser/screencast/frame")
+async def get_browser_screencast_frame(
+    session_id: Optional[str] = None,
+    port: Optional[int] = None,
+    target_id: Optional[str] = None,
+    quality: int = 60,
+    max_width: int = 1024,
+    max_height: int = 768,
+    _authorized: bool = Depends(verify_token),
+):
+    """啟動 CDP Page.startScreencast 擷取並回傳最新壓縮畫格與實際 Viewport 寬高"""
+    eff_port, eff_target = _parse_browser_session_id(session_id, port, target_id)
+    client = _get_browser_relay_client(eff_port)
+    try:
+        return await asyncio.to_thread(
+            client.capture_screencast_frame,
+            tab=eff_target,
+            quality=quality,
+            max_width=max_width,
+            max_height=max_height,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"瀏覽器畫面擷取失敗: {exc}")
+
+
+@app.post("/api/browser/screencast/stop")
+async def stop_browser_screencast(
+    payload: Optional[BrowserTakeoverRequest] = None,
+    _authorized: bool = Depends(verify_token),
+):
+    """停止目標分頁的 CDP Page.startScreencast 串流"""
+    eff_port, eff_target = _parse_browser_session_id(
+        payload.session_id if payload else None,
+        payload.port if payload else None,
+        payload.target_id if payload else None,
+    )
+    client = _get_browser_relay_client(eff_port)
+    try:
+        return await asyncio.to_thread(client.stop_screencast, tab=eff_target)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"停止串流失敗: {exc}")
+
+
+@app.post("/api/browser/input")
+async def dispatch_browser_input(
+    payload: BrowserInputDispatchRequest,
+    _authorized: bool = Depends(verify_token),
+):
+    """接收 0.0~1.0 相對比例座標或文字/按鍵指令，換算 Viewport 像素後注入 Chrome 分頁"""
+    eff_port, eff_target = _parse_browser_session_id(payload.session_id, payload.port, payload.target_id)
+    client = _get_browser_relay_client(eff_port)
+    try:
+        return await asyncio.to_thread(
+            client.inject_relative_input,
+            tab=eff_target,
+            kind=payload.kind,
+            x=payload.x,
+            y=payload.y,
+            delta_x=payload.delta_x,
+            delta_y=payload.delta_y,
+            text=payload.text,
+            key=payload.key,
+            hold_ms=payload.hold_ms,
+            click_count=payload.click_count,
+            button=payload.button,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"操作注入失敗: {exc}")
+
+
+@app.post("/api/browser/takeover")
+async def pause_browser_for_takeover(
+    payload: BrowserTakeoverRequest,
+    _authorized: bool = Depends(verify_token),
+):
+    """進入人工接手模式：暫停背景自動化步驟並聚焦目標分頁"""
+    eff_port, eff_target = _parse_browser_session_id(payload.session_id, payload.port, payload.target_id)
+    client = _get_browser_relay_client(eff_port)
+    st = await asyncio.to_thread(client.pause_for_takeover, tab=eff_target, reason=payload.reason)
+    return {"ok": True, "takeover": st}
+
+
+@app.post("/api/browser/resume")
+async def resume_browser_from_takeover(
+    payload: Optional[BrowserTakeoverRequest] = None,
+    _authorized: bool = Depends(verify_token),
+):
+    """結束人工接手並交還控制權給助理，停止 Screencast 並恢復背景腳本"""
+    eff_port, _ = _parse_browser_session_id(
+        payload.session_id if payload else None,
+        payload.port if payload else None,
+        payload.target_id if payload else None,
+    )
+    client = _get_browser_relay_client(eff_port)
+    st = await asyncio.to_thread(client.resume_from_takeover, True)
+    return {"ok": True, "takeover": st}
 
 
 @app.post("/api/memory/sync-now")
@@ -2436,6 +2714,7 @@ def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
     from task_manager import task_manager
     running = task_manager.list_tasks(include_finished=False)
     failed = task_manager.list_failed_tasks(limit=30)
+    active_browser_sessions = _list_browser_sessions(include_thumbnails=False)
     return {
         "running": [
             {
@@ -2452,6 +2731,7 @@ def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
                 "finished_at": t.get("finished_at", ""),
                 "ttl_minutes": t.get("ttl_minutes", 0),
                 "heartbeat_timeout_minutes": t.get("heartbeat_timeout_minutes", 0),
+                "browser_session": _match_task_browser_session(t, active_browser_sessions),
             }
             for t in running
         ],

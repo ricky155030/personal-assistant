@@ -225,6 +225,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
     @Published public var isCompactingContext: Bool = false
     @Published public var isRestartingBrain: Bool = false
     @Published public var compactStatusMessage: String? = nil
+    @Published public var activeBrowserSessions: [BrowserSessionInfo] = []
+    @Published public var liveBrowserSession: BrowserSessionInfo? = nil
     @Published public var unreadCount: Int = 0
     @Published public var firstUnreadMessageId: UUID? = nil
     private var autoMarkReadTask: Task<Void, Never>? = nil
@@ -628,6 +630,8 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 if let qSnap = await apiClient.fetchVoiceChatQueue() {
                     self.conversationQueue = qSnap
                 }
+                let sessions = await apiClient.fetchBrowserSessions(includeThumbnails: false)
+                self.activeBrowserSessions = sessions
             }
             AppGroupStore.shared.updateSnapshot(
                 isReachable: ok,
@@ -2335,6 +2339,13 @@ public final class VoiceSessionCoordinator: ObservableObject {
             }
             self.refreshQuotaStatus(force: false)
             self.refreshConversationQueue()
+            if let bSession = metadata?.browser_session {
+                self.liveBrowserSession = bSession
+                Task {
+                    let refreshed = await self.apiClient.fetchBrowserSessions(includeThumbnails: false)
+                    self.activeBrowserSessions = refreshed
+                }
+            }
             if speakThisTurn {
                 self.speechPlayer.markGenerationFinished()
             } else {
@@ -2356,6 +2367,19 @@ public final class VoiceSessionCoordinator: ObservableObject {
                 self.speechPlayer.handleStreamInterruption(currentText: self.currentStreamingText)
             } else {
                 self.handleQueueFinished()
+            }
+
+        case .browserStatus(let browser):
+            self.liveBrowserSession = browser
+            if let idx = self.messages.firstIndex(where: { $0.id == assistantMessageId }) {
+                var meta = self.messages[idx].metadata ?? TurnMetadata()
+                meta.browser_session = browser
+                self.messages[idx].metadata = meta
+            }
+            if !self.activeBrowserSessions.contains(where: { $0.session_id == browser.session_id }) {
+                self.activeBrowserSessions.insert(browser, at: 0)
+            } else if let sIdx = self.activeBrowserSessions.firstIndex(where: { $0.session_id == browser.session_id }) {
+                self.activeBrowserSessions[sIdx] = browser
             }
         }
     }

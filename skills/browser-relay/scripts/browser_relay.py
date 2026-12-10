@@ -255,6 +255,43 @@ class CDPSession:
         time.sleep(0.03)
         self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": k_name, "code": code, "windowsVirtualKeyCode": vk})
 
+    def dispatch_relative_click(self, norm_x: float, norm_y: float, button: str = "left", click_count: int = 1, hold_ms: int = 50) -> Dict[str, Any]:
+        """將 0.0~1.0 相對比例座標依頁面 Viewport 寬高換算像素並注入原生 CDP 滑鼠點擊/長按"""
+        nx = max(0.0, min(1.0, float(norm_x)))
+        ny = max(0.0, min(1.0, float(norm_y)))
+        metrics = self.evaluate("() => ({ width: window.innerWidth || document.documentElement.clientWidth || 1280, height: window.innerHeight || document.documentElement.clientHeight || 900 })", await_promise=False, timeout=3.0) or {}
+        vw = max(1, int(metrics.get("width") or 1280))
+        vh = max(1, int(metrics.get("height") or 900))
+        px = round(nx * vw, 1)
+        py = round(ny * vh, 1)
+        self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
+        self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": px, "y": py, "button": button, "clickCount": max(1, int(click_count))})
+        time.sleep(max(0.03, min(15.0, float(hold_ms) / 1000.0)))
+        self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": px, "y": py, "button": button, "clickCount": max(1, int(click_count))})
+        return {"ok": True, "x": px, "y": py, "viewport_width": vw, "viewport_height": vh}
+
+    def dispatch_relative_scroll(self, norm_x: float, norm_y: float, delta_x: float = 0.0, delta_y: float = 0.0) -> Dict[str, Any]:
+        """將 0.0~1.0 相對座標與捲動量換算像素並注入原生 CDP 滾輪事件"""
+        nx = max(0.0, min(1.0, float(norm_x)))
+        ny = max(0.0, min(1.0, float(norm_y)))
+        metrics = self.evaluate("() => ({ width: window.innerWidth || document.documentElement.clientWidth || 1280, height: window.innerHeight || document.documentElement.clientHeight || 900 })", await_promise=False, timeout=3.0) or {}
+        vw = max(1, int(metrics.get("width") or 1280))
+        vh = max(1, int(metrics.get("height") or 900))
+        px = round(nx * vw, 1)
+        py = round(ny * vh, 1)
+        self.send("Input.dispatchMouseEvent", {
+            "type": "mouseWheel",
+            "x": px,
+            "y": py,
+            "deltaX": float(delta_x),
+            "deltaY": float(delta_y),
+        })
+        return {"ok": True, "x": px, "y": py, "delta_x": float(delta_x), "delta_y": float(delta_y), "viewport_width": vw, "viewport_height": vh}
+
+    def insert_text(self, text: str) -> None:
+        """透過原生 CDP Input.insertText 在目前焦點元素輸入文字（支援中英文）"""
+        self.send("Input.insertText", {"text": str(text)})
+
     def close(self) -> None:
         try:
             self.ws.close()
@@ -269,18 +306,437 @@ class CDPSession:
 
 
 class ChromeAssistantClient:
+    """管理背景無頭/可控真實 Google Chrome 實例與原生 CDP 自動化會話"""
+
     def __init__(self, port: int = CDP_PORT, profile_dir: str = PROFILE_DIR):
         self.port = port
         self.cdp_url = f"http://127.0.0.1:{port}"
         self.profile_dir = profile_dir
         self.lock_file = TEMP_DIR / f"chrome_assistant_cdp_{port}.lock"
         self.lock_meta_file = TEMP_DIR / f"chrome_assistant_cdp_{port}.lock.json"
+        self.takeover_state_file = TEMP_DIR / f"chrome_assistant_takeover_{port}.json"
+        self.thumb_cache_dir = TEMP_DIR / "chrome_relay_thumbs"
+        self.thumb_cache_dir.mkdir(parents=True, exist_ok=True)
         Path(self.profile_dir).mkdir(parents=True, exist_ok=True)
+        self.live_status_file = TEMP_DIR / "chrome_assistant_live_status.json"
 
     @classmethod
     def for_patrol(cls) -> "ChromeAssistantClient":
         """建立背景自動巡檢專用的獨立 Chrome 實例（獨立 Port 9227 + 獨立 Profile + --use-mock-keychain）"""
         return cls(port=PATROL_CDP_PORT, profile_dir=PATROL_PROFILE_DIR)
+    @staticmethod
+    def is_valid_http_url(url: Optional[str]) -> bool:
+        """方案 A 過濾：僅保留具實際 http(s):// 網址的分頁，排除空白頁與瀏覽器內部/擴充頁"""
+        raw = (url or "").strip().lower()
+        if not raw:
+            return False
+        return raw.startswith(("http://", "https://"))
+
+    def _read_takeover_state(self) -> Dict[str, Any]:
+        default_state: Dict[str, Any] = {
+            "active": False,
+            "port": self.port,
+            "tab_id": None,
+            "reason": "",
+            "paused_at": None,
+            "resumed_at": None,
+        }
+        if not self.takeover_state_file.exists():
+            return default_state
+        try:
+            data = json.loads(self.takeover_state_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                merged = dict(default_state)
+                merged.update(data)
+                return merged
+        except Exception:
+            pass
+        return default_state
+
+    def _write_takeover_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        self.takeover_state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = self.takeover_state_file.with_suffix(f".tmp.{os.getpid()}")
+        tmp_p.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_p, self.takeover_state_file)
+        return state
+
+    def pause_for_takeover(self, tab: Optional[str] = None, reason: str = "人工接手操作") -> Dict[str, Any]:
+        """進入人工接手模式：暫停背景自動化步驟，並視需要將目標分頁帶到前景"""
+        tid: Optional[str] = None
+        if self.is_running():
+            try:
+                tid = self._pick_target(tab).get("id")
+                if tid:
+                    self.activate_target(tid)
+            except Exception:
+                tid = None
+        state = {
+            "active": True,
+            "port": self.port,
+            "tab_id": tid,
+            "reason": str(reason or "人工接手操作").strip(),
+            "paused_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "resumed_at": None,
+        }
+        return self._write_takeover_state(state)
+
+    def resume_from_takeover(self, stop_screencast: bool = True) -> Dict[str, Any]:
+        """結束人工接手並交還控制權給助理，恢復背景自動化"""
+        cur = self._read_takeover_state()
+        tid = cur.get("tab_id")
+        if stop_screencast and tid and self.is_running():
+            try:
+                with self.connect_target(str(tid), timeout=5.0) as session:
+                    session.send("Page.stopScreencast", timeout=3.0)
+            except Exception:
+                pass
+        state = {
+            "active": False,
+            "port": self.port,
+            "tab_id": tid,
+            "reason": "",
+            "paused_at": cur.get("paused_at"),
+            "resumed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        return self._write_takeover_state(state)
+
+    def wait_if_taken_over(self, poll_interval: float = 0.5, max_wait: float = 300.0) -> bool:
+        """若目前處於人工接手暫停狀態，阻塞等待交還控制權後再繼續"""
+        deadline = time.perf_counter() + max(0.0, float(max_wait))
+        waited = False
+        while True:
+            st = self._read_takeover_state()
+            if not st.get("active"):
+                return waited
+            if time.perf_counter() >= deadline:
+                return waited
+            waited = True
+            time.sleep(max(0.05, float(poll_interval)))
+
+    def _encode_jpeg_60(self, raw_bytes: bytes, max_width: int = 960) -> bytes:
+        """將原始 PNG/JPEG 影像壓縮為 JPEG（60% 畫質），供輕量縮圖與畫格傳輸"""
+        if not raw_bytes:
+            return b""
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw_bytes)) as img:
+                rgb = img.convert("RGB")
+                if max_width and rgb.width > max_width:
+                    new_h = max(1, int(round(rgb.height * (max_width / float(rgb.width)))))
+                    rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
+                out = BytesIO()
+                rgb.save(out, format="JPEG", quality=60, optimize=True)
+                return out.getvalue()
+        except Exception:
+            return raw_bytes
+
+    def capture_jpeg_thumbnail(
+        self,
+        tab: Optional[str] = None,
+        output_path: Optional[str] = None,
+        sync_history_images: bool = False,
+        history_images_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """擷取分頁畫面並儲存為 JPEG 60% 輕量縮圖，可同步寫入 history_images"""
+        self.ensure_chrome()
+        target = self._pick_target(tab)
+        tid = target["id"]
+        safe_tid = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(tid))[:40]
+        out_p = Path(output_path).resolve() if output_path else (self.thumb_cache_dir / f"tab_{self.port}_{safe_tid}.jpg").resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+
+        with self.connect_target(tid, timeout=20.0) as session:
+            res = session.send("Page.captureScreenshot", {"format": "jpeg", "quality": 60}, timeout=15.0)
+            b64_data = res.get("data", "")
+            raw_decoded = base64.b64decode(b64_data) if b64_data else b""
+            jpeg_bytes = self._encode_jpeg_60(raw_decoded)
+            out_p.write_bytes(jpeg_bytes)
+            page_url = session.get_url() or target.get("url", "")
+            page_title = session.get_title() or target.get("title", "")
+
+        history_filename: Optional[str] = None
+        if sync_history_images and jpeg_bytes:
+            target_hist_dir = (history_images_dir or (BASE_DIR / "data" / "history_images")).resolve()
+            target_hist_dir.mkdir(parents=True, exist_ok=True)
+            hist_name = f"relay_{int(time.time() * 1000)}_{self.port}_{safe_tid}.jpg"
+            (target_hist_dir / hist_name).write_bytes(jpeg_bytes)
+            history_filename = hist_name
+
+        self._record_live_browser_state(
+            status="active",
+            port=self.port,
+            target_id=str(tid),
+            url=page_url,
+            title=page_title,
+            thumbnail_path=str(out_p),
+            thumbnail_url=f"/api/browser/thumbnails/{out_p.name}",
+            image_url=f"/api/history/images/{history_filename}" if history_filename else None,
+        )
+
+        return {
+            "ok": True,
+            "port": self.port,
+            "target_id": tid,
+            "url": page_url,
+            "title": page_title,
+            "thumbnail_path": str(out_p),
+            "thumbnail_name": out_p.name,
+            "history_image": history_filename,
+            "image_url": f"/api/history/images/{history_filename}" if history_filename else None,
+            "bytes": len(jpeg_bytes),
+        }
+
+    def _record_live_browser_state(
+        self,
+        status: str,
+        port: int,
+        target_id: str,
+        url: str,
+        title: str,
+        thumbnail_path: Optional[str] = None,
+        thumbnail_url: Optional[str] = None,
+        image_url: Optional[str] = None,
+    ) -> None:
+        try:
+            payload = {
+                "session_id": f"{port}:{target_id}",
+                "port": port,
+                "target_id": target_id,
+                "instance": "patrol" if port == PATROL_CDP_PORT else "interactive",
+                "status": status,
+                "url": url,
+                "title": title,
+                "thumbnail_path": thumbnail_path,
+                "thumbnail_url": thumbnail_url,
+                "image_url": image_url,
+                "updated_at": time.time(),
+                "updated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            tmp_p = self.live_status_file.with_suffix(f".tmp.{os.getpid()}")
+            tmp_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_p, self.live_status_file)
+        except Exception:
+            pass
+
+    def capture_screencast_frame(
+        self,
+        tab: Optional[str] = None,
+        format: str = "jpeg",
+        quality: int = 60,
+        max_width: int = 1024,
+        max_height: int = 768,
+        every_nth_frame: int = 1,
+        ack_frame: bool = True,
+    ) -> Dict[str, Any]:
+        """啟動 CDP Page.startScreencast 擷取即時畫格與實際 Viewport 寬高，並視需要送出 Page.screencastFrameAck"""
+        self.ensure_chrome()
+        target = self._pick_target(tab)
+        tid = target["id"]
+        fmt = "jpeg" if str(format).lower() != "png" else "png"
+        q = max(10, min(100, int(quality)))
+        with self.connect_target(tid, timeout=20.0) as session:
+            metrics = session.evaluate(
+                """() => ({
+                    viewport_width: window.innerWidth || document.documentElement.clientWidth || 1280,
+                    viewport_height: window.innerHeight || document.documentElement.clientHeight || 900,
+                    url: window.location.href || '',
+                    title: document.title || ''
+                })""",
+                await_promise=False,
+                timeout=4.0,
+            ) or {}
+            session.send("Page.enable", timeout=5.0)
+            session.send(
+                "Page.startScreencast",
+                {
+                    "format": fmt,
+                    "quality": q,
+                    "maxWidth": int(max_width),
+                    "maxHeight": int(max_height),
+                    "everyNthFrame": max(1, int(every_nth_frame)),
+                },
+                timeout=8.0,
+            )
+            frame_data = ""
+            session_id = None
+            old_timeout = session.ws.gettimeout()
+            try:
+                deadline = time.perf_counter() + 2.5
+                while time.perf_counter() < deadline:
+                    session.ws.settimeout(max(0.1, deadline - time.perf_counter()))
+                    try:
+                        raw = session.ws.recv()
+                    except Exception:
+                        break
+                    if not raw:
+                        continue
+                    msg = json.loads(raw)
+                    if msg.get("method") == "Page.screencastFrame":
+                        params = msg.get("params") or {}
+                        frame_data = params.get("data") or ""
+                        session_id = params.get("sessionId")
+                        if ack_frame and session_id is not None:
+                            try:
+                                session.send("Page.screencastFrameAck", {"sessionId": session_id}, timeout=2.0)
+                            except Exception:
+                                pass
+                        if frame_data:
+                            break
+            finally:
+                try:
+                    session.ws.settimeout(old_timeout)
+                except Exception:
+                    pass
+                try:
+                    session.send("Page.stopScreencast", timeout=3.0)
+                except Exception:
+                    pass
+
+            if not frame_data:
+                snap = session.send("Page.captureScreenshot", {"format": "jpeg", "quality": 60}, timeout=10.0)
+                frame_data = snap.get("data") or ""
+
+            out_p = self.thumb_cache_dir / f"stream_{self.port}_{tid}.jpg"
+            raw_bytes = base64.b64decode(frame_data) if frame_data else b""
+            jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width)
+            if jpeg_bytes:
+                out_p.write_bytes(jpeg_bytes)
+                b64_out = base64.b64encode(jpeg_bytes).decode("ascii")
+            else:
+                b64_out = ""
+
+            return {
+                "ok": True,
+                "port": self.port,
+                "instance": "patrol" if self.port == PATROL_CDP_PORT else "interactive",
+                "target_id": tid,
+                "url": metrics.get("url") or target.get("url", ""),
+                "title": metrics.get("title") or target.get("title", ""),
+                "viewport_width": max(1, int(metrics.get("viewport_width") or 1280)),
+                "viewport_height": max(1, int(metrics.get("viewport_height") or 900)),
+                "format": "jpeg",
+                "quality": 60,
+                "frame_b64": b64_out,
+                "thumbnail_path": str(out_p) if jpeg_bytes else None,
+                "takeover": self._read_takeover_state(),
+            }
+
+    def stop_screencast(self, tab: Optional[str] = None) -> Dict[str, Any]:
+        """停止指定分頁的 CDP Page.startScreencast 串流"""
+        if not self.is_running():
+            return {"ok": True, "stopped": False, "port": self.port}
+        tid = self._pick_target(tab)["id"]
+        with self.connect_target(tid, timeout=10.0) as session:
+            session.send("Page.stopScreencast", timeout=5.0)
+        return {"ok": True, "stopped": True, "port": self.port, "target_id": tid}
+
+    def inject_relative_input(
+        self,
+        tab: Optional[str] = None,
+        kind: str = "click",
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        delta_x: float = 0.0,
+        delta_y: float = 0.0,
+        text: Optional[str] = None,
+        key: Optional[str] = None,
+        hold_ms: int = 50,
+        click_count: int = 1,
+        button: str = "left",
+    ) -> Dict[str, Any]:
+        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），依 Viewport 寬高換算像素後注入真實瀏覽器分頁"""
+        self.ensure_chrome()
+        tid = self._pick_target(tab)["id"]
+        op = (kind or "click").strip().lower()
+        with self.session_lock("browser-relay:input", timeout=20.0):
+            with self.connect_target(tid, timeout=15.0) as session:
+                if op in ("click", "long_press", "press"):
+                    if x is None or y is None:
+                        raise ValueError("點擊/長按操作必須提供相對座標 x 與 y (0.0 ~ 1.0)")
+                    eff_hold = 650 if op == "long_press" else hold_ms
+                    res = session.dispatch_relative_click(
+                        float(x),
+                        float(y),
+                        button=button,
+                        click_count=click_count,
+                        hold_ms=eff_hold,
+                    )
+                    return {**res, "kind": op, "target_id": tid, "port": self.port}
+                if op in ("scroll", "wheel"):
+                    rx = 0.5 if x is None else float(x)
+                    ry = 0.5 if y is None else float(y)
+                    res = session.dispatch_relative_scroll(
+                        rx,
+                        ry,
+                        delta_x=float(delta_x),
+                        delta_y=float(delta_y),
+                    )
+                    return {**res, "kind": op, "target_id": tid, "port": self.port}
+                if op == "text":
+                    session.insert_text(str(text or ""))
+                    return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
+                if op == "key":
+                    session.press_key(str(key or "Enter"))
+                    return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
+                raise ValueError(f"不支援的輸入類型: {kind}")
+
+    @classmethod
+    def discover_active_sessions(cls, include_thumbnails: bool = True) -> List[Dict[str, Any]]:
+        """同時盤點互動實例 (port=9223) 與巡檢實例 (port=9227)，方案 A 過濾空白頁與內部系統頁"""
+        instances = [
+            ("interactive", cls(port=CDP_PORT, profile_dir=PROFILE_DIR)),
+            ("patrol", cls.for_patrol()),
+        ]
+        sessions: List[Dict[str, Any]] = []
+        for inst_name, inst_client in instances:
+            if not inst_client.is_running():
+                continue
+            try:
+                targets = inst_client.list_targets()
+            except Exception:
+                continue
+            for idx, t in enumerate(targets):
+                if t.get("type") != "page":
+                    continue
+                tid = t.get("id")
+                url = (t.get("url") or "").strip()
+                if not tid or not cls.is_valid_http_url(url):
+                    continue
+                title = (t.get("title") or "").strip() or url
+                safe_tid = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(tid))[:40]
+                cached_thumb = inst_client.thumb_cache_dir / f"tab_{inst_client.port}_{safe_tid}.jpg"
+                thumb_url: Optional[str] = None
+                if include_thumbnails:
+                    if not cached_thumb.exists():
+                        try:
+                            inst_client.capture_jpeg_thumbnail(tab=str(tid), output_path=str(cached_thumb))
+                        except Exception:
+                            pass
+                    if cached_thumb.exists():
+                        thumb_url = f"/api/browser/thumbnails/{cached_thumb.name}"
+                takeover = inst_client._read_takeover_state()
+                is_taken_over = bool(takeover.get("active")) and (
+                    not takeover.get("tab_id") or str(takeover.get("tab_id")) == str(tid)
+                )
+                sessions.append(
+                    {
+                        "session_id": f"{inst_client.port}:{tid}",
+                        "target_id": str(tid),
+                        "port": inst_client.port,
+                        "instance": inst_name,
+                        "instance_label": "互動瀏覽器 (9223)" if inst_name == "interactive" else "背景巡檢 (9227)",
+                        "title": title,
+                        "url": url,
+                        "active": (idx == 0),
+                        "takeover_active": is_taken_over,
+                        "thumbnail_url": thumb_url,
+                        "thumbnail_path": str(cached_thumb) if cached_thumb.exists() else None,
+                    }
+                )
+        return sessions
+
 
     def is_running(self) -> bool:
         """檢查該 Port 是否已提供 CDP 服務"""
@@ -824,7 +1280,7 @@ class ChromeAssistantClient:
             timeout=8.0,
         ) or {"ok": False, "error": "無回傳"}
 
-    def open_tab(self, url: str, auto_bypass: bool = True, background: bool = True) -> Dict[str, Any]:
+    def open_tab(self, url: str, auto_bypass: bool = True, background: bool = True, capture_thumbnail: bool = True) -> Dict[str, Any]:
         """在 Chrome-Assistant 中開啟新分頁並導航至 URL（預設 background=True 不搶前景）"""
         self.ensure_chrome()
         with self.session_lock("browser-relay:open", timeout=30.0):
@@ -835,13 +1291,25 @@ class ChromeAssistantClient:
                 session.wait_for_ready(timeout=10.0)
                 if auto_bypass:
                     self.check_and_bypass_captcha(session)
-                return {
-                    "ok": True,
-                    "title": session.get_title(),
-                    "url": session.get_url(),
-                    "tab_id": tid,
-                }
-
+                final_title = session.get_title()
+                final_url = session.get_url()
+            thumb_info: Dict[str, Any] = {}
+            if capture_thumbnail:
+                try:
+                    thumb_info = self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
+                except Exception:
+                    thumb_info = {}
+            return {
+                "ok": True,
+                "title": final_title,
+                "url": final_url,
+                "tab_id": tid,
+                "port": self.port,
+                "session_id": f"{self.port}:{tid}",
+                "thumbnail_path": thumb_info.get("thumbnail_path"),
+                "thumbnail_url": f"/api/browser/thumbnails/{thumb_info['thumbnail_name']}" if thumb_info.get("thumbnail_name") else None,
+                "history_image_url": thumb_info.get("image_url"),
+            }
     def get_tabs(self) -> List[Dict[str, Any]]:
         """取得所有當前開啟的分頁"""
         self.ensure_chrome()
@@ -1018,8 +1486,11 @@ class ChromeAssistantClient:
                     time.sleep(wait_after / 1000.0)
                 if auto_bypass:
                     self.check_and_bypass_captcha(session)
-                return True
-
+            try:
+                self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
+            except Exception:
+                pass
+            return True
     def type_text(
         self,
         text_to_type: str,
@@ -1052,8 +1523,11 @@ class ChromeAssistantClient:
                     session.press_key("Enter")
                 if wait_after > 0:
                     time.sleep(wait_after / 1000.0)
-                return True
-
+            try:
+                self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
+            except Exception:
+                pass
+            return True
     def select_option(
         self,
         value: str,
@@ -1079,8 +1553,11 @@ class ChromeAssistantClient:
                     raise RuntimeError(res.get("error", "選取失敗"))
                 if wait_after > 0:
                     time.sleep(wait_after / 1000.0)
-                return True
-
+            try:
+                self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
+            except Exception:
+                pass
+            return True
     def batch_run(
         self,
         steps: List[Dict[str, Any]],
@@ -1096,6 +1573,7 @@ class ChromeAssistantClient:
                 start_all = time.perf_counter()
 
                 for idx, step in enumerate(steps, 1):
+                    self.wait_if_taken_over(poll_interval=0.5, max_wait=300.0)
                     action = step.get("action", "").lower()
                     step_start = time.perf_counter()
                     log_entry = {"step": idx, "action": action, "params": step, "ok": False}
@@ -1197,15 +1675,25 @@ class ChromeAssistantClient:
                                 "logs": executed_logs,
                             }
 
+                thumb_info: Dict[str, Any] = {}
+                try:
+                    thumb_info = self.capture_jpeg_thumbnail(tab=tid, sync_history_images=True)
+                except Exception:
+                    thumb_info = {}
                 return {
                     "ok": True,
                     "total_steps": len(steps),
                     "total_elapsed_s": round(time.perf_counter() - start_all, 2),
                     "current_url": session.get_url(),
                     "current_title": session.get_title(),
+                    "tab_id": tid,
+                    "port": self.port,
+                    "session_id": f"{self.port}:{tid}",
+                    "thumbnail_path": thumb_info.get("thumbnail_path"),
+                    "thumbnail_url": f"/api/browser/thumbnails/{thumb_info['thumbnail_name']}" if thumb_info.get("thumbnail_name") else None,
+                    "history_image_url": thumb_info.get("image_url"),
                     "logs": executed_logs,
                 }
-
     def eval_js(self, expression: str, tab: Optional[str] = None) -> Any:
         """在頁面執行 JavaScript 並回傳結果"""
         self.ensure_chrome()
@@ -1343,6 +1831,14 @@ def main():
     p_focus.add_argument("--tab", default=None, help="分頁編號、ID 或關鍵字")
 
     subparsers.add_parser("quit", help="關閉對應 Chrome 瀏覽器進程")
+
+    subparsers.add_parser("sessions", help="盤點雙實例 (9223/9227) 的有效 http(s) 瀏覽器 Session")
+
+    p_takeover = subparsers.add_parser("takeover", help="進入人工接手模式並暫停背景自動化")
+    p_takeover.add_argument("--tab", "-t", default=None, help="目標分頁編號、ID 或關鍵字")
+    p_takeover.add_argument("--reason", default="人工接手操作", help="接手原因說明")
+
+    subparsers.add_parser("resume", help="結束人工接手並交還控制權給助理")
 
     args = parser.parse_args()
     if args.patrol:
@@ -1518,6 +2014,18 @@ def main():
     elif args.command == "quit":
         ok = client.quit_browser()
         print(f"🛑 Chrome 已關閉：{ok}")
+
+    elif args.command == "sessions":
+        sessions = ChromeAssistantClient.discover_active_sessions(include_thumbnails=False)
+        print(json.dumps(sessions, ensure_ascii=False, indent=2))
+
+    elif args.command == "takeover":
+        st = client.pause_for_takeover(tab=args.tab, reason=args.reason)
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+
+    elif args.command == "resume":
+        st = client.resume_from_takeover()
+        print(json.dumps(st, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

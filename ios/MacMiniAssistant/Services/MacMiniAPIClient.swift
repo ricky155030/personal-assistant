@@ -541,6 +541,13 @@ public final class MacMiniAPIClient {
                             let errMsg = json["error"] as? String ?? "未知錯誤"
                             continuation.yield(.error(message: errMsg))
 
+                        case "browser_status":
+                            if let bObj = json["browser"] as? [String: Any],
+                               let bData = try? JSONSerialization.data(withJSONObject: bObj),
+                               let bInfo = try? JSONDecoder().decode(BrowserSessionInfo.self, from: bData) {
+                                continuation.yield(.browserStatus(browser: bInfo))
+                            }
+
                         default:
                             break
                         }
@@ -667,6 +674,7 @@ public final class MacMiniAPIClient {
         public let finished_at: String?
         public let ttl_minutes: Int?
         public let exit_code: Int?
+        public let browser_session: BrowserSessionInfo?
         public var id: String { task_id }
 
         public var normalizedCategory: String {
@@ -1602,6 +1610,189 @@ public final class MacMiniAPIClient {
             return (200...299).contains(httpResp.statusCode)
         } catch {
             return false
+        }
+    }
+    // MARK: - 雙向瀏覽器中繼站 (Browser Relay Screencast & Remote Control)
+
+    public func fetchAuthenticatedImageData(pathOrURL: String) async -> Data? {
+        let trimmed = pathOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let targetURL: URL?
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            targetURL = URL(string: trimmed)
+        } else {
+            let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let normalizedPath = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
+            targetURL = URL(string: "\(cleanBase)\(normalizedPath)")
+        }
+        guard let url = targetURL else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200, !data.isEmpty else {
+                return nil
+            }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    public func fetchBrowserSessions(includeThumbnails: Bool = true) async -> [BrowserSessionInfo] {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var components = URLComponents(string: "\(cleanBase)/api/browser/sessions") else { return [] }
+        components.queryItems = [
+            URLQueryItem(name: "include_thumbnails", value: includeThumbnails ? "true" : "false")
+        ]
+        guard let url = components.url else { return [] }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return []
+            }
+            struct SessionsResponse: Codable {
+                let sessions: [BrowserSessionInfo]
+            }
+            return (try? JSONDecoder().decode(SessionsResponse.self, from: data).sessions) ?? []
+        } catch {
+            return []
+        }
+    }
+
+    public func fetchBrowserScreencastFrame(
+        sessionId: String,
+        quality: Int = 60,
+        maxWidth: Int = 1024,
+        maxHeight: Int = 768
+    ) async -> BrowserScreencastFrame? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var components = URLComponents(string: "\(cleanBase)/api/browser/screencast/frame") else { return nil }
+        components.queryItems = [
+            URLQueryItem(name: "session_id", value: sessionId),
+            URLQueryItem(name: "quality", value: String(quality)),
+            URLQueryItem(name: "max_width", value: String(maxWidth)),
+            URLQueryItem(name: "max_height", value: String(maxHeight)),
+        ]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12.0
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+                return nil
+            }
+            return try? JSONDecoder().decode(BrowserScreencastFrame.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    public func stopBrowserScreencast(sessionId: String) async {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/browser/screencast/stop") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["session_id": sessionId])
+        _ = try? await session.data(for: request)
+    }
+
+    @discardableResult
+    public func sendBrowserInput(
+        sessionId: String,
+        kind: String,
+        x: Double? = nil,
+        y: Double? = nil,
+        deltaX: Double = 0,
+        deltaY: Double = 0,
+        text: String? = nil,
+        key: String? = nil,
+        holdMs: Int = 50,
+        clickCount: Int = 1
+    ) async -> Bool {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/browser/input") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        var payload: [String: Any] = [
+            "session_id": sessionId,
+            "kind": kind,
+            "delta_x": deltaX,
+            "delta_y": deltaY,
+            "hold_ms": holdMs,
+            "click_count": clickCount,
+        ]
+        if let x { payload["x"] = x }
+        if let y { payload["y"] = y }
+        if let text { payload["text"] = text }
+        if let key { payload["key"] = key }
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (_, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse else { return false }
+            return (200...299).contains(httpResp.statusCode)
+        } catch {
+            return false
+        }
+    }
+
+    public func pauseBrowserForTakeover(sessionId: String, reason: String = "iOS 端人工接手操作") async -> BrowserTakeoverState? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/browser/takeover") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 6.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "session_id": sessionId,
+            "reason": reason,
+        ])
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else { return nil }
+            struct TakeoverResp: Codable {
+                let ok: Bool
+                let takeover: BrowserTakeoverState
+            }
+            return try? JSONDecoder().decode(TakeoverResp.self, from: data).takeover
+        } catch {
+            return nil
+        }
+    }
+
+    public func resumeBrowserFromTakeover(sessionId: String) async -> BrowserTakeoverState? {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/api/browser/resume") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 6.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "session_id": sessionId,
+        ])
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else { return nil }
+            struct TakeoverResp: Codable {
+                let ok: Bool
+                let takeover: BrowserTakeoverState
+            }
+            return try? JSONDecoder().decode(TakeoverResp.self, from: data).takeover
+        } catch {
+            return nil
         }
     }
 }

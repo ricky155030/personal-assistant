@@ -6,6 +6,7 @@ struct BackgroundTasksSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var trackedTasks: MacMiniAPIClient.TrackedTasksResponse? = nil
     @State private var selectedTaskForLog: MacMiniAPIClient.TrackedTaskItem? = nil
+    @State private var selectedBrowserSession: BrowserSessionInfo? = nil
     @State private var taskPendingKill: MacMiniAPIClient.TrackedTaskItem? = nil
     @State private var killingTaskIds: Set<String> = []
     @State private var deletingFailedTaskIds: Set<String> = []
@@ -176,6 +177,11 @@ struct BackgroundTasksSheetView: View {
                     dismiss()
                 }
             }
+            .sheet(item: $selectedBrowserSession) { session in
+                BrowserRelayTakeoverSheetView(initialSession: session, coordinator: coordinator)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
         }
         .preferredColorScheme(.dark)
     }
@@ -273,6 +279,26 @@ struct BackgroundTasksSheetView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if !isError && item.status == "RUNNING", let bSession = item.browser_session {
+                Button {
+                    selectedBrowserSession = bSession
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "safari.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("看畫面")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .foregroundColor(.cyan)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.cyan.opacity(0.16))
+                    .overlay(Capsule().stroke(Color.cyan.opacity(0.4), lineWidth: 0.8))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
 
             if !isError && item.status == "RUNNING" {
                 Button {
