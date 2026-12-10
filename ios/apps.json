@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.14.2",
+          "buildVersion": "322",
+          "date": "2026-12-10T14:02:46Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.2/MacMiniAssistant.ipa",
+          "size": 4477847,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.14.1",
           "buildVersion": "321",
           "date": "2026-12-10T12:57:15Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.27/MacMiniAssistant.ipa",
           "size": 6472184,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.26",
-          "buildVersion": "292",
-          "date": "2026-12-08T05:29:22Z",
-          "localizedDescription": "verify herdr false alarm fix",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.26/MacMiniAssistant.ipa",
-          "size": 6398973,
           "minOSVersion": "17.0"
         }
       ]
