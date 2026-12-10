@@ -10,10 +10,8 @@ def test_list_tasks_does_not_wipe_corrupt_json(tmp_path):
     tasks_file = tmp_path / "background_tasks.json"
     tasks_file.write_text("{corrupt json", encoding="utf-8")
 
-    mgr = tm.TaskManager.__new__(tm.TaskManager)
-    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
-         patch.object(tm, "TASK_LOGS_DIR", tmp_path / "logs"):
-        result = mgr.list_tasks(include_finished=True)
+    mgr = tm.TaskManager(tasks_json_path=tasks_file, task_logs_dir=tmp_path / "logs")
+    result = mgr.list_tasks(include_finished=True)
 
     assert result == []
     # 原檔內容不可被覆寫洗成 []
@@ -24,28 +22,25 @@ def test_adopt_task_registers_live_pid(tmp_path):
     tasks_file = tmp_path / "background_tasks.json"
     tasks_file.write_text("[]", encoding="utf-8")
 
-    mgr = tm.TaskManager.__new__(tm.TaskManager)
-    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
-         patch.object(tm, "TASK_LOGS_DIR", tmp_path / "logs"):
-        res1 = mgr.adopt_task(
-            task_id="task_orphan_1",
-            pid=os.getpid(),
-            name="Orphan Monitor",
-            script="scripts/demo.py",
-            log_file="data/task_logs/task_orphan_1.log",
-            started_at="2026-11-14 20:00:00",
-            ttl_minutes=10080,
-        )
-        res2 = mgr.adopt_task(
-            task_id="task_orphan_1",
-            pid=os.getpid(),
-            name="Orphan Monitor",
-            script="scripts/demo.py",
-            log_file="data/task_logs/task_orphan_1.log",
-            started_at="2026-11-14 20:00:00",
-            ttl_minutes=10080,
-        )
-
+    mgr = tm.TaskManager(tasks_json_path=tasks_file, task_logs_dir=tmp_path / "logs")
+    res1 = mgr.adopt_task(
+        task_id="task_orphan_1",
+        pid=os.getpid(),
+        name="Orphan Monitor",
+        script="scripts/demo.py",
+        log_file="data/task_logs/task_orphan_1.log",
+        started_at="2026-11-14 20:00:00",
+        ttl_minutes=10080,
+    )
+    res2 = mgr.adopt_task(
+        task_id="task_orphan_1",
+        pid=os.getpid(),
+        name="Orphan Monitor",
+        script="scripts/demo.py",
+        log_file="data/task_logs/task_orphan_1.log",
+        started_at="2026-11-14 20:00:00",
+        ttl_minutes=10080,
+    )
     assert res1["success"] is True
     assert res2.get("already_registered") is True
     saved = json.loads(tasks_file.read_text(encoding="utf-8"))

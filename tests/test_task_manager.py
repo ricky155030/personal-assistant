@@ -20,11 +20,8 @@ def test_spawn_backward_compat(tmp_path):
     script_file = tmp_path / "demo.py"
     script_file.write_text("print('hi')\n", encoding="utf-8")
 
-    mgr = tm.TaskManager()
-    with patch.object(tm, "TASKS_JSON_PATH", tmp_path / "tasks.json"), \
-         patch.object(tm, "TASK_LOGS_DIR", tmp_path / "logs"), \
-         patch("task_manager.subprocess.Popen") as mock_popen:
-        (tmp_path / "logs").mkdir(exist_ok=True)
+    mgr = tm.TaskManager(tasks_json_path=tmp_path / "tasks.json", task_logs_dir=tmp_path / "logs")
+    with patch("task_manager.subprocess.Popen") as mock_popen:
         mock_popen.return_value = MagicMock(pid=12345)
 
         res = mgr.spawn(name="legacy", script=str(script_file), args=["--flag"])
@@ -38,11 +35,8 @@ def test_spawn_backward_compat(tmp_path):
 
 
 def test_spawn_cmd_uses_wrap(tmp_path):
-    mgr = tm.TaskManager()
-    with patch.object(tm, "TASKS_JSON_PATH", tmp_path / "tasks.json"), \
-         patch.object(tm, "TASK_LOGS_DIR", tmp_path / "logs"), \
-         patch("task_manager.subprocess.Popen") as mock_popen:
-        (tmp_path / "logs").mkdir(exist_ok=True)
+    mgr = tm.TaskManager(tasks_json_path=tmp_path / "tasks.json", task_logs_dir=tmp_path / "logs")
+    with patch("task_manager.subprocess.Popen") as mock_popen:
         mock_popen.return_value = MagicMock(pid=54321)
 
         res = mgr.spawn_cmd(
@@ -146,10 +140,9 @@ def test_terminate_process_kills_entire_process_group(tmp_path):
             time.sleep(0.05)
 
         child_pid = int(child_pid_file.read_text().strip())
-        mgr = tm.TaskManager()
+        mgr = tm.TaskManager(tasks_json_path=tmp_path / "tasks.json", task_logs_dir=tmp_path / "logs")
         assert mgr._terminate_process(wrapper.pid) is True
         wrapper.wait(timeout=3)
-
         time.sleep(0.1)
         assert not tm.is_pid_alive(child_pid)
     finally:

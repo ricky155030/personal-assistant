@@ -45,14 +45,11 @@ def test_list_tasks_records_only_failed_tasks_and_truncates_oversized_logs(tmp_p
     old_mtime = time.time() - (35 * 86400)
     os.utime(old_log, (old_mtime, old_mtime))
 
-    mgr = tm.TaskManager()
-    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
-         patch.object(tm, "TASK_LOGS_DIR", logs_dir):
-        mgr.list_tasks(include_finished=True)
-        mgr._clean_old_logs(days=30, max_file_bytes=200 * 1024)
-        failed = mgr.list_failed_tasks()
-        log_res = mgr.get_task_log("task_fail", tail_lines=20)
-
+    mgr = tm.TaskManager(tasks_json_path=tasks_file, task_logs_dir=logs_dir)
+    mgr.list_tasks(include_finished=True)
+    mgr._clean_old_logs(days=30, max_file_bytes=200 * 1024)
+    failed = mgr.list_failed_tasks()
+    log_res = mgr.get_task_log("task_fail", tail_lines=20)
     assert len(failed) == 1
     assert failed[0]["task_id"] == "task_fail"
     assert not old_log.exists()
@@ -73,8 +70,8 @@ def test_tracked_tasks_and_log_endpoints(tmp_path):
     (logs_dir / "task_err_1.log").write_text("line1\nERROR boom\n", encoding="utf-8")
 
     client = TestClient(main.app)
-    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
-         patch.object(tm, "TASK_LOGS_DIR", logs_dir), \
+    mgr = tm.TaskManager(tasks_json_path=tasks_file, task_logs_dir=logs_dir)
+    with patch.object(tm, "task_manager", mgr), \
          patch("main.settings.API_KEY", ""):
         resp = client.get("/api/tasks/tracked")
         assert resp.status_code == 200
@@ -121,11 +118,11 @@ def test_jsonl_log_parsing_and_kill_endpoint(tmp_path):
     )
 
     client = TestClient(main.app)
-    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
-         patch.object(tm, "TASK_LOGS_DIR", logs_dir), \
+    mgr = tm.TaskManager(tasks_json_path=tasks_file, task_logs_dir=logs_dir)
+    with patch.object(tm, "task_manager", mgr), \
          patch("main.settings.API_KEY", ""), \
          patch("task_manager.is_pid_alive", return_value=True), \
-         patch.object(tm.task_manager, "_terminate_process", return_value=True):
+         patch.object(mgr, "_terminate_process", return_value=True):
         resp = client.get("/api/tasks/tracked")
         assert resp.status_code == 200
         running = resp.json()["running"]
@@ -197,13 +194,10 @@ def test_delete_and_clear_failed_tasks_prevent_resurrection(tmp_path):
         encoding="utf-8",
     )
 
-    mgr = tm.TaskManager()
+    mgr = tm.TaskManager(tasks_json_path=tasks_file, task_logs_dir=logs_dir)
     client = TestClient(main.app)
-    with patch.object(tm, "TASKS_JSON_PATH", tasks_file), \
-         patch.object(tm, "TASK_LOGS_DIR", logs_dir), \
-         patch.object(tm, "task_manager", mgr), \
+    with patch.object(tm, "task_manager", mgr), \
          patch("main.settings.API_KEY", ""):
-        # 1. 首次掃描歸檔 task_fail_1 與 task_fail_2，連同既有 task_pruned_old 共 3 筆
         mgr.list_tasks(include_finished=True)
         assert len(mgr.list_failed_tasks()) == 3
 
