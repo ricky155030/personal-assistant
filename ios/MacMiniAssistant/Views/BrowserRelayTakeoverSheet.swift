@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 統一雙向瀏覽器中繼接手視窗：等比呈現 Chrome Screencast 即時畫面，支援點擊、長按、滑動捲動、雙指縮放、導覽網址列與分頁管理
+/// 統一雙向瀏覽器中繼檢視與接手視窗：預設唯讀旁觀即時 Chrome Screencast 畫面，顯式點擊接手後啟用點擊、長按、滑動捲動與鍵盤控制，並提供雙指縮放、導覽網址列與分頁管理
 struct BrowserRelayTakeoverSheetView: View {
     let initialSession: BrowserSessionInfo
     @ObservedObject var coordinator: VoiceSessionCoordinator
@@ -42,8 +42,18 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private var displayTitle: String {
-        if let t = currentFrame?.title, !t.isEmpty { return t }
-        return initialSession.title
+        if let t = currentFrame?.title.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        let initialTitle = initialSession.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !initialTitle.isEmpty {
+            return initialTitle
+        }
+        let fallbackUrl = displayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fallbackUrl.isEmpty {
+            return fallbackUrl
+        }
+        return "載入中..."
     }
 
     private var displayUrl: String {
@@ -60,7 +70,7 @@ struct BrowserRelayTakeoverSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
-                // 1. 分頁資訊、導覽列與人工接手狀態列
+                // 1. 瀏覽器導覽與可編輯網址列
                 headerCard
 
                 if let banner = statusBanner {
@@ -119,6 +129,7 @@ struct BrowserRelayTakeoverSheetView: View {
                                             .gesture(
                                                 SpatialTapGesture()
                                                     .onEnded { value in
+                                                        guard isTakenOver else { return }
                                                         // GeometryReader 內嵌於經過 scaleEffect/offset 的視圖內，value.location 即為未縮放原圖局部座標
                                                         let rx = clamp01(value.location.x / max(1, imgGeo.size.width))
                                                         let ry = clamp01(value.location.y / max(1, imgGeo.size.height))
@@ -130,6 +141,7 @@ struct BrowserRelayTakeoverSheetView: View {
                                                 LongPressGesture(minimumDuration: 0.55)
                                                     .sequenced(before: DragGesture(minimumDistance: 0))
                                                     .onEnded { value in
+                                                        guard isTakenOver else { return }
                                                         if case .second(true, let drag?) = value {
                                                             let rx = clamp01(drag.location.x / max(1, imgGeo.size.width))
                                                             let ry = clamp01(drag.location.y / max(1, imgGeo.size.height))
@@ -152,7 +164,7 @@ struct BrowserRelayTakeoverSheetView: View {
                                                                 height: panOffset.height + value.translation.height
                                                             )
                                                             panOffset = clampedPanOffset(base: nextOffset, fitted: fitted, scale: zoomScale)
-                                                        } else {
+                                                        } else if isTakenOver {
                                                             let rx = clamp01(value.startLocation.x / max(1, imgGeo.size.width))
                                                             let ry = clamp01(value.startLocation.y / max(1, imgGeo.size.height))
                                                             let dx = -Double(value.translation.width) * 1.4
@@ -257,8 +269,8 @@ struct BrowserRelayTakeoverSheetView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                // 3. 文字與常用按鍵輸入列
-                if showKeyboardBar {
+                // 3. 文字與常用按鍵輸入列（僅人工接手模式啟用）
+                if showKeyboardBar && isTakenOver {
                     VStack(spacing: 8) {
                         HStack(spacing: 8) {
                             TextField("輸入要送入網頁的文字...", text: $textToSend)
@@ -302,7 +314,7 @@ struct BrowserRelayTakeoverSheetView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .navigationTitle("瀏覽器即時控制")
+            .navigationTitle(displayTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -322,14 +334,7 @@ struct BrowserRelayTakeoverSheetView: View {
             }
             .task {
                 addressInput = initialSession.url
-                // 進入接手視窗即於背景自動暫停背景自動化，避免點擊時同步阻塞等待
-                if !isTakenOver {
-                    Task {
-                        if let st = await coordinator.apiClient.pauseBrowserForTakeover(sessionId: initialSession.session_id) {
-                            takeoverState = st
-                        }
-                    }
-                }
+                // 預設唯讀旁觀模式：不自動呼叫 pauseBrowserForTakeover，避免中斷背景自動化流程
                 await refreshFrame()
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 400_000_000)
@@ -349,103 +354,80 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private var headerCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Text(initialSession.displayInstanceBadge)
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(.cyan)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.cyan.opacity(0.16))
-                    .clipShape(Capsule())
-
-                Text(isTakenOver ? "人工接手中（背景腳本已暫停）" : "助理即時畫面同步")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundColor(isTakenOver ? .orange : .green)
-
-                Spacer()
-
-                Text(displayTitle)
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+        // 導覽與可編輯網址列：上一頁 / 下一頁 / 重整 / 網址輸入
+        HStack(spacing: 6) {
+            Button {
+                softHaptic.impactOccurred()
+                Task { await triggerNavigate(action: "back") }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(7)
             }
+            .buttonStyle(.plain)
+            .disabled(isNavigating)
 
-            // 導覽與可編輯網址列：上一頁 / 下一頁 / 重整 / 網址輸入
-            HStack(spacing: 6) {
-                Button {
-                    softHaptic.impactOccurred()
-                    Task { await triggerNavigate(action: "back") }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .disabled(isNavigating)
-
-                Button {
-                    softHaptic.impactOccurred()
-                    Task { await triggerNavigate(action: "forward") }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .disabled(isNavigating)
-
-                Button {
-                    softHaptic.impactOccurred()
-                    Task { await triggerNavigate(action: "reload") }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .disabled(isNavigating)
-
-                HStack(spacing: 4) {
-                    TextField("輸入網址或 Google 搜尋關鍵字...", text: $addressInput, onEditingChanged: { editing in
-                        isEditingAddress = editing
-                    })
-                    .font(.caption2.monospaced())
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .keyboardType(.URL)
-                    .submitLabel(.go)
-                    .focused($isAddressFieldFocused)
-                    .onSubmit {
-                        Task { await submitAddressBar() }
-                    }
-
-                    if isEditingAddress && !addressInput.isEmpty {
-                        Button {
-                            addressInput = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(Color.black.opacity(0.28))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(isAddressFieldFocused ? Color.cyan.opacity(0.7) : Color.white.opacity(0.12), lineWidth: 0.8)
-                )
-                .cornerRadius(7)
+            Button {
+                softHaptic.impactOccurred()
+                Task { await triggerNavigate(action: "forward") }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(7)
             }
+            .buttonStyle(.plain)
+            .disabled(isNavigating)
+
+            Button {
+                softHaptic.impactOccurred()
+                Task { await triggerNavigate(action: "reload") }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(7)
+            }
+            .buttonStyle(.plain)
+            .disabled(isNavigating)
+
+            HStack(spacing: 4) {
+                TextField("輸入網址或 Google 搜尋關鍵字...", text: $addressInput, onEditingChanged: { editing in
+                    isEditingAddress = editing
+                })
+                .font(.caption2.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .keyboardType(.URL)
+                .submitLabel(.go)
+                .focused($isAddressFieldFocused)
+                .onSubmit {
+                    Task { await submitAddressBar() }
+                }
+
+                if isEditingAddress && !addressInput.isEmpty {
+                    Button {
+                        addressInput = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(Color.black.opacity(0.28))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(isAddressFieldFocused ? Color.cyan.opacity(0.7) : Color.white.opacity(0.12), lineWidth: 0.8)
+            )
+            .cornerRadius(7)
         }
         .padding(10)
         .background(Color.white.opacity(0.05))
@@ -455,6 +437,7 @@ struct BrowserRelayTakeoverSheetView: View {
     private var bottomControlBar: some View {
         HStack(spacing: 10) {
             Button {
+                guard isTakenOver else { return }
                 softHaptic.impactOccurred()
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showKeyboardBar.toggle()
@@ -472,11 +455,13 @@ struct BrowserRelayTakeoverSheetView: View {
                 .font(.footnote.weight(.semibold))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(showKeyboardBar ? Color.cyan.opacity(0.24) : Color.white.opacity(0.08))
-                .foregroundColor(showKeyboardBar ? .cyan : .primary)
+                .background(showKeyboardBar && isTakenOver ? Color.cyan.opacity(0.24) : Color.white.opacity(0.08))
+                .foregroundColor(showKeyboardBar && isTakenOver ? .cyan : .primary)
                 .cornerRadius(10)
             }
             .buttonStyle(.plain)
+            .disabled(!isTakenOver)
+            .opacity(isTakenOver ? 1.0 : 0.45)
 
             Button {
                 haptic.impactOccurred()
@@ -551,12 +536,17 @@ struct BrowserRelayTakeoverSheetView: View {
             }
             if let tk = frame.takeover {
                 takeoverState = tk
+                if !tk.active {
+                    showKeyboardBar = false
+                    isTextFieldFocused = false
+                }
             }
         }
         if !silent { isLoadingFrame = false }
     }
 
     private func sendTap(rx: Double, ry: Double, kind: String) async {
+        guard isTakenOver else { return }
         isSendingInput = true
         defer { isSendingInput = false }
         let ok = await coordinator.apiClient.sendBrowserInput(
@@ -576,6 +566,7 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private func sendScroll(rx: Double, ry: Double, deltaX: Double, deltaY: Double) async {
+        guard isTakenOver else { return }
         isSendingInput = true
         defer { isSendingInput = false }
         let ok = await coordinator.apiClient.sendBrowserInput(
@@ -596,6 +587,7 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private func submitText() async {
+        guard isTakenOver else { return }
         let content = textToSend
         guard !content.isEmpty else { return }
         isSendingInput = true
@@ -616,6 +608,7 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private func sendKey(_ key: String) async {
+        guard isTakenOver else { return }
         isSendingInput = true
         defer { isSendingInput = false }
         let ok = await coordinator.apiClient.sendBrowserInput(
@@ -675,6 +668,8 @@ struct BrowserRelayTakeoverSheetView: View {
         if isTakenOver {
             if let st = await coordinator.apiClient.resumeBrowserFromTakeover(sessionId: initialSession.session_id) {
                 takeoverState = st
+                showKeyboardBar = false
+                isTextFieldFocused = false
                 showBanner("✅ 已交還控制權，背景自動化腳本恢復執行", isError: false)
             }
         } else {
