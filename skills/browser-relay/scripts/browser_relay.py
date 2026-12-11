@@ -341,6 +341,166 @@ class CDPSession:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
+class TakeoverRequiredError(RuntimeError):
+    """偵測到不可逆高風險遮罩確認（如金流結帳/扣款/刪除資料），已暫停自動化並交還主人接手"""
+
+    def __init__(self, message: str, takeover_state: Optional[Dict[str, Any]] = None, overlay_info: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.takeover_state = takeover_state or {}
+        self.overlay_info = overlay_info or {}
+
+
+_HIGH_RISK_OVERLAY_KEYWORDS = (
+    "結帳", "付款", "刷卡", "扣款", "支付", "轉帳", "下單", "送出訂單", "確認訂單", "確認購買",
+    "立即購買", "確認支付", "刪除", "永久刪除", "移除帳號", "註銷", "清空", "解除綁定", "授權扣款",
+    "checkout", "pay now", "confirm payment", "place order", "submit order", "purchase",
+    "charge", "billing", "delete account", "permanently delete", "irreversible",
+)
+
+_SAFE_DISMISS_BUTTON_KEYWORDS = (
+    "關閉", "取消", "略過", "稍後", "我知道了", "知道了", "了解", "同意", "接受",
+    "全部接受", "確認", "確定", "套用", "完成", "好", "繼續",
+    "close", "dismiss", "skip", "later", "got it", "accept", "accept all", "agree", "apply", "ok", "done",
+)
+
+
+def _has_high_risk_overlay_signal(overlay_info: Dict[str, Any]) -> bool:
+    text = str(overlay_info.get("text") or "").lower()
+    buttons = " ".join(str(b.get("text") or "") for b in (overlay_info.get("buttons") or [])).lower()
+    combined = f"{text} {buttons}"
+    return any(kw.lower() in combined for kw in _HIGH_RISK_OVERLAY_KEYWORDS)
+
+
+def _pick_fallback_dismiss_button(buttons: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for kw in _SAFE_DISMISS_BUTTON_KEYWORDS:
+        kw_l = kw.lower()
+        for btn in buttons:
+            txt = str(btn.get("text") or "").strip().lower()
+            if txt and (txt == kw_l or kw_l in txt):
+                return btn
+    return None
+
+
+def _classify_overlay_risk(overlay_info: Dict[str, Any], task_goal: str = "") -> Dict[str, Any]:
+    """
+    僅在座標碰撞攔截時呼叫本機輕量模型進行語意風險分級：
+    - low_risk: 無害干擾（公告、Cookie、圖片裁切確認）或一般業務確認，可安全關閉/確認後繼續。
+    - high_risk: 不可逆高風險（金流結帳、下單扣款、刪除資料等），必須立即暫停交還主人接手。
+    """
+    buttons = [b for b in (overlay_info.get("buttons") or []) if isinstance(b, dict) and str(b.get("text") or "").strip()]
+    btn_texts = [str(b.get("text") or "").strip() for b in buttons]
+    overlay_text = str(overlay_info.get("text") or "").strip()[:600]
+
+    if _has_high_risk_overlay_signal(overlay_info):
+        return {
+            "risk": "high_risk",
+            "action": "takeover",
+            "button_text": "",
+            "reason": "偵測到金流結帳、扣款或不可逆資料刪除確認，需主人親自接手",
+        }
+
+    prompt = (
+        "你是瀏覽器自動化安全守門員。當前目標操作被頁面浮動遮罩攔截，請判讀遮罩語意風險等級。\n"
+        f"【當前任務目標】：{task_goal or '執行頁面點擊或選單操作'}\n"
+        f"【遮罩容器內文】：{overlay_text or '(無文字)'}\n"
+        f"【遮罩可見按鈕】：{json.dumps(btn_texts, ensure_ascii=False)}\n\n"
+        "分類規則：\n"
+        "1. high_risk：涉及金流結帳、付款扣款、下單送出、帳號/資料永久刪除、不可逆授權等高風險確認。\n"
+        "2. low_risk：Cookie 橫幅、促銷/系統公告、圖片裁切/預覽確認、一般非金流業務提示，可安全關閉或確認。\n\n"
+        "請只輸出 JSON 物件（勿加 Markdown）：\n"
+        "{\"risk\": \"low_risk|high_risk\", \"action\": \"click_button|escape|takeover\", \"button_text\": \"要點擊的按鈕文字(無則空字串)\", \"reason\": \"簡短原因\"}"
+    )
+    try:
+        from common.stateless_llm import run_stateless_json
+        parsed = run_stateless_json(prompt, tier="fast", expect="object", timeout=12)
+        if isinstance(parsed, dict):
+            risk = str(parsed.get("risk") or "").strip().lower()
+            action = str(parsed.get("action") or "").strip().lower()
+            button_text = str(parsed.get("button_text") or "").strip()
+            reason = str(parsed.get("reason") or "").strip()
+            if risk == "high_risk" or action == "takeover":
+                return {
+                    "risk": "high_risk",
+                    "action": "takeover",
+                    "button_text": "",
+                    "reason": reason or "遮罩涉及高風險不可逆操作，需主人接手",
+                }
+            if risk == "low_risk":
+                if action == "click_button" and button_text:
+                    return {
+                        "risk": "low_risk",
+                        "action": "click_button",
+                        "button_text": button_text,
+                        "reason": reason or "無害遮罩，自動點擊關閉/確認",
+                    }
+                fallback_btn = _pick_fallback_dismiss_button(buttons)
+                if fallback_btn:
+                    return {
+                        "risk": "low_risk",
+                        "action": "click_button",
+                        "button_text": str(fallback_btn.get("text") or "").strip(),
+                        "reason": reason or "無害遮罩，自動點擊按鈕解除",
+                    }
+                return {
+                    "risk": "low_risk",
+                    "action": "escape",
+                    "button_text": "",
+                    "reason": reason or "無害遮罩，送出 Escape 解除",
+                }
+    except Exception:
+        pass
+
+    fallback_btn = _pick_fallback_dismiss_button(buttons)
+    if fallback_btn:
+        return {
+            "risk": "low_risk",
+            "action": "click_button",
+            "button_text": str(fallback_btn.get("text") or "").strip(),
+            "reason": "一般提示遮罩，自動點擊安全按鈕解除",
+        }
+    return {
+        "risk": "low_risk",
+        "action": "escape",
+        "button_text": "",
+        "reason": "一般提示遮罩，嘗試送出 Escape 解除",
+    }
+
+
+def _match_dropdown_option_semantically(target_value: str, visible_options: List[str], task_goal: str = "") -> Optional[str]:
+    """針對動態下拉選單當下可見選項進行精準、子字串與輕量語意比對"""
+    want = str(target_value or "").strip()
+    if not want or not visible_options:
+        return None
+    want_l = want.lower()
+    for opt in visible_options:
+        if opt.strip().lower() == want_l:
+            return opt
+    for opt in visible_options:
+        opt_l = opt.strip().lower()
+        if want_l in opt_l or opt_l in want_l:
+            return opt
+    if len(visible_options) == 1:
+        return None
+    numbered = "\n".join(f"{idx + 1}. {opt}" for idx, opt in enumerate(visible_options))
+    prompt = (
+        "請從以下下拉選單當下可見選項中，選出與目標值語意最相符的一項。若皆不相符請回傳 0。\n"
+        f"【當前任務目標】：{task_goal or '選取下拉選單項目'}\n"
+        f"【欲選取目標】：{want}\n"
+        f"【可見選項列表】：\n{numbered}\n\n"
+        "請只回傳選項編號（單一阿拉伯數字，無符合回傳 0），勿加其他文字。"
+    )
+    try:
+        from common.stateless_llm import run_stateless
+        raw = run_stateless(prompt, tier="fast", timeout=10)
+        if raw:
+            m = re.search(r"\d+", raw.strip())
+            if m:
+                picked = int(m.group(0))
+                if 1 <= picked <= len(visible_options):
+                    return visible_options[picked - 1]
+    except Exception:
+        pass
+    return None
 
 class ChromeAssistantClient:
     """管理背景無頭/可控真實 Google Chrome 實例與原生 CDP 自動化會話"""
@@ -1510,16 +1670,23 @@ class ChromeAssistantClient:
             print(f"⚠️ [Anti-Bot] 驗證盾偵測檢查異常 (已略過): {e}", file=sys.stderr)
         return False
 
-    def _js_dom_action(self, session: CDPSession, action_payload: Dict[str, Any]) -> Dict[str, Any]:
-        """在頁面內執行語意元素定位與操作 (click / fill / type / select)"""
+    def _js_dom_action_once(self, session: CDPSession, action_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """單次 DOM 動作執行：含零標籤座標碰撞偵測與動態選單可見選項解析"""
         return session.call_function(
             """(cfg) => {
                 const isVisible = (el) => {
-                    if (!el) return false;
+                    if (!el || el.nodeType !== 1) return false;
                     const st = window.getComputedStyle(el);
                     if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
                     const r = el.getBoundingClientRect();
                     return r.width > 0 && r.height > 0;
+                };
+
+                const isRenderedVisible = (el) => {
+                    if (!isVisible(el)) return false;
+                    if (el.offsetParent !== null) return true;
+                    const st = window.getComputedStyle(el);
+                    return st.position === 'fixed';
                 };
 
                 const findEl = () => {
@@ -1545,7 +1712,7 @@ class ChromeAssistantClient:
                                     const target = document.getElementById(l.htmlFor);
                                     if (target && isVisible(target)) return target;
                                 }
-                                const nested = l.querySelector('input, select, textarea');
+                                const nested = l.querySelector('input, select, textarea, [role="combobox"], [aria-haspopup]');
                                 if (nested && isVisible(nested)) return nested;
                             }
                         }
@@ -1573,7 +1740,7 @@ class ChromeAssistantClient:
                             if (els[0]) return els[0];
                         } catch (e) {}
 
-                        if (!/[#.\\[\\]>:\\/@]/.test(sel)) {
+                        if (!/[#.\[\]>:\/@]/.test(sel)) {
                             const cands = Array.from(document.querySelectorAll('button, a, [role="button"], span, div'));
                             const fuzzy = cands.find(el => isVisible(el) && (el.innerText || '').includes(sel));
                             if (fuzzy) return fuzzy;
@@ -1582,6 +1749,95 @@ class ChromeAssistantClient:
                     return null;
                 };
 
+                const findOverlayContainer = (hitEl, targetEl) => {
+                    if (!hitEl || hitEl === targetEl) return null;
+                    if (targetEl.contains(hitEl) || hitEl.contains(targetEl)) return null;
+                    let cur = hitEl;
+                    let chosen = null;
+                    while (cur && cur !== document.body && cur !== document.documentElement) {
+                        if (cur.contains(targetEl)) break;
+                        const st = window.getComputedStyle(cur);
+                        const pos = st.position;
+                        const z = parseInt(st.zIndex || '0', 10) || 0;
+                        const r = cur.getBoundingClientRect();
+                        const coversMuch = r.width >= window.innerWidth * 0.3 && r.height >= window.innerHeight * 0.2;
+                        if (pos === 'fixed' || pos === 'sticky' || z >= 10 || coversMuch) {
+                            chosen = cur;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    const root = chosen || hitEl;
+                    if (!root || root.contains(targetEl)) return null;
+                    const extractButtons = (container) => {
+                        const btns = Array.from(container.querySelectorAll('button, a[href], input[type="button"], input[type="submit"], [role="button"], [tabindex]'));
+                        const out = [];
+                        const seen = new Set();
+                        for (const b of btns) {
+                            if (!isVisible(b)) continue;
+                            const t = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+                            if (!t || t.length > 40 || seen.has(t)) continue;
+                            seen.add(t);
+                            const br = b.getBoundingClientRect();
+                            out.push({ text: t, x: br.left + br.width / 2, y: br.top + br.height / 2 });
+                        }
+                        return out;
+                    };
+                    let buttons = extractButtons(root);
+                    let text = (root.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 800);
+                    // 若命中無文字全螢幕暗色背板，嘗試往同層高層級浮動卡片補抓內文與按鈕
+                    if (!text && buttons.length === 0 && root.parentElement) {
+                        const siblings = Array.from(root.parentElement.children).filter(s => s !== root && isVisible(s) && !s.contains(targetEl));
+                        for (const sib of siblings) {
+                            const st = window.getComputedStyle(sib);
+                            const z = parseInt(st.zIndex || '0', 10) || 0;
+                            if (st.position === 'fixed' || st.position === 'absolute' || z >= 10) {
+                                const sibBtns = extractButtons(sib);
+                                const sibText = (sib.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 800);
+                                if (sibText || sibBtns.length > 0) {
+                                    text = sibText;
+                                    buttons = sibBtns;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return {
+                        blocked: true,
+                        hitTag: (hitEl.tagName || '').toLowerCase(),
+                        containerTag: (root.tagName || '').toLowerCase(),
+                        text,
+                        buttons,
+                    };
+                };
+
+                const detectCollision = (targetEl, cx, cy) => {
+                    if (typeof document.elementFromPoint !== 'function') return null;
+                    const hit = document.elementFromPoint(cx, cy);
+                    if (!hit) return null;
+                    return findOverlayContainer(hit, targetEl);
+                };
+
+                if (cfg.op === 'dismiss_overlay') {
+                    const targetBtnText = (cfg.button_text || '').trim();
+                    if (targetBtnText) {
+                        const cands = Array.from(document.querySelectorAll('button, a[href], input[type="button"], input[type="submit"], [role="button"], [tabindex]'));
+                        const exact = cands.find(b => isVisible(b) && ((b.innerText || b.value || b.getAttribute('aria-label') || '').trim() === targetBtnText));
+                        const fuzzy = exact || cands.find(b => isVisible(b) && ((b.innerText || b.value || b.getAttribute('aria-label') || '').trim().includes(targetBtnText)));
+                        if (fuzzy) {
+                            fuzzy.click();
+                            return { ok: true, dismissed: true, method: 'click_button', button: targetBtnText };
+                        }
+                    }
+                    if (typeof cfg.bx === 'number' && typeof cfg.by === 'number' && typeof document.elementFromPoint === 'function') {
+                        const byCoord = document.elementFromPoint(cfg.bx, cfg.by);
+                        if (byCoord) {
+                            byCoord.click();
+                            return { ok: true, dismissed: true, method: 'click_coord' };
+                        }
+                    }
+                    return { ok: false, dismissed: false };
+                }
+
                 const el = findEl();
                 if (!el) return { ok: false, error: '找不到符合條件的可見元素' };
 
@@ -1589,6 +1845,13 @@ class ChromeAssistantClient:
                 const rect = el.getBoundingClientRect();
                 const cx = rect.left + rect.width / 2;
                 const cy = rect.top + rect.height / 2;
+
+                if ((cfg.op === 'click' || cfg.op === 'select') && !cfg.skip_collision) {
+                    const overlay = detectCollision(el, cx, cy);
+                    if (overlay) {
+                        return { ok: false, blocked: true, overlay, x: cx, y: cy };
+                    }
+                }
 
                 if (cfg.op === 'click') {
                     el.click();
@@ -1608,12 +1871,70 @@ class ChromeAssistantClient:
                 }
 
                 if (cfg.op === 'select') {
-                    const opts = Array.from(el.options || []);
-                    const matched = opts.find(o => o.value === cfg.value || (o.text || '').trim().includes(cfg.value));
-                    if (!matched) return { ok: false, error: '找不到下拉選項: ' + cfg.value };
-                    el.value = matched.value;
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    return { ok: true, x: cx, y: cy };
+                    const isNativeSelect = (el.tagName || '').toUpperCase() === 'SELECT';
+                    if (isNativeSelect) {
+                        const opts = Array.from(el.options || []);
+                        const matched = opts.find(o => o.value === cfg.value || (o.text || '').trim().includes(cfg.value));
+                        if (!matched) {
+                            const visTexts = opts.map(o => (o.text || o.value || '').trim()).filter(Boolean);
+                            return { ok: false, error: '找不到下拉選項: ' + cfg.value + '（可用選項: ' + JSON.stringify(visTexts) + '）', visible_options: visTexts };
+                        }
+                        el.value = matched.value;
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        return { ok: true, x: cx, y: cy };
+                    }
+
+                    // 非原生下拉選單：先點擊展開，再過濾僅擷取畫面上真正可見（offsetParent !== null）的選項
+                    const collectVisibleDropdownOptions = () => {
+                        const optNodes = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], li, option, [data-value]'));
+                        const out = [];
+                        const seen = new Set();
+                        for (const node of optNodes) {
+                            if (node === el || node.contains(el)) continue;
+                            if (node.offsetParent === null) continue;
+                            if (!isRenderedVisible(node)) continue;
+                            const t = (node.innerText || node.textContent || '').trim().replace(/\s+/g, ' ');
+                            if (!t || t.length > 80 || seen.has(t)) continue;
+                            seen.add(t);
+                            out.push({ node, text: t });
+                        }
+                        return out;
+                    };
+
+                    let visOpts = collectVisibleDropdownOptions();
+                    if (visOpts.length === 0) {
+                        el.click();
+                        visOpts = collectVisibleDropdownOptions();
+                    }
+
+                    const visTexts = visOpts.map(o => o.text);
+                    if (visOpts.length === 0) {
+                        return { ok: false, error: '展開下拉選單後未偵測到任何可見選項 (offsetParent !== null)', visible_options: [] };
+                    }
+
+                    const targetChoice = (cfg.resolved_option || cfg.value || '').trim();
+                    const exact = visOpts.find(o => o.text === targetChoice);
+                    const fuzzy = exact || visOpts.find(o => o.text.includes(targetChoice) || targetChoice.includes(o.text));
+                    if (fuzzy) {
+                        fuzzy.node.click();
+                        return { ok: true, x: cx, y: cy, selected: fuzzy.text, visible_options: visTexts };
+                    }
+
+                    if (cfg.resolved_option === '__NO_MATCH__') {
+                        return {
+                            ok: false,
+                            error: '找不到符合的可見下拉選項: ' + cfg.value + '；當下可見選項: ' + JSON.stringify(visTexts),
+                            visible_options: visTexts,
+                        };
+                    }
+
+                    return {
+                        ok: false,
+                        needs_semantic_select: true,
+                        visible_options: visTexts,
+                        x: cx,
+                        y: cy,
+                    };
                 }
 
                 return { ok: false, error: '不支援的操作: ' + cfg.op };
@@ -1622,6 +1943,98 @@ class ChromeAssistantClient:
             await_promise=False,
             timeout=8.0,
         ) or {"ok": False, "error": "無回傳"}
+
+    def _resolve_overlay_collision(
+        self,
+        session: CDPSession,
+        overlay_info: Dict[str, Any],
+        action_payload: Dict[str, Any],
+        tab_id: Optional[str] = None,
+        task_goal: str = "",
+    ) -> None:
+        """處理座標碰撞攔截：低風險自動解除遮罩，高風險立即暫停並交還主人接手"""
+        goal_desc = task_goal or str(
+            action_payload.get("task_goal")
+            or action_payload.get("text")
+            or action_payload.get("label")
+            or action_payload.get("selector")
+            or action_payload.get("value")
+            or action_payload.get("op")
+            or "執行網頁操作"
+        )
+        decision = _classify_overlay_risk(overlay_info, task_goal=goal_desc)
+        if decision.get("risk") == "high_risk" or decision.get("action") == "takeover":
+            reason = str(decision.get("reason") or "偵測到高風險不可逆確認視窗，需主人接手")
+            takeover_state = self.pause_for_takeover(tab=tab_id, reason=reason)
+            raise TakeoverRequiredError(reason, takeover_state=takeover_state, overlay_info=overlay_info)
+
+        btn_text = str(decision.get("button_text") or "").strip()
+        matched_btn = None
+        if btn_text:
+            for b in (overlay_info.get("buttons") or []):
+                bt = str(b.get("text") or "").strip()
+                if bt == btn_text or btn_text in bt:
+                    matched_btn = b
+                    break
+
+        if decision.get("action") == "click_button" and (btn_text or matched_btn):
+            dismiss_payload: Dict[str, Any] = {
+                "op": "dismiss_overlay",
+                "button_text": btn_text,
+            }
+            if matched_btn:
+                dismiss_payload["bx"] = matched_btn.get("x")
+                dismiss_payload["by"] = matched_btn.get("y")
+            d_res = self._js_dom_action_once(session, dismiss_payload)
+            if d_res.get("ok"):
+                time.sleep(0.15)
+                return
+
+        try:
+            session.press_key("Escape")
+            time.sleep(0.15)
+        except Exception:
+            pass
+
+    def _js_dom_action(
+        self,
+        session: CDPSession,
+        action_payload: Dict[str, Any],
+        tab_id: Optional[str] = None,
+        task_goal: str = "",
+        max_overlay_retries: int = 2,
+    ) -> Dict[str, Any]:
+        """在頁面內執行語意元素定位與操作（整合零標籤遮罩自愈、風險分級煞車與動態可見選單解析）"""
+        cur_payload = dict(action_payload)
+        for _attempt in range(max_overlay_retries + 1):
+            res = self._js_dom_action_once(session, cur_payload)
+            if res.get("blocked") and isinstance(res.get("overlay"), dict):
+                if _attempt >= max_overlay_retries:
+                    return {"ok": False, "error": "目標元素持續被浮動遮罩阻擋，無法完成操作", "overlay": res["overlay"]}
+                self._resolve_overlay_collision(
+                    session,
+                    res["overlay"],
+                    cur_payload,
+                    tab_id=tab_id,
+                    task_goal=task_goal,
+                )
+                continue
+
+            if res.get("needs_semantic_select"):
+                vis_opts = [str(x) for x in (res.get("visible_options") or []) if str(x).strip()]
+                goal_desc = task_goal or str(cur_payload.get("label") or cur_payload.get("selector") or "選取下拉選項")
+                matched_opt = _match_dropdown_option_semantically(
+                    str(cur_payload.get("value") or ""),
+                    vis_opts,
+                    task_goal=goal_desc,
+                )
+                retry_payload = dict(cur_payload)
+                retry_payload["skip_collision"] = True
+                retry_payload["resolved_option"] = matched_opt if matched_opt else "__NO_MATCH__"
+                return self._js_dom_action_once(session, retry_payload)
+
+            return res
+        return {"ok": False, "error": "DOM 操作未完成"}
 
     def open_tab(self, url: str, auto_bypass: bool = True, background: bool = True, capture_thumbnail: bool = True) -> Dict[str, Any]:
         """在 Chrome-Assistant 中開啟新分頁並導航至 URL（預設 background=True 不搶前景）"""
@@ -1893,7 +2306,7 @@ class ChromeAssistantClient:
                     },
                     ref,
                 )
-                res = self._js_dom_action(session, payload)
+                res = self._js_dom_action(session, payload, tab_id=tid)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "點擊失敗"))
                 if eff_wait > 0:
@@ -1980,7 +2393,7 @@ class ChromeAssistantClient:
                     },
                     ref,
                 )
-                res = self._js_dom_action(session, payload)
+                res = self._js_dom_action(session, payload, tab_id=tid)
                 if not res.get("ok"):
                     raise RuntimeError(res.get("error", "選取失敗"))
                 if eff_wait > 0:
@@ -2035,7 +2448,7 @@ class ChromeAssistantClient:
                                 },
                                 step.get("ref"),
                             )
-                            res = self._js_dom_action(session, payload)
+                            res = self._js_dom_action(session, payload, tab_id=tid, task_goal=str(step.get("goal") or ""))
                             if not res.get("ok"):
                                 raise RuntimeError(res.get("error", "點擊失敗"))
                             w_ms = step.get("wait_after", default_click_wait)
@@ -2078,7 +2491,7 @@ class ChromeAssistantClient:
                                 },
                                 step.get("ref"),
                             )
-                            res = self._js_dom_action(session, payload)
+                            res = self._js_dom_action(session, payload, tab_id=tid, task_goal=str(step.get("goal") or ""))
                             if not res.get("ok"):
                                 raise RuntimeError(res.get("error", "選取失敗"))
                             w_ms = step.get("wait_after", default_step_wait)
@@ -2114,6 +2527,27 @@ class ChromeAssistantClient:
                         log_entry["elapsed_ms"] = round((time.perf_counter() - step_start) * 1000, 1)
                         executed_logs.append(log_entry)
 
+                    except TakeoverRequiredError as te:
+                        log_entry["ok"] = False
+                        log_entry["error"] = str(te)
+                        log_entry["takeover_required"] = True
+                        log_entry["elapsed_ms"] = round((time.perf_counter() - step_start) * 1000, 1)
+                        executed_logs.append(log_entry)
+                        return {
+                            "ok": False,
+                            "takeover_required": True,
+                            "takeover": te.takeover_state,
+                            "overlay": te.overlay_info,
+                            "failed_step": idx,
+                            "error": str(te),
+                            "total_elapsed_s": round(time.perf_counter() - start_all, 2),
+                            "current_url": session.get_url(),
+                            "current_title": session.get_title(),
+                            "tab_id": tid,
+                            "port": self.port,
+                            "session_id": f"{self.port}:{tid}",
+                            "logs": executed_logs,
+                        }
                     except Exception as e:
                         log_entry["ok"] = False
                         log_entry["error"] = str(e)

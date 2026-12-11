@@ -243,3 +243,245 @@ def test_fastapi_browser_relay_endpoints_and_tracked_task_match(tmp_path):
         ok_nav = client.post("/api/browser/navigate", json={"session_id": "9223:tab_new", "action": "goto", "url": "test"})
         assert ok_nav.status_code == 200
         assert "search?q=test" in ok_nav.json()["url"]
+
+
+def test_overlay_collision_auto_dismisses_low_risk_and_retries(tmp_path):
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+    client.takeover_state_file = tmp_path / "takeover_9223.json"
+
+    calls = []
+
+    class FakeSession:
+        def call_function(self, fn_declaration, *args, await_promise=True, timeout=15.0):
+            payload = args[0]
+            calls.append(dict(payload))
+            if payload.get("op") == "click" and len([c for c in calls if c.get("op") == "click"]) == 1:
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "overlay": {
+                        "blocked": True,
+                        "hitTag": "div",
+                        "containerTag": "div",
+                        "text": "本網站使用 Cookie 以提升瀏覽體驗",
+                        "buttons": [{"text": "全部接受", "x": 500, "y": 600}],
+                    },
+                    "x": 320,
+                    "y": 420,
+                }
+            if payload.get("op") == "dismiss_overlay":
+                return {"ok": True, "dismissed": True, "method": "click_button", "button": payload.get("button_text")}
+            return {"ok": True, "x": 320, "y": 420}
+
+        def press_key(self, key="Enter"):
+            calls.append({"op": "press_key", "key": key})
+
+    session = FakeSession()
+    with patch(
+        "common.stateless_llm.run_stateless_json",
+        return_value={"risk": "low_risk", "action": "click_button", "button_text": "全部接受", "reason": "Cookie 通知"},
+    ) as mock_llm:
+        res = client._js_dom_action(session, {"op": "click", "text": "開始預約"}, tab_id="tab_1")
+
+    assert res["ok"] is True
+    assert mock_llm.call_count == 1
+    assert [c["op"] for c in calls] == ["click", "dismiss_overlay", "click"]
+    assert client._read_takeover_state()["active"] is False
+
+
+def test_overlay_collision_high_risk_triggers_takeover_brake(tmp_path):
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+    client.takeover_state_file = tmp_path / "takeover_9223.json"
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def call_function(self, fn_declaration, *args, await_promise=True, timeout=15.0):
+            return {
+                "ok": False,
+                "blocked": True,
+                "overlay": {
+                    "blocked": True,
+                    "hitTag": "div",
+                    "containerTag": "div",
+                    "text": "確認刷卡付款 NT$ 3,680 並送出訂單",
+                    "buttons": [{"text": "確認結帳", "x": 480, "y": 550}],
+                },
+                "x": 300,
+                "y": 400,
+            }
+
+        def get_url(self):
+            return "https://shop.example.com/checkout"
+
+        def get_title(self):
+            return "結帳確認"
+
+    with patch.object(client, "ensure_chrome"), \
+         patch.object(client, "is_running", return_value=False), \
+         patch.object(client, "_pick_target", return_value={"id": "tab_pay", "url": "https://shop.example.com/checkout"}), \
+         patch.object(client, "connect_target", return_value=FakeSession()):
+        batch_res = client.batch_run([{"action": "click", "text": "下一步"}], tab="tab_pay")
+
+    assert batch_res["ok"] is False
+    assert batch_res["takeover_required"] is True
+    assert batch_res["takeover"]["active"] is True
+    assert client._read_takeover_state()["active"] is True
+
+
+def test_non_native_dropdown_filters_visible_options_and_fast_fails(tmp_path):
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+
+    class FakeSession:
+        def __init__(self, visible_opts):
+            self.visible_opts = visible_opts
+            self.calls = []
+
+        def call_function(self, fn_declaration, *args, await_promise=True, timeout=15.0):
+            payload = dict(args[0])
+            self.calls.append(payload)
+            if not payload.get("resolved_option"):
+                return {
+                    "ok": False,
+                    "needs_semantic_select": True,
+                    "visible_options": self.visible_opts,
+                    "x": 200,
+                    "y": 300,
+                }
+            if payload["resolved_option"] == "__NO_MATCH__":
+                return {
+                    "ok": False,
+                    "error": f"找不到符合的可見下拉選項: {payload['value']}；當下可見選項: {json.dumps(self.visible_opts, ensure_ascii=False)}",
+                    "visible_options": self.visible_opts,
+                }
+            return {"ok": True, "selected": payload["resolved_option"], "visible_options": self.visible_opts}
+
+    # 語意匹配可視選項（僅擷取 offsetParent !== null 過濾後清單）
+    s_match = FakeSession(["2 位成人", "4 位成人", "6 位成人"])
+    with patch("common.stateless_llm.run_stateless", return_value="2"):
+        ok_res = client._js_dom_action(s_match, {"op": "select", "selector": "#party-size", "value": "四人座"})
+    assert ok_res["ok"] is True
+    assert ok_res["selected"] == "4 位成人"
+
+    # 無符合項目時立即拋錯並回傳當下可見清單，不等待 30 秒逾時
+    s_miss = FakeSession(["11:30", "12:00", "18:00"])
+    with patch("common.stateless_llm.run_stateless", return_value="0"):
+        miss_res = client._js_dom_action(s_miss, {"op": "select", "selector": "#time-slot", "value": "21:30"})
+    assert miss_res["ok"] is False
+    assert "11:30" in miss_res["error"]
+    assert miss_res["visible_options"] == ["11:30", "12:00", "18:00"]
+
+
+def test_js_dom_action_once_executes_real_js_collision_and_offset_parent():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node") or shutil.which("bun")
+    assert node_bin, "需要 node 或 bun 以驗證內嵌 JS 邏輯"
+
+    captured = {}
+
+    class CaptureSession:
+        def call_function(self, fn_declaration, *args, await_promise=True, timeout=15.0):
+            captured["fn"] = fn_declaration
+            return {"ok": True}
+
+    client = browser_relay.ChromeAssistantClient(port=9223)
+    client._js_dom_action_once(CaptureSession(), {"op": "click", "selector": "#btn"})
+    fn_src = captured["fn"]
+
+    harness = f"""
+const assert = require('assert');
+const domAction = ({fn_src});
+
+function makeEl(tag, opts = {{}}) {{
+  const el = {{
+    tagName: tag.toUpperCase(),
+    nodeType: 1,
+    innerText: opts.text || '',
+    textContent: opts.text || '',
+    value: opts.value || '',
+    offsetParent: opts.offsetParent !== undefined ? opts.offsetParent : {{}},
+    parentElement: opts.parent || null,
+    children: [],
+    _style: Object.assign({{ display: 'block', visibility: 'visible', opacity: '1', position: 'static', zIndex: 'auto' }}, opts.style || {{}}),
+    _rect: opts.rect || {{ left: 100, top: 100, width: 120, height: 40 }},
+    _attrs: opts.attrs || {{}},
+    clicked: false,
+    scrollIntoView() {{}},
+    getBoundingClientRect() {{ return this._rect; }},
+    getAttribute(k) {{ return this._attrs[k] || null; }},
+    querySelectorAll(sel) {{ return (opts.queryMap && opts.queryMap[sel]) || []; }},
+    contains(other) {{ let c = other; while (c) {{ if (c === this) return true; c = c.parentElement; }} return false; }},
+    click() {{ this.clicked = true; if (opts.onClick) opts.onClick(); }},
+  }};
+  return el;
+}}
+
+global.window = {{
+  innerWidth: 1280,
+  innerHeight: 800,
+  getComputedStyle(el) {{ return el._style; }},
+}};
+
+// 1. 驗證 elementFromPoint 碰撞偵測與無標籤固定定位遮罩追溯
+const targetBtn = makeEl('button', {{ text: '立即預約', rect: {{ left: 200, top: 300, width: 100, height: 40 }} }});
+const dismissBtn = makeEl('button', {{ text: '關閉公告', rect: {{ left: 500, top: 200, width: 80, height: 32 }} }});
+const modalBox = makeEl('div', {{
+  text: '系統維護公告 關閉公告',
+  style: {{ position: 'fixed', zIndex: '999' }},
+  rect: {{ left: 150, top: 150, width: 500, height: 300 }},
+  queryMap: {{
+    'button, a[href], input[type="button"], input[type="submit"], [role="button"], [tabindex]': [dismissBtn],
+  }},
+}});
+dismissBtn.parentElement = modalBox;
+const modalInner = makeEl('p', {{ text: '系統維護公告', parent: modalBox }});
+
+global.document = {{
+  body: {{}},
+  documentElement: {{}},
+  querySelectorAll(sel) {{
+    if (sel === '#book-btn') return [targetBtn];
+    return [];
+  }},
+  elementFromPoint(x, y) {{
+    assert.strictEqual(x, 250);
+    assert.strictEqual(y, 320);
+    return modalInner;
+  }},
+}};
+
+const blockedRes = domAction({{ op: 'click', selector: '#book-btn' }});
+assert.strictEqual(blockedRes.ok, false);
+assert.strictEqual(blockedRes.blocked, true);
+assert.strictEqual(blockedRes.overlay.buttons[0].text, '關閉公告');
+
+// 2. 驗證非原生下拉選單過濾 offsetParent === null 的隱藏選項
+const trigger = makeEl('div', {{ text: '選擇時段', attrs: {{ role: 'combobox' }} }});
+const hiddenOpt = makeEl('div', {{ text: '10:00 (已額滿隱藏)', offsetParent: null }});
+const visibleOpt1 = makeEl('div', {{ text: '18:30 晚餐時段', offsetParent: {{}} }});
+const visibleOpt2 = makeEl('div', {{ text: '20:00 宵夜時段', offsetParent: {{}} }});
+
+global.document = {{
+  body: {{}},
+  documentElement: {{}},
+  querySelectorAll(sel) {{
+    if (sel === '#custom-dd') return [trigger];
+    if (sel.includes('[role="option"]')) return [hiddenOpt, visibleOpt1, visibleOpt2];
+    return [];
+  }},
+  elementFromPoint() {{ return trigger; }},
+}};
+
+const ddRes = domAction({{ op: 'select', selector: '#custom-dd', value: '午餐時段' }});
+assert.strictEqual(ddRes.ok, false);
+assert.strictEqual(ddRes.needs_semantic_select, true);
+assert.deepStrictEqual(ddRes.visible_options, ['18:30 晚餐時段', '20:00 宵夜時段']);
+"""
+    proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"JS 執行驗證失敗: {proc.stderr}"
