@@ -46,7 +46,9 @@ def test_backlog_store_crud_and_dispatch(tmp_path: Path):
     assert "@market-ticker" in prompt
     assert dispatched["id"] in prompt
     assert "重構行情快取鎖機制" in prompt
-    assert "herdr-coordinator" in prompt
+    assert "worker_cli.py" in prompt
+    assert "--role backlog" in prompt
+    assert "--worktree" in prompt
     assert "嚴禁在主對話直接修改業務程式碼" in prompt
     assert "高併發輪詢時需避免阻塞主執行緒" not in prompt
     assert "行情更新偶發延遲" not in prompt
@@ -234,7 +236,7 @@ def test_backlog_tri_state_lifecycle_and_counts(tmp_path: Path):
     # build_dispatch_prompt 預設回傳精簡 ID 路由提示詞，include_context=True 保留完整規格
     prompt = store.build_dispatch_prompt(u_ready)
     assert u_ready["id"] in prompt
-    assert "herdr-coordinator" in prompt
+    assert "worker_cli.py" in prompt
     assert "## 目標" not in prompt
     assert "完成規格收斂與驗收條件" not in prompt
 
