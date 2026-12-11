@@ -405,13 +405,14 @@ def build_dispatch_prompt(item: Dict[str, Any], include_context: bool = False) -
 
     id_prefix = f"[{item_id}] " if item_id else ""
     id_hint = f"（ID: `{item_id}`）" if item_id else ""
+    backlog_id_flag = f" --backlog-id {item_id}" if item_id else ""
     lookup_cmd = f"python3 scripts/backlog_cli.py get {item_id}" if item_id else "python3 scripts/backlog_cli.py list --status ready"
     safe_title = title.replace('"', "'")
     return (
         f"請執行 Backlog 提案任務（專案：`@{project}`）：{id_prefix}**{title}**\n"
         f"- 提案 ID：`{item_id or '未指定'}`\n"
         f"- 嚴禁在主對話直接修改業務程式碼或自行實作，必須立即透過無頭長駐 Worker 機制"
-        f"（先執行 `{lookup_cmd}` 讀取完整定案規格與目標專案路徑，再執行 `.venv/bin/python scripts/worker_cli.py spawn --role backlog --origin main_brain --worktree --name \"@{project} · {safe_title[:24]}\" --task-title \"{safe_title}\" --prompt ... --criteria ...` 啟動隔離工作樹背景 Worker 派工）{id_hint}。"
+        f"（先執行 `{lookup_cmd}` 讀取完整定案規格與目標專案路徑，再執行 `.venv/bin/python scripts/worker_cli.py spawn --role backlog --origin main_brain{backlog_id_flag} --worktree --name \"@{project} · {safe_title[:24]}\" --task-title \"{safe_title}\" --prompt ... --criteria ...` 啟動隔離工作樹背景 Worker 派工）{id_hint}。"
     )
 def extract_verify_commands_from_spec(text: str) -> List[str]:
     """從定案規格（尤其是 ## 驗收標準 (DoD) 區塊）解析可執行驗證指令清單。"""

@@ -113,12 +113,15 @@ class ResidentAcpWorker:
         worktree_branch: str = "",
         repo_cwd: str = "",
         orig_cwd: str = "",
+        backlog_id: Optional[str] = None,
     ) -> None:
         self.worker_id = worker_id
         self.cwd = str(Path(cwd).expanduser().resolve())
         self.orig_cwd = str(Path(orig_cwd or cwd).expanduser().resolve())
         self.repo_cwd = repo_cwd
         self.worktree_branch = worktree_branch
+        self.backlog_id: str = (backlog_id or "").strip()
+        self._backlog_closed: bool = False
         self.engine = engine if engine in ("agy", "omp") else "omp"
         self.worker_role = (worker_role or "general").strip().lower()
         self.origin = (origin or "main_brain").strip().lower()
@@ -496,6 +499,7 @@ class ResidentAcpWorker:
             "worker_role": self.worker_role,
             "origin": self.origin,
             "worktree_branch": self.worktree_branch,
+            "backlog_id": self.backlog_id,
             "session_id": self.session_id,
             "session_alive": self.session_alive,
             "status": self.status,
@@ -597,6 +601,7 @@ class WorkerManager:
         idle_timeout_seconds: Optional[int] = None,
         batch_id: Optional[str] = None,
         batch_total: Optional[int] = None,
+        backlog_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Spawn a headless resident ACP worker and start executing the task asynchronously."""
         self.ensure_reaper_started()
@@ -633,12 +638,14 @@ class WorkerManager:
         canonical_title = req_meta["task_title"]
         display_name = name or f"{orig_cwd_path.name} · {canonical_title[:24]}"
 
+        clean_backlog_id = (backlog_id or "").strip()
         worker = ResidentAcpWorker(
             worker_id=worker_id,
             cwd=eff_cwd,
             orig_cwd=str(orig_cwd_path),
             repo_cwd=repo_cwd,
             worktree_branch=worktree_branch,
+            backlog_id=clean_backlog_id,
             engine=resolved_engine,
             worker_role=worker_role,
             origin=origin,
@@ -679,6 +686,7 @@ class WorkerManager:
             "origin": origin,
             "cwd": eff_cwd,
             "worktree_branch": worktree_branch,
+            "backlog_id": clean_backlog_id,
             "task_title": canonical_title,
             "spawned": True,
         }
@@ -723,6 +731,7 @@ class WorkerManager:
                 origin=worker.origin,
                 engine=worker.engine,
                 worktree_branch=worker.worktree_branch,
+                backlog_id=worker.backlog_id,
                 session_alive=worker.session_alive,
                 idle_expires_at=worker.idle_expires_at,
                 close_reason=worker.close_reason,
@@ -817,6 +826,7 @@ class WorkerManager:
                 return
 
             try:
+                qa_passed = True
                 # QA Review loop for coding/backlog tasks with criteria
                 if worker.auto_review and worker.criteria and worker.worker_role in ("coding", "backlog"):
                     evidence = collect_workspace_evidence(worker.cwd)
@@ -831,7 +841,8 @@ class WorkerManager:
                         max_retries=worker.max_retries,
                         cwd=worker.cwd,
                     )
-                    if review.get("verdict") == "REJECT":
+                    verdict = str((review or {}).get("verdict") or "").strip().upper()
+                    if verdict == "REJECT":
                         if worker.retry_count < worker.max_retries:
                             worker.retry_count += 1
                             worker.status = "retrying"
@@ -855,6 +866,7 @@ class WorkerManager:
                                 live_preview="⚠️ 已達最大重修次數，請主人介入檢閱",
                             )
                             return
+                    qa_passed = (verdict == "PASS")
 
                 # Merge worktree if isolated
                 if worker.worktree_branch and worker.repo_cwd:
@@ -876,8 +888,32 @@ class WorkerManager:
                     if merge_res.get("head_commit"):
                         worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
 
-                # Task completed! Summarize, mark idle (resident), and notify main brain immediately
+                # Task completed! Auto-close linked Backlog item if QA passed & merged (or non-worktree completed)
                 summary = (reply or "").strip()[:2000] or "任務已完成"
+                if worker.backlog_id and qa_passed and not worker._backlog_closed:
+                    try:
+                        import backlog_store
+
+                        closed_item = backlog_store.update_backlog_item(
+                            worker.backlog_id,
+                            status="completed",
+                        )
+                        if closed_item is not None:
+                            worker._backlog_closed = True
+                            backlog_note = f"📌 已自動結案對應 Backlog 提案 [{worker.backlog_id}] (status=completed)"
+                            worker._append_log(backlog_note)
+                            if backlog_note not in summary:
+                                summary = f"{summary}\n\n{backlog_note}"
+                        else:
+                            worker._append_log(
+                                f"⚠️ 查無對應 Backlog 提案 [{worker.backlog_id}]，略過自動結案"
+                            )
+                    except Exception as backlog_exc:
+                        worker._append_log(
+                            f"⚠️ 自動結案對應 Backlog 提案 [{worker.backlog_id}] 失敗：{backlog_exc}"
+                        )
+
+                # Summarize, mark idle (resident), and notify main brain immediately
                 worker.summary = summary
                 worker.rounds.append({
                     "round_no": len(worker.rounds) + 1,
@@ -927,6 +963,7 @@ class WorkerManager:
                 task_title=str(fallback_meta.get("task_title") or ""),
                 task_summary=str(fallback_meta.get("task_summary") or ""),
                 task_prompt=str(fallback_meta.get("task_prompt") or answer),
+                backlog_id=str(fallback_meta.get("backlog_id") or ""),
                 idle_timeout_seconds=self._idle_timeout_seconds,
             )
             worker.session_id = str(fallback_meta.get("session_id") or "")
@@ -989,6 +1026,8 @@ class WorkerManager:
                         archived["summary"] = worker.summary
                     if worker and worker.artifacts:
                         archived["artifacts"] = list(worker.artifacts)
+                    if worker and worker.backlog_id and not archived.get("backlog_id"):
+                        archived["backlog_id"] = worker.backlog_id
                     if reason == "aborted" and not archived.get("summary"):
                         archived["summary"] = "⏹️ 已由主人手動中止任務"
                     _archive_herdr_action(archived)

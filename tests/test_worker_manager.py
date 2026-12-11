@@ -217,3 +217,271 @@ def test_run_worker_lifecycle_qa_merge_and_report_params(tmp_path, monkeypatch):
     assert captured["report"]["worker_output"]
     assert w.status == "idle"
     assert "commit:abcdef1234" in w.artifacts
+
+
+def test_backlog_id_propagation_across_worker_api_queue_and_cli(tmp_path, monkeypatch):
+    """驗證 backlog_id 貫穿 ResidentAcpWorker、spawn_worker、/api/workers/spawn、Action Queue、worker_cli 與 dispatch_prompt"""
+    import backlog_store
+    import main as app_main
+    from scripts import worker_cli
+    from worker_manager import ResidentAcpWorker, worker_manager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(app_main.settings, "API_KEY", "")
+    monkeypatch.setattr(backlog_store, "DEFAULT_BACKLOG_DB_PATH", tmp_path / "backlog.db")
+
+    # 1. ResidentAcpWorker.to_dict preserves backlog_id
+    direct_worker = ResidentAcpWorker(
+        worker_id="w-direct-blk",
+        cwd=str(tmp_path),
+        backlog_id="  blk-direct-01  ",
+    )
+    assert direct_worker.backlog_id == "blk-direct-01"
+    assert direct_worker.to_dict()["backlog_id"] == "blk-direct-01"
+
+    # 2. /api/workers/spawn propagates backlog_id to worker, /api/workers and pending_actions
+    with worker_manager._lock:
+        worker_manager._workers.clear()
+
+    def _fake_lifecycle(worker, initial_prompt, batch_id=None, batch_total=None):
+        worker.session_id = "sess-blk-1"
+        worker.session_alive = True
+        worker.mark_idle()
+        worker_manager._sync_action_queue(worker, status="idle", question_text="✅ 完成")
+
+    client = TestClient(app_main.app)
+    with patch.object(worker_manager, "_run_worker_lifecycle", side_effect=_fake_lifecycle), \
+         patch("scripts.herdr_coordinator.refine_task_requirement_for_action_queue", return_value={"task_title": "串接 Backlog", "task_summary": "補上 backlog_id"}):
+        resp = client.post("/api/workers/spawn", json={
+            "cwd": str(tmp_path),
+            "prompt": "開發 Backlog 任務",
+            "worker_role": "backlog",
+            "origin": "main_brain",
+            "engine": "agy",
+            "backlog_id": "e81919257916",
+        })
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["backlog_id"] == "e81919257916"
+        wid = data["worker_id"]
+        time.sleep(0.15)
+
+        workers_list = client.get("/api/workers").json()["workers"]
+        found = next(x for x in workers_list if x["id"] == wid)
+        assert found["backlog_id"] == "e81919257916"
+
+        pending = app_main._load_pending_actions()
+        action = next(x for x in pending if x.get("agent") == wid)
+        assert action["backlog_id"] == "e81919257916"
+
+        client.post(f"/api/workers/{wid}/close")
+        history = app_main._load_herdr_history()
+        archived = next(x for x in history if x.get("agent") == wid)
+        assert archived["backlog_id"] == "e81919257916"
+
+    # 3. worker_cli.py spawn --backlog-id forwards backlog_id to /api/workers/spawn
+    sent_requests = []
+
+    def _fake_api_request(method, path, payload=None):
+        sent_requests.append((method, path, payload))
+        return {"status": "ok", "worker_id": "w-cli-1"}
+
+    monkeypatch.setattr(worker_cli, "_api_request", _fake_api_request)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "worker_cli.py",
+            "spawn",
+            "--cwd",
+            str(tmp_path),
+            "--prompt",
+            "執行測試",
+            "--role",
+            "backlog",
+            "--backlog-id",
+            "blk-cli-99",
+        ],
+    )
+    worker_cli.main()
+    assert len(sent_requests) == 1
+    assert sent_requests[0][0] == "POST"
+    assert sent_requests[0][1] == "/api/workers/spawn"
+    assert sent_requests[0][2]["backlog_id"] == "blk-cli-99"
+
+    # 4. POST /api/backlog/{item_id}/dispatch emits --backlog-id in dispatch_prompt
+    created = backlog_store.add_backlog_item(
+        title="自動結案測試提案",
+        project="personal-assistant",
+        context="規格內容",
+    )
+    disp_resp = client.post(f"/api/backlog/{created['id']}/dispatch")
+    assert disp_resp.status_code == 200
+    assert f"--backlog-id {created['id']}" in disp_resp.json()["dispatch_prompt"]
+
+
+def test_run_worker_lifecycle_auto_closes_backlog_on_qa_pass_and_merge(tmp_path, monkeypatch):
+    """驗證品管審查 PASS 且 Worktree 合流成功後，自動將對應 Backlog 標記為 completed 並寫入日誌與 summary"""
+    import backlog_store
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    db_path = tmp_path / "backlog.db"
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(backlog_store, "DEFAULT_BACKLOG_DB_PATH", db_path)
+
+    created = backlog_store.add_backlog_item(
+        title="打通 Worker 自動結案",
+        project="personal-assistant",
+        context="測試規格",
+    )
+    backlog_store.update_backlog_item(created["id"], status="ready")
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id="backlog-pass-01",
+        cwd=str(tmp_path),
+        orig_cwd=str(tmp_path),
+        repo_cwd=str(tmp_path),
+        worktree_branch="feat/backlog-pass",
+        backlog_id=created["id"],
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="自動結案測試",
+        task_title="打通 Worker 自動結案",
+        task_prompt="實作自動結案",
+        criteria="全量 pytest 通過",
+        auto_review=True,
+    )
+
+    captured_report = {}
+
+    def _fake_report(**kwargs):
+        captured_report.update(kwargs)
+        return True
+
+    with patch.object(w, "start", return_value="sess-pass"), \
+         patch.object(w, "run_prompt", return_value={"reply": "已完成實作與全量測試", "tool_calls": ["edit", "pytest"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="git diff ok"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "PASS", "feedback": "", "summary": "OK"}), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value={"success": True, "head_commit": "feedface1234"}), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=_fake_report):
+        wm._run_worker_lifecycle(w, "實作自動結案")
+
+    updated_item = backlog_store.get_backlog_item(created["id"])
+    assert updated_item is not None
+    assert updated_item["status"] == "completed"
+    assert w.status == "idle"
+    assert created["id"] in w.summary
+    assert "自動結案" in w.summary
+    assert created["id"] in captured_report["worker_output"]
+    assert any(created["id"] in line and "completed" in line for line in w.event_log)
+    pending = app_main._load_pending_actions()
+    action = next(x for x in pending if x.get("agent") == w.worker_id)
+    assert action["backlog_id"] == created["id"]
+    assert created["id"] in action["summary"]
+
+
+def test_run_worker_lifecycle_auto_closes_backlog_without_worktree(tmp_path, monkeypatch):
+    """驗證非 Worktree 任務正常完工後，若有 backlog_id 亦會自動結案對應 Backlog"""
+    import backlog_store
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    db_path = tmp_path / "backlog.db"
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(backlog_store, "DEFAULT_BACKLOG_DB_PATH", db_path)
+
+    created = backlog_store.add_backlog_item(
+        title="非 Worktree 任務結案",
+        project="personal-assistant",
+        context="調研規格",
+    )
+    backlog_store.update_backlog_item(created["id"], status="ready")
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id="research-pass-01",
+        cwd=str(tmp_path),
+        orig_cwd=str(tmp_path),
+        backlog_id=created["id"],
+        engine="agy",
+        worker_role="research",
+        origin="main_brain",
+        name="調研任務",
+        task_title="非 Worktree 任務結案",
+        task_prompt="完成調研報告",
+        auto_review=False,
+    )
+
+    with patch.object(w, "start", return_value="sess-res"), \
+         patch.object(w, "run_prompt", return_value={"reply": "調研報告已完成", "tool_calls": ["read"]}), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", return_value=True):
+        wm._run_worker_lifecycle(w, "完成調研報告")
+
+    updated_item = backlog_store.get_backlog_item(created["id"])
+    assert updated_item is not None
+    assert updated_item["status"] == "completed"
+    assert created["id"] in w.summary
+    assert any(created["id"] in line for line in w.event_log)
+
+
+@pytest.mark.parametrize("failure_mode", ["qa_max_retries", "merge_conflict", "run_error", "start_error"])
+def test_run_worker_lifecycle_does_not_close_backlog_on_failures(tmp_path, monkeypatch, failure_mode):
+    """失敗保護：驗收打回達上限、Worktree 合併衝突或執行/啟動異常時，絕不誤標 Backlog 為 completed"""
+    import backlog_store
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    db_path = tmp_path / "backlog.db"
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(backlog_store, "DEFAULT_BACKLOG_DB_PATH", db_path)
+
+    created = backlog_store.add_backlog_item(
+        title=f"失敗保護測試-{failure_mode}",
+        project="personal-assistant",
+        context="測試規格",
+    )
+    backlog_store.update_backlog_item(created["id"], status="ready")
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id=f"backlog-fail-{failure_mode}",
+        cwd=str(tmp_path),
+        orig_cwd=str(tmp_path),
+        repo_cwd=str(tmp_path),
+        worktree_branch="feat/backlog-fail",
+        backlog_id=created["id"],
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="失敗保護測試",
+        task_title="失敗保護測試",
+        task_prompt="實作功能",
+        criteria="全量 pytest 通過",
+        max_retries=1,
+        auto_review=True,
+    )
+
+    start_kwargs = {"side_effect": RuntimeError("start boom")} if failure_mode == "start_error" else {"return_value": "sess-fail"}
+    prompt_kwargs = {"side_effect": RuntimeError("run boom")} if failure_mode == "run_error" else {"return_value": {"reply": "嘗試修正完成", "tool_calls": ["edit"]}}
+    review_ret = {"verdict": "REJECT", "feedback": "測試未通過", "summary": "FAIL"} if failure_mode == "qa_max_retries" else {"verdict": "PASS", "feedback": "", "summary": "OK"}
+    merge_ret = {"success": False, "error": "CONFLICT in worker_manager.py"}
+
+    with patch.object(w, "start", **start_kwargs), \
+         patch.object(w, "run_prompt", **prompt_kwargs), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value=review_ret), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value=merge_ret), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", return_value=True), \
+         patch("backlog_store.update_backlog_item", wraps=backlog_store.update_backlog_item) as spy_update:
+        wm._run_worker_lifecycle(w, "實作功能")
+
+    spy_update.assert_not_called()
+    unchanged = backlog_store.get_backlog_item(created["id"])
+    assert unchanged is not None
+    assert unchanged["status"] == "ready"
+    pending = app_main._load_pending_actions()
+    action = next(x for x in pending if x.get("agent") == w.worker_id)
+    assert action["status"] == "needs_attention"

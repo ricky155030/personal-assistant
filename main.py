@@ -248,6 +248,7 @@ class PendingActionCreateRequest(BaseModel):
     origin: str = ""
     engine: str = ""
     worktree_branch: str = ""
+    backlog_id: str = ""
     session_alive: Optional[bool] = None
     idle_expires_at: str = ""
     close_reason: str = ""
@@ -270,6 +271,7 @@ class WorkerSpawnRequest(BaseModel):
     no_review: bool = False
     use_worktree: bool = False
     model: str = ""
+    backlog_id: str = ""
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
@@ -563,6 +565,7 @@ def _upsert_pending_action(
     origin: str = "",
     engine: str = "",
     worktree_branch: str = "",
+    backlog_id: str = "",
     session_alive: Optional[bool] = None,
     idle_expires_at: str = "",
     close_reason: str = "",
@@ -681,6 +684,7 @@ def _upsert_pending_action(
             "origin": (origin or "").strip() or ((existing or {}).get("origin") or ""),
             "engine": (engine or "").strip() or ((existing or {}).get("engine") or ""),
             "worktree_branch": (worktree_branch or "").strip() or ((existing or {}).get("worktree_branch") or ""),
+            "backlog_id": (backlog_id or "").strip() or ((existing or {}).get("backlog_id") or ""),
             "session_alive": bool(session_alive) if session_alive is not None else bool((existing or {}).get("session_alive", False)),
             "idle_expires_at": (idle_expires_at or "").strip() if effective_status in ("idle", "closed") or (idle_expires_at or "").strip() else ((existing or {}).get("idle_expires_at") or ""),
             "close_reason": (close_reason or "").strip() or ((existing or {}).get("close_reason") or ""),
@@ -3341,6 +3345,7 @@ class HerdrSpawnDispatchRequest(BaseModel):
     criteria: str = ""
     max_retries: int = 3
     no_review: bool = False
+    backlog_id: str = ""
 
 
 def _get_herdr_workspace_root() -> Path:
@@ -3412,6 +3417,7 @@ def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify
         auto_review=not req.no_review,
         use_worktree=bool(req.use_worktree),
         model=(req.model or "").strip() or None,
+        backlog_id=(req.backlog_id or "").strip() or None,
     )
     if not sdata.get("success"):
         raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動 Worker 失敗"))
@@ -3424,6 +3430,7 @@ def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify
         "status": "ok",
         "worker_id": sdata.get("worker_id", ""),
         "agent": sdata.get("agent", ""),
+        "backlog_id": sdata.get("backlog_id", ""),
         "pane_id": "",
         "cwd": str(cwd_path.resolve()),
         "actions": remaining,
@@ -3489,6 +3496,7 @@ def spawn_herdr_dispatch_api(req: HerdrSpawnDispatchRequest, _authorized: bool =
         criteria=(req.criteria or "").strip() or None,
         max_retries=max(0, int(req.max_retries)),
         auto_review=not req.no_review,
+        backlog_id=(req.backlog_id or "").strip() or None,
     )
     if not sdata.get("success"):
         raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動新 Worker 失敗"))
@@ -3600,6 +3608,7 @@ def create_pending_action(req: PendingActionCreateRequest, _authorized: bool = D
         origin=req.origin,
         engine=req.engine,
         worktree_branch=req.worktree_branch,
+        backlog_id=req.backlog_id,
         session_alive=req.session_alive,
         idle_expires_at=req.idle_expires_at,
         close_reason=req.close_reason,
