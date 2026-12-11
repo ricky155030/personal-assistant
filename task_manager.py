@@ -41,8 +41,11 @@ from common.venv_guard import ensure_venv
 ensure_venv()
 
 from config import settings
-from common.background_task import format_jsonl_entry, infer_task_category
+from common.background_task import TaskCategory, format_jsonl_entry, infer_task_category
 
+_VALID_TASK_CATEGORIES = tuple(c.value for c in TaskCategory)
+_SPAWN_LINE_RE = re.compile(r"^任務啟動:\s*(.+?)\s*\(ID:\s*([^,]+?),\s*目標:\s*(.+?),\s*TTL:\s*(\d+)m\)\s*$")
+_WRAPPER_END_RE = re.compile(r"任務結束\s*\(Exit=([^,]+),\s*耗時=([^)]+)\)")
 TASKS_JSON_PATH = settings.DATA_DIR / "background_tasks.json"
 TASK_LOGS_DIR = settings.DATA_DIR / "task_logs"
 _TASK_JSON_LOCK = threading.Lock()
@@ -1306,6 +1309,304 @@ class TaskManager:
             }
         except Exception as e:
             return {"exists": False, "error": str(e)}
+
+    @staticmethod
+    def _parse_timestamp(ts_str: str) -> Optional[datetime]:
+        raw = (ts_str or "").strip()
+        if not raw:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.strptime(raw[:19], fmt)
+            except ValueError:
+                continue
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _infer_started_from_task_id(task_id: str) -> str:
+        m = re.match(r"^task_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_\d+)?$", task_id or "")
+        if not m:
+            return ""
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)} {m.group(4)}:{m.group(5)}:{m.group(6)}"
+
+    def _inspect_completed_log(
+        self,
+        log_path: Path,
+        task_meta: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """從單一任務日誌萃取已完成任務中繼資料與執行摘要；若為失敗/中止/未正常完成則回傳 None。"""
+        task_id = log_path.stem
+        meta = task_meta or {}
+        meta_status = str(meta.get("status") or "").strip().upper()
+        if meta_status in {"RUNNING", "FAILED", "TTL_EXPIRED", "HEARTBEAT_TIMEOUT", "RESTARTED", "KILLED"}:
+            return None
+        if meta.get("exit_code") not in (None, 0):
+            return None
+
+        try:
+            st = log_path.stat()
+            file_size = st.st_size
+            with open(log_path, "rb") as fp:
+                if file_size <= 96 * 1024:
+                    raw_text = fp.read().decode("utf-8", errors="replace")
+                    lines = raw_text.splitlines()
+                else:
+                    head_bytes = fp.read(32 * 1024)
+                    fp.seek(max(0, file_size - 64 * 1024))
+                    tail_bytes = fp.read()
+                    nl_idx = tail_bytes.find(b"\n")
+                    if nl_idx != -1:
+                        tail_bytes = tail_bytes[nl_idx + 1:]
+                    head_lines = head_bytes.decode("utf-8", errors="replace").splitlines()
+                    tail_lines = tail_bytes.decode("utf-8", errors="replace").splitlines()
+                    lines = head_lines + tail_lines
+        except Exception:
+            return None
+
+        name = str(meta.get("name") or "").strip()
+        script = str(meta.get("script") or "").strip()
+        ttl_minutes: Optional[int] = None
+        if meta.get("ttl_minutes") is not None:
+            try:
+                ttl_minutes = int(meta["ttl_minutes"])
+            except (TypeError, ValueError):
+                ttl_minutes = None
+
+        started_at = str(meta.get("started_at") or "").strip()
+        finished_at = str(meta.get("finished_at") or "").strip()
+        first_ts = ""
+        last_ts = ""
+        has_clean_exit = meta_status == "COMPLETED"
+        has_failure = False
+        duration_text = ""
+        summary_candidates: List[str] = []
+        tail_plain_lines: List[str] = []
+
+        noise_prefixes = (
+            "任務啟動:",
+            "包裹執行器啟動:",
+            "任務結束 (",
+            "啟動常駐任務：",
+            "啟動任務：",
+            "開始執行核心任務",
+            "觸發生命週期鉤子:",
+            "守護 【",
+            "開始守護 【",
+            "idle-watch start:",
+        )
+
+        for raw_line in lines:
+            s = raw_line.strip()
+            if not s:
+                continue
+            parsed = _parse_log_line(s)
+            ts = parsed.get("ts") or ""
+            level = parsed.get("level") or "INFO"
+            stage = parsed.get("stage") or ""
+            msg = (parsed.get("msg") or "").strip()
+
+            if ts:
+                if not first_ts:
+                    first_ts = ts
+                last_ts = ts
+
+            if msg:
+                tail_plain_lines.append(msg)
+
+            if stage == "spawn" or msg.startswith("任務啟動:"):
+                m_spawn = _SPAWN_LINE_RE.match(msg)
+                if m_spawn:
+                    if not name:
+                        name = m_spawn.group(1).strip()
+                    if not script:
+                        script = m_spawn.group(3).strip()
+                    if ttl_minutes is None:
+                        ttl_minutes = int(m_spawn.group(4))
+                if ts and not started_at:
+                    started_at = ts
+                continue
+
+            if stage == "wrapper_start" or msg.startswith("包裹執行器啟動:"):
+                if not name and ":" in msg:
+                    name = msg.split(":", 1)[1].strip()
+                if ts and not started_at:
+                    started_at = ts
+                continue
+
+            if stage == "wrapper_end" or "任務結束 (" in msg:
+                m_end = _WRAPPER_END_RE.search(msg)
+                if m_end:
+                    exit_raw = m_end.group(1).strip()
+                    duration_text = m_end.group(2).strip()
+                    if exit_raw == "0" and level != "ERROR":
+                        has_clean_exit = True
+                        if ts and not finished_at:
+                            finished_at = ts
+                    else:
+                        has_failure = True
+                elif level == "ERROR":
+                    has_failure = True
+                continue
+
+            if stage in ("killed", "ttl_expired", "wrapper_error") or "任務已被手動終止" in msg or "超過 TTL" in msg:
+                has_failure = True
+                continue
+
+            if stage in ("completed", "shutdown") and level != "ERROR":
+                has_clean_exit = True
+                if ts and not finished_at:
+                    finished_at = ts
+
+            if "守護結束: completed" in msg:
+                has_clean_exit = True
+                if ts and not finished_at:
+                    finished_at = ts
+
+            if level == "HEARTBEAT" or parsed.get("heartbeat"):
+                continue
+            if not msg or any(msg.startswith(p) for p in noise_prefixes):
+                continue
+            if re.match(r"^\[?\d{2}:\d{2}:\d{2}\]?\s*idle-watch:\s*(busy:|idle$)", msg):
+                continue
+            if re.match(r"^第\s*\d+\s*輪巡檢心跳$", msg):
+                continue
+            summary_candidates.append(msg)
+
+        if has_failure:
+            return None
+
+        tail_check_text = "\n".join(tail_plain_lines[-15:])
+        audit = _audit_task_outcome(returncode=0, timed_out=False, tail_text=tail_check_text)
+        if audit["task_status"] != "ok":
+            return None
+
+        if ttl_minutes == 0 and not has_clean_exit:
+            return None
+
+        if not started_at:
+            started_at = first_ts or self._infer_started_from_task_id(task_id)
+        if not finished_at:
+            finished_at = last_ts or datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        if not started_at:
+            started_at = finished_at
+
+        raw_cat = str(meta.get("category") or "").strip().lower()
+        if raw_cat in _VALID_TASK_CATEGORIES:
+            category = raw_cat
+        else:
+            category = infer_task_category(name=name, script=script, ttl_minutes=ttl_minutes).value
+
+        summary = ""
+        for cand in reversed(summary_candidates):
+            clean_cand = re.sub(r"\s+", " ", cand).strip()
+            if clean_cand:
+                summary = clean_cand
+                break
+        if not summary:
+            summary = f"執行完成（耗時 {duration_text}）" if duration_text else "執行完成"
+        if len(summary) > 180:
+            summary = summary[:177] + "..."
+
+        return {
+            "task_id": task_id,
+            "name": name or task_id,
+            "script": script,
+            "status": "COMPLETED",
+            "category": category,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "ttl_minutes": ttl_minutes if ttl_minutes is not None else 0,
+            "exit_code": 0,
+            "summary": summary,
+        }
+
+    def list_completed_tasks(
+        self,
+        days: int = 7,
+        categories: Optional[Union[str, List[str], set, tuple]] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """從 task_logs 索引最近 N 天內正常結束的背景任務，支援四大分類白名單過濾與結束時間倒序排列。"""
+        allowed_cats: Optional[set] = None
+        if categories is not None:
+            if isinstance(categories, str):
+                raw_tokens = [c.strip().lower() for c in categories.split(",") if c.strip()]
+            else:
+                raw_tokens = [str(c).strip().lower() for c in categories if str(c).strip()]
+            allowed_cats = {c for c in raw_tokens if c in _VALID_TASK_CATEGORIES}
+            if not allowed_cats:
+                return []
+
+        if not self.task_logs_dir.exists():
+            return []
+
+        try:
+            tracked_tasks = self._load_tasks()
+        except TaskStoreError:
+            tracked_tasks = []
+
+        meta_by_id: Dict[str, Dict[str, Any]] = {}
+        running_ids: set = set()
+        failed_ids: set = set()
+        for t in tracked_tasks:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("task_id") or "").strip()
+            if not tid:
+                continue
+            meta_by_id[tid] = t
+            st = str(t.get("status") or "").strip().upper()
+            if st == "RUNNING":
+                running_ids.add(tid)
+            elif st in {"FAILED", "TTL_EXPIRED", "HEARTBEAT_TIMEOUT", "RESTARTED", "KILLED"} or t.get("exit_code") not in (None, 0):
+                failed_ids.add(tid)
+
+        for ft in self.list_failed_tasks(limit=200):
+            if isinstance(ft, dict) and ft.get("task_id"):
+                failed_ids.add(str(ft["task_id"]).strip())
+
+        window_days = max(1, int(days or 7))
+        cutoff = datetime.now() - timedelta(days=window_days)
+        mtime_floor = (cutoff - timedelta(days=1)).timestamp()
+
+        completed: List[Dict[str, Any]] = []
+        for log_file in self.task_logs_dir.glob("task_*.log"):
+            tid = log_file.stem
+            if tid in running_ids or tid in failed_ids:
+                continue
+            try:
+                if log_file.stat().st_mtime < mtime_floor:
+                    continue
+            except OSError:
+                continue
+
+            item = self._inspect_completed_log(log_file, task_meta=meta_by_id.get(tid))
+            if not item:
+                continue
+
+            fin_dt = self._parse_timestamp(item.get("finished_at", ""))
+            if fin_dt is None or fin_dt < cutoff:
+                continue
+
+            if allowed_cats is not None and item.get("category") not in allowed_cats:
+                continue
+
+            completed.append(item)
+
+        completed.sort(
+            key=lambda x: (
+                x.get("finished_at", ""),
+                x.get("started_at", ""),
+                x.get("task_id", ""),
+            ),
+            reverse=True,
+        )
+        safe_limit = max(1, min(int(limit or 100), 500))
+        return completed[:safe_limit]
+
     def _clean_old_logs(self, days: int = 30, max_file_bytes: int = 5 * 1024 * 1024):
         """清除超過 N 天的舊任務日誌，並將超過單檔上限的日誌截斷保留最新尾部"""
         try:

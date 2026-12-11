@@ -674,6 +674,7 @@ public final class MacMiniAPIClient {
         public let finished_at: String?
         public let ttl_minutes: Int?
         public let exit_code: Int?
+        public let summary: String?
         public let browser_session: BrowserSessionInfo?
         public var id: String { task_id }
 
@@ -702,8 +703,25 @@ public final class MacMiniAPIClient {
     public struct TrackedTasksResponse: Codable {
         public let running: [TrackedTaskItem]
         public let failed: [TrackedTaskItem]
-    }
+        public let completed: [TrackedTaskItem]
 
+        private enum CodingKeys: String, CodingKey {
+            case running, failed, completed
+        }
+
+        public init(running: [TrackedTaskItem], failed: [TrackedTaskItem], completed: [TrackedTaskItem] = []) {
+            self.running = running
+            self.failed = failed
+            self.completed = completed
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.running = (try? container.decode([TrackedTaskItem].self, forKey: .running)) ?? []
+            self.failed = (try? container.decode([TrackedTaskItem].self, forKey: .failed)) ?? []
+            self.completed = (try? container.decode([TrackedTaskItem].self, forKey: .completed)) ?? []
+        }
+    }
     public struct TaskLogEntry: Codable, Identifiable, Equatable {
         public let ts: String
         public let level: String
@@ -809,9 +827,15 @@ public final class MacMiniAPIClient {
         public let content: String
     }
 
-    public func fetchTrackedTasks() async -> TrackedTasksResponse? {
+    public func fetchTrackedTasks(categories: [String]? = nil, completedDays: Int = 7) async -> TrackedTasksResponse? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(cleanBase)/api/tasks/tracked") else { return nil }
+        var components = URLComponents(string: "\(cleanBase)/api/tasks/tracked")
+        var queryItems: [URLQueryItem] = [URLQueryItem(name: "completed_days", value: String(completedDays))]
+        if let categories = categories {
+            queryItems.append(URLQueryItem(name: "categories", value: categories.joined(separator: ",")))
+        }
+        components?.queryItems = queryItems
+        guard let url = components?.url else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5.0
         request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")

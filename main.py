@@ -484,6 +484,134 @@ def _inject_herdr_action_citations(user_query: str) -> str:
     joined = "\n\n---\n\n".join(blocks)
     return f"{text}\n\n【系統自動補齊派工任務完整脈絡】\n{joined}"
 
+
+def _find_background_task_by_id(task_id: str) -> Optional[dict]:
+    """依 task_id 查詢背景任務中繼資料（依序搜尋 running/tasks、failed_tasks、completed 7 天日誌索引與 raw task_logs）。"""
+    safe_id = os.path.basename((task_id or "").strip().lstrip("#"))
+    if not safe_id or ".." in safe_id:
+        return None
+    try:
+        from task_manager import task_manager
+    except Exception:
+        return None
+
+    try:
+        for t in task_manager.list_tasks(include_finished=True):
+            if str(t.get("task_id") or "").strip() == safe_id:
+                return dict(t)
+    except Exception:
+        pass
+
+    try:
+        for ft in task_manager.list_failed_tasks(limit=200):
+            if str(ft.get("task_id") or "").strip() == safe_id:
+                return dict(ft)
+    except Exception:
+        pass
+
+    try:
+        for ct in task_manager.list_completed_tasks(days=30, limit=500):
+            if str(ct.get("task_id") or "").strip() == safe_id:
+                return dict(ct)
+    except Exception:
+        pass
+
+    log_info = task_manager.get_task_log(safe_id, tail_lines=10)
+    if log_info.get("exists"):
+        return {
+            "task_id": safe_id,
+            "name": safe_id,
+            "status": "LOG_ONLY",
+            "category": "worker",
+        }
+    return None
+
+
+def _format_background_task_context(item: dict) -> str:
+    """將單筆背景任務狀態與日誌尾部關鍵摘要格式化為供主大腦討論的結構化脈絡。"""
+    from task_manager import task_manager
+    task_id = str(item.get("task_id") or "").strip()
+    name = str(item.get("name") or task_id).strip()
+    status = str(item.get("status") or "UNKNOWN").strip()
+    category = str(item.get("category") or "worker").strip()
+    script = str(item.get("script") or "").strip()
+    started_at = str(item.get("started_at") or "").strip()
+    finished_at = str(item.get("finished_at") or "").strip()
+    last_stage = str(item.get("last_stage") or "").strip()
+    summary = str(item.get("summary") or item.get("error_summary") or "").strip()
+
+    lines = [
+        f"- 背景任務 ID：{task_id}",
+        f"- 任務名稱：{name}",
+        f"- 任務分類：{category}",
+        f"- 目前狀態：{status}",
+    ]
+    if script:
+        lines.append(f"- 執行目標：{script}")
+    if started_at:
+        lines.append(f"- 開始時間：{started_at}")
+    if finished_at:
+        lines.append(f"- 結束時間：{finished_at}")
+    if last_stage:
+        lines.append(f"- 最後階段：{last_stage}")
+    if summary:
+        lines.append(f"- 執行摘要：{summary[:800]}")
+
+    log_info = task_manager.get_task_log(task_id, tail_lines=40)
+    if log_info.get("exists"):
+        entries = log_info.get("entries") or []
+        tail_snippets: List[str] = []
+        for ent in entries:
+            if not isinstance(ent, dict):
+                continue
+            if ent.get("heartbeat") or str(ent.get("level") or "").upper() == "HEARTBEAT":
+                continue
+            ts = str(ent.get("ts") or "").strip()
+            lvl = str(ent.get("level") or "INFO").strip()
+            stg = str(ent.get("stage") or "").strip()
+            msg = str(ent.get("msg") or "").strip()
+            if not msg:
+                continue
+            prefix = f"[{ts}] " if ts else ""
+            stage_tag = f"({stg}) " if stg else ""
+            tail_snippets.append(f"{prefix}[{lvl}] {stage_tag}{msg}")
+        if not tail_snippets:
+            raw_content = str(log_info.get("content") or "").strip()
+            if raw_content:
+                tail_snippets = [ln for ln in raw_content.splitlines() if ln.strip()]
+        if tail_snippets:
+            joined_tail = "\n".join(tail_snippets[-15:])
+            lines.append(f"- 日誌尾部關鍵紀錄：\n```\n{joined_tail[-1600:]}\n```")
+    return "\n".join(lines)
+
+
+def _inject_background_task_citations(user_query: str) -> str:
+    """偵測訊息中的 [引用任務 #<task_id>]，自動補齊 background_tasks.json 與日誌尾部摘要脈絡給主大腦。"""
+    text = user_query or ""
+    if "【系統自動補齊背景任務完整脈絡】" in text:
+        return text
+    refs: List[str] = []
+    for m in re.finditer(r"\[引用任務\s*#([A-Za-z0-9_.-]+)\]", text):
+        refs.append(m.group(1))
+    if not refs:
+        return text
+
+    seen_ids: set[str] = set()
+    blocks: List[str] = []
+    for ref in refs:
+        clean_ref = ref.strip()
+        if not clean_ref or clean_ref in seen_ids:
+            continue
+        item = _find_background_task_by_id(clean_ref)
+        if not item:
+            continue
+        seen_ids.add(clean_ref)
+        blocks.append(_format_background_task_context(item))
+
+    if not blocks:
+        return text
+    joined = "\n\n---\n\n".join(blocks)
+    return f"{text}\n\n【系統自動補齊背景任務完整脈絡】\n{joined}"
 def _compute_action_counts(items: List[dict]) -> tuple[int, int]:
     """回傳 (需主人注意的決策/完工待檢閱/待處理數, 執行中工人數)"""
     attention = 0
@@ -1069,16 +1197,15 @@ def chat(
                 finished_at=received_at,
                 latency_seconds=0.0
             )
-        
     user_query = _inject_herdr_action_citations(user_query)
+    user_query = _inject_background_task_citations(user_query)
     client_source = payload.client or "apple-watch"
-    if not str(client_source).lower().startswith(("system", "internal", "scheduler", "cron", "auto-")):
+    if not str(client_source).lower().startswith(("system", "internal", "scheduler", "cron", "auto-")):    
         try:
             from backlog_store import record_user_chat_activity
             record_user_chat_activity()
         except Exception:
             pass
-
     # 1. 第一關：Fast-Path 極速通道（家電開關、環境溫濕度、AI 配額查詢）
     # 若有圖片附件，直接直通常駐多模態大腦；無圖片時才嘗試 Fast-Path
     if not effective_media:
@@ -1491,7 +1618,7 @@ async def voice_chat_stream(
 
     if user_query:
         user_query = _inject_herdr_action_citations(user_query)
-    existing_reports = {f.name: f.stat().st_mtime for f in settings.REPORTS_DIR.glob("*.html")}
+        user_query = _inject_background_task_citations(user_query)
 
     def stream_worker():
         actions = [f"client: {client_source}"]
@@ -1900,8 +2027,11 @@ def _clean_history_query(raw_query: str) -> str:
             else:
                 q = user_part
 
-    return q
+    for marker in ("\n\n【系統自動補齊派工任務完整脈絡】", "\n\n【系統自動補齊背景任務完整脈絡】"):
+        if marker in q:
+            q = q.split(marker, 1)[0].strip()
 
+    return q
 
 def _infer_history_source(raw_query: str, actions: Optional[List[str]] = None) -> str:
     if raw_query.startswith("[系統排程] ") or any(
@@ -2898,11 +3028,23 @@ async def receive_ios_share(
     }
 
 @app.get("/api/tasks/tracked")
-def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
-    """回傳進行中與最近失敗/異常背景任務清單（過濾掉成功的已完成任務，含任務分類與進度）"""
+def get_tracked_tasks(
+    categories: Optional[str] = None,
+    category: Optional[str] = None,
+    completed_days: int = 7,
+    completed_limit: int = 100,
+    _authorized: bool = Depends(verify_token),
+):
+    """回傳進行中、近期失敗/異常及最近 7 天已完成背景任務清單（支援四大分類白名單篩選）"""
     from task_manager import task_manager
     running = task_manager.list_tasks(include_finished=False)
     failed = task_manager.list_failed_tasks(limit=30)
+    raw_cats = categories if categories is not None else category
+    completed = task_manager.list_completed_tasks(
+        days=completed_days,
+        categories=raw_cats,
+        limit=completed_limit,
+    )
     active_browser_sessions = _list_browser_sessions(include_thumbnails=False)
     return {
         "running": [
@@ -2925,8 +3067,8 @@ def get_tracked_tasks(_authorized: bool = Depends(verify_token)):
             for t in running
         ],
         "failed": failed,
+        "completed": completed,
     }
-
 
 @app.delete("/api/tasks/failed")
 def clear_failed_tasks_endpoint(_authorized: bool = Depends(verify_token)):

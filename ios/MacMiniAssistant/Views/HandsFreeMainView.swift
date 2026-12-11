@@ -193,6 +193,7 @@ struct HandsFreeMainView: View {
     @State private var quotedMessage: ChatMessage? = nil
     @State private var discussingBacklogItem: BacklogItem? = nil
     @State private var discussingActionItem: PendingActionItem? = nil
+    @State private var discussingTaskItem: MacMiniAPIClient.TrackedTaskItem? = nil
     @State private var readingBacklogSpecItem: BacklogItem? = nil
     @State private var herdrProjects: [HerdrProjectInfo] = []
     @State private var showMentionPicker: Bool = false
@@ -354,9 +355,22 @@ struct HandsFreeMainView: View {
             BacklogSpecReaderSheet(item: specItem)
         }
         .sheet(isPresented: $showBackgroundTasksSheet) {
-            BackgroundTasksSheetView(coordinator: coordinator)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+            BackgroundTasksSheetView(
+                coordinator: coordinator,
+                onDiscussTask: { taskItem in
+                    haptic.impactOccurred()
+                    quotedMessage = nil
+                    discussingBacklogItem = nil
+                    discussingActionItem = nil
+                    discussingTaskItem = taskItem
+                    showBackgroundTasksSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        isInputFocused = true
+                    }
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showBrowserOverviewSheet) {
             BrowserSessionsOverviewSheet(coordinator: coordinator) { selected in
@@ -2445,7 +2459,77 @@ struct HandsFreeMainView: View {
                         )
                 )
             }
+            if let taskItem = discussingTaskItem {
+                let catTitle: String = {
+                    switch taskItem.normalizedCategory {
+                    case "daemon": return "常駐守護"
+                    case "monitor": return "定期輪詢"
+                    case "ci": return "建置與 CI 追蹤"
+                    default: return "一次性派工"
+                    }
+                }()
+                HStack(spacing: 8) {
+                    Rectangle()
+                        .fill(Color.cyan)
+                        .frame(width: 3)
+                        .cornerRadius(2)
 
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("#\(taskItem.task_id)")
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.cyan.opacity(0.18))
+                                .clipShape(Capsule())
+
+                            Text(taskItem.status)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(taskItem.status == "RUNNING" ? .green : (taskItem.status == "COMPLETED" ? .mint : .red))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background((taskItem.status == "RUNNING" ? Color.green : (taskItem.status == "COMPLETED" ? Color.mint : Color.red)).opacity(0.16))
+                                .clipShape(Capsule())
+
+                            Text(catTitle)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.8))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.white.opacity(0.1))
+                                .clipShape(Capsule())
+                        }
+
+                        Text(taskItem.name)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    Button(action: {
+                        haptic.impactOccurred()
+                        discussingTaskItem = nil
+                    }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundColor(Color(white: 0.55))
+                    }
+                    .accessibilityLabel("取消引用背景任務")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.cyan.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.cyan.opacity(0.32), lineWidth: 1)
+                        )
+                )
+            }
             if coordinator.isFetchingLocation || coordinator.pendingLocationLabel != nil || !coordinator.pendingFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -2715,7 +2799,8 @@ struct HandsFreeMainView: View {
                         || coordinator.pendingImageData != nil
                         || !coordinator.pendingFiles.isEmpty
                         || discussingBacklogItem != nil
-                        || discussingActionItem != nil {
+                        || discussingActionItem != nil
+                        || discussingTaskItem != nil {
                         // 有文字或已附加照片時：顯示藍色 ↑ 送出按鈕（若輸入框含 @已知專案，自動夾帶專案路徑與派工討論標記送交主大腦）
                         Button(action: {
                             haptic.impactOccurred()
@@ -2770,6 +2855,12 @@ struct HandsFreeMainView: View {
                                 let header = "[引用派工 #\(shortTag)]（ID: \(actionItem.id)｜狀態: \(actionItem.displayStatusLabel)\(agentTag)｜標題：\(actionItem.displayTaskTitle)）"
                                 coordinator.textInput = userText.isEmpty ? header : "\(header)\n\(userText)"
                                 discussingActionItem = nil
+                            }
+                            if let taskItem = discussingTaskItem {
+                                let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let header = "[引用任務 #\(taskItem.task_id)]（名稱：\(taskItem.name)｜分類：\(taskItem.normalizedCategory)｜狀態：\(taskItem.status)）"
+                                coordinator.textInput = userText.isEmpty ? header : "\(header)\n\(userText)"
+                                discussingTaskItem = nil
                             }
                             let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
                             let mentionedProjects = matchedHerdrProjects(in: userText)
@@ -5086,6 +5177,7 @@ private struct TaskLogTimelineCardView: View {
 struct TaskLogViewerSheet: View {
     let task: MacMiniAPIClient.TrackedTaskItem
     @ObservedObject var coordinator: VoiceSessionCoordinator
+    var onDiscussTask: ((MacMiniAPIClient.TrackedTaskItem) -> Void)? = nil
     let onAttachAndClose: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -5191,12 +5283,13 @@ struct TaskLogViewerSheet: View {
                                 .foregroundColor(.white)
                                 .lineLimit(2)
                             Spacer()
+                            let statusColor: Color = task.status == "RUNNING" ? .green : (task.status == "COMPLETED" ? .mint : .red)
                             Text(task.status)
                                 .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundColor(task.status == "RUNNING" ? .green : .red)
+                                .foregroundColor(statusColor)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background((task.status == "RUNNING" ? Color.green : Color.red).opacity(0.16))
+                                .background(statusColor.opacity(0.16))
                                 .cornerRadius(6)
                         }
                         Text("ID: \(task.task_id)  ·  開始: \(task.started_at ?? "-")")
@@ -5320,7 +5413,7 @@ struct TaskLogViewerSheet: View {
                     // 底部 CTA：一鍵帶入對話給 AI 分析
                     Button(action: {
                         let tailSnippet = displayedLines.suffix(80).joined(separator: "\n")
-                        coordinator.textInput = "請幫我分析背景任務「\(task.name)」（\(task.task_id)，狀態：\(task.status)）的日誌並找出問題：\n\n\(tailSnippet)"
+                        coordinator.textInput = "[引用任務 #\(task.task_id)] 請幫我分析背景任務「\(task.name)」（狀態：\(task.status)）的日誌並找出問題：\n\n\(tailSnippet)"
                         onAttachAndClose()
                     }) {
                         Label("帶入對話請 AI 分析", systemImage: "sparkles")
@@ -5338,6 +5431,24 @@ struct TaskLogViewerSheet: View {
             .navigationTitle("任務日誌")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        if let onDiscussTask {
+                            onDiscussTask(task)
+                        } else {
+                            let userText = coordinator.textInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let tag = "[引用任務 #\(task.task_id)]"
+                            if !userText.contains(tag) {
+                                coordinator.textInput = userText.isEmpty ? tag : "\(tag) \(userText)"
+                            }
+                            onAttachAndClose()
+                        }
+                    } label: {
+                        Label("帶入對話", systemImage: "bubble.left.and.text.bubble.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.cyan)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("關閉") { dismiss() }
                 }

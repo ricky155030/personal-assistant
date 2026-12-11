@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// 背景任務追蹤專屬面板：依任務分類（常駐守護 / 定期輪詢 / 一次性派工 / 建置 CI）分組呈現進行中與近期異常任務，支援進度階段檢視、JSONL 結構化日誌與手動終止。
+/// 背景任務追蹤專屬面板：依任務分類（常駐守護 / 定期輪詢 / 一次性派工 / 建置 CI）分組呈現進行中、近期異常與最近 7 天已完成任務，支援分類白名單篩選、日誌檢視與一鍵帶入對話討論。
 struct BackgroundTasksSheetView: View {
     @ObservedObject var coordinator: VoiceSessionCoordinator
+    var onDiscussTask: ((MacMiniAPIClient.TrackedTaskItem) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("completedTasksCategoryWhitelist") private var completedTasksCategoryWhitelistRaw: String = "worker"
     @State private var trackedTasks: MacMiniAPIClient.TrackedTasksResponse? = nil
     @State private var selectedTaskForLog: MacMiniAPIClient.TrackedTaskItem? = nil
     @State private var selectedBrowserSession: BrowserSessionInfo? = nil
@@ -12,6 +14,8 @@ struct BackgroundTasksSheetView: View {
     @State private var deletingFailedTaskIds: Set<String> = []
     @State private var isConfirmingClearFailed: Bool = false
     @State private var isClearingFailed: Bool = false
+    @State private var isCompletedSectionExpanded: Bool = true
+    @State private var completedDisplayLimit: Int = 15
     @State private var isLoading: Bool = true
     private var snap: QuotaSnapshot {
         coordinator.quotaSnapshot ?? QuotaSnapshot()
@@ -30,23 +34,45 @@ struct BackgroundTasksSheetView: View {
         CategoryGroupMeta(key: "worker", title: "一次性派工", icon: "cpu", tint: .indigo),
         CategoryGroupMeta(key: "ci", title: "建置與 CI 追蹤", icon: "hammer.fill", tint: .orange),
     ]
+    private var selectedCompletedCategories: Set<String> {
+        let valid = Set(categoryGroups.map(\.key))
+        let parsed = completedTasksCategoryWhitelistRaw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { valid.contains($0) }
+        return Set(parsed)
+    }
+
+    private func toggleCompletedCategory(_ key: String) {
+        var current = selectedCompletedCategories
+        if current.contains(key) {
+            current.remove(key)
+        } else {
+            current.insert(key)
+        }
+        let ordered = categoryGroups.map(\.key).filter { current.contains($0) }
+        completedTasksCategoryWhitelistRaw = ordered.joined(separator: ",")
+        completedDisplayLimit = 15
+        Task { await reload() }
+    }
+
+    private func categoryMeta(for key: String) -> CategoryGroupMeta {
+        categoryGroups.first(where: { $0.key == key }) ?? categoryGroups[2]
+    }
 
     var body: some View {
         let runningItems = trackedTasks?.running ?? []
         let failedItems = trackedTasks?.failed ?? []
+        let rawCompletedItems = trackedTasks?.completed ?? []
+        let allowedCats = selectedCompletedCategories
+        let completedItems = rawCompletedItems.filter { allowedCats.contains($0.normalizedCategory) }
         let activeCount = max(snap.activeTaskCount, runningItems.count)
 
         NavigationStack {
             Group {
-                if isLoading && runningItems.isEmpty && failedItems.isEmpty && snap.activeTaskNames.isEmpty {
+                if isLoading && trackedTasks == nil && snap.activeTaskNames.isEmpty {
                     ProgressView("載入背景任務中...")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if runningItems.isEmpty && failedItems.isEmpty && snap.activeTaskNames.isEmpty {
-                    ContentUnavailableView(
-                        "目前無背景任務",
-                        systemImage: "gearshape.2",
-                        description: Text("目前沒有執行中或近期失敗的背景任務。")
-                    )
                 } else {
                     List {
                         if !runningItems.isEmpty {
@@ -107,6 +133,85 @@ struct BackgroundTasksSheetView: View {
                                     .textCase(nil)
                                 }
                             }
+                        }
+
+                        Section {
+                            if isCompletedSectionExpanded {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(categoryGroups, id: \.key) { group in
+                                            let isSelected = allowedCats.contains(group.key)
+                                            Button {
+                                                toggleCompletedCategory(group.key)
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                        .font(.system(size: 11, weight: .semibold))
+                                                    Text(group.title)
+                                                        .font(.system(size: 12, weight: .semibold))
+                                                }
+                                                .foregroundColor(isSelected ? .white : .secondary)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(isSelected ? group.tint.opacity(0.28) : Color.white.opacity(0.06))
+                                                .overlay(
+                                                    Capsule()
+                                                        .stroke(isSelected ? group.tint.opacity(0.75) : Color.white.opacity(0.14), lineWidth: 0.9)
+                                                )
+                                                .clipShape(Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+                                if completedItems.isEmpty {
+                                    Text(allowedCats.isEmpty ? "請至少勾選一個任務分類以檢視已完成紀錄" : "最近 7 天內無符合勾選分類的已完成任務")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.secondary)
+                                        .padding(.vertical, 6)
+                                } else {
+                                    ForEach(completedItems.prefix(completedDisplayLimit)) { item in
+                                        let meta = categoryMeta(for: item.normalizedCategory)
+                                        trackedTaskRow(item: item, isError: false, isCompleted: true, accentColor: meta.tint)
+                                    }
+                                    if completedItems.count > completedDisplayLimit {
+                                        Button {
+                                            completedDisplayLimit += 15
+                                        } label: {
+                                            HStack {
+                                                Spacer()
+                                                Text("載入更多（剩餘 \(completedItems.count - completedDisplayLimit) 筆）")
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundColor(.cyan)
+                                                Spacer()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } header: {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isCompletedSectionExpanded.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isCompletedSectionExpanded ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(.secondary)
+                                    Text("近期已完成（7 天內）")
+                                    if !completedItems.isEmpty {
+                                        Text("(\(completedItems.count))")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .listStyle(.insetGrouped)
@@ -172,10 +277,19 @@ struct BackgroundTasksSheetView: View {
                 Text("清空後將移除面板上的近期失敗與異常紀錄，且不會在下次輪詢時重複出現。")
             }
             .sheet(item: $selectedTaskForLog) { task in
-                TaskLogViewerSheet(task: task, coordinator: coordinator) {
-                    selectedTaskForLog = nil
-                    dismiss()
-                }
+                TaskLogViewerSheet(
+                    task: task,
+                    coordinator: coordinator,
+                    onDiscussTask: { target in
+                        selectedTaskForLog = nil
+                        onDiscussTask?(target)
+                        dismiss()
+                    },
+                    onAttachAndClose: {
+                        selectedTaskForLog = nil
+                        dismiss()
+                    }
+                )
             }
             .sheet(item: $selectedBrowserSession) { session in
                 BrowserRelayTakeoverSheetView(initialSession: session, coordinator: coordinator)
@@ -188,7 +302,8 @@ struct BackgroundTasksSheetView: View {
 
     private func reload() async {
         isLoading = true
-        async let tasksReq = coordinator.apiClient.fetchTrackedTasks()
+        let cats = Array(selectedCompletedCategories)
+        async let tasksReq = coordinator.apiClient.fetchTrackedTasks(categories: cats, completedDays: 7)
         coordinator.refreshQuotaStatus(force: true)
         trackedTasks = await tasksReq
         isLoading = false
@@ -209,7 +324,11 @@ struct BackgroundTasksSheetView: View {
         deletingFailedTaskIds.insert(item.task_id)
         if let current = trackedTasks {
             let remaining = current.failed.filter { $0.task_id != item.task_id }
-            trackedTasks = MacMiniAPIClient.TrackedTasksResponse(running: current.running, failed: remaining)
+            trackedTasks = MacMiniAPIClient.TrackedTasksResponse(
+                running: current.running,
+                failed: remaining,
+                completed: current.completed
+            )
         }
         let ok = await coordinator.apiClient.deleteFailedTask(taskId: item.task_id)
         deletingFailedTaskIds.remove(item.task_id)
@@ -222,7 +341,11 @@ struct BackgroundTasksSheetView: View {
         let previous = trackedTasks
         isClearingFailed = true
         if let current = trackedTasks {
-            trackedTasks = MacMiniAPIClient.TrackedTasksResponse(running: current.running, failed: [])
+            trackedTasks = MacMiniAPIClient.TrackedTasksResponse(
+                running: current.running,
+                failed: [],
+                completed: current.completed
+            )
         }
         let ok = await coordinator.apiClient.clearFailedTasks()
         isClearingFailed = false
@@ -231,22 +354,36 @@ struct BackgroundTasksSheetView: View {
         }
     }
 
-    private func trackedTaskRow(item: MacMiniAPIClient.TrackedTaskItem, isError: Bool, accentColor: Color) -> some View {
+    private func trackedTaskRow(
+        item: MacMiniAPIClient.TrackedTaskItem,
+        isError: Bool,
+        isCompleted: Bool = false,
+        accentColor: Color
+    ) -> some View {
         HStack(spacing: 10) {
             Button {
                 selectedTaskForLog = item
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "circle.fill")
-                        .font(.system(size: isError ? 12 : 8))
-                        .foregroundColor(isError ? .red : accentColor)
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : (isCompleted ? "checkmark.circle.fill" : "circle.fill"))
+                        .font(.system(size: (isError || isCompleted) ? 13 : 8))
+                        .foregroundColor(isError ? .red : (isCompleted ? .green : accentColor))
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             Text(item.name)
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundColor(.primary)
                                 .lineLimit(2)
-                            if let stage = item.last_stage, !stage.isEmpty {
+                            if isCompleted {
+                                let meta = categoryMeta(for: item.normalizedCategory)
+                                Text(meta.title)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(meta.tint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(meta.tint.opacity(0.15))
+                                    .cornerRadius(5)
+                            } else if let stage = item.last_stage, !stage.isEmpty {
                                 Text(stage)
                                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .foregroundColor(accentColor)
@@ -256,7 +393,12 @@ struct BackgroundTasksSheetView: View {
                                     .cornerRadius(5)
                             }
                         }
-                        if let pct = item.progress, pct >= 0 {
+                        if isCompleted, let summary = item.summary, !summary.isEmpty {
+                            Text(summary)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
+                        } else if let pct = item.progress, pct >= 0 {
                             HStack(spacing: 6) {
                                 ProgressView(value: min(100.0, max(0.0, pct)), total: 100.0)
                                     .tint(accentColor)
@@ -265,7 +407,13 @@ struct BackgroundTasksSheetView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
-                        let subTime = (item.last_heartbeat_at?.isEmpty == false ? "心跳 \(item.last_heartbeat_at!)" : nil) ?? item.started_at ?? item.task_id
+                        let subTime: String = {
+                            if isCompleted {
+                                let fin = (item.finished_at?.isEmpty == false ? item.finished_at! : nil) ?? item.started_at ?? item.task_id
+                                return "完成於 \(fin)"
+                            }
+                            return (item.last_heartbeat_at?.isEmpty == false ? "心跳 \(item.last_heartbeat_at!)" : nil) ?? item.started_at ?? item.task_id
+                        }()
                         Text("\(item.status) · \(subTime)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
@@ -280,7 +428,7 @@ struct BackgroundTasksSheetView: View {
             }
             .buttonStyle(.plain)
 
-            if !isError && item.status == "RUNNING", let bSession = item.browser_session {
+            if !isError && !isCompleted && item.status == "RUNNING", let bSession = item.browser_session {
                 Button {
                     selectedBrowserSession = bSession
                 } label: {
@@ -300,7 +448,7 @@ struct BackgroundTasksSheetView: View {
                 .buttonStyle(.plain)
             }
 
-            if !isError && item.status == "RUNNING" {
+            if !isError && !isCompleted && item.status == "RUNNING" {
                 Button {
                     taskPendingKill = item
                 } label: {
@@ -318,7 +466,7 @@ struct BackgroundTasksSheetView: View {
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if !isError && item.status == "RUNNING" {
+            if !isError && !isCompleted && item.status == "RUNNING" {
                 Button(role: .destructive) {
                     taskPendingKill = item
                 } label: {
@@ -332,6 +480,13 @@ struct BackgroundTasksSheetView: View {
                 }
                 .disabled(deletingFailedTaskIds.contains(item.task_id))
             }
+            Button {
+                onDiscussTask?(item)
+                dismiss()
+            } label: {
+                Label("帶入討論", systemImage: "bubble.left.and.text.bubble.right")
+            }
+            .tint(.cyan)
         }
     }
 }
