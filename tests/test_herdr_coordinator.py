@@ -1990,6 +1990,7 @@ def test_resolve_pending_action_followup_preserves_cumulative_elapsed_seconds(tm
 
     with patch.object(app_main, "_pending_actions_file", return_value=pending_file), \
          patch.object(app_main, "_herdr_history_file", return_value=history_file), \
+         patch("worker_manager.worker_manager.relay_to_worker", return_value={"success": True, "worker_id": "omp", "session_id": "sess-test"}) as mock_relay, \
          patch.object(app_main, "verify_token", return_value=True):
         app_main.app.dependency_overrides[app_main.verify_token] = lambda: True
         try:
@@ -2002,14 +2003,14 @@ def test_resolve_pending_action_followup_preserves_cumulative_elapsed_seconds(tm
                 elapsed_seconds=150,
                 pane_id="w1:p1",
             )
-            fake_proc = MagicMock(returncode=0, stdout='{"agent":"omp","pane_id":"w1:p1"}\n', stderr="")
-            with patch("subprocess.run", return_value=fake_proc):
+            with patch("subprocess.run", side_effect=AssertionError("must not invoke external subprocess in unit test")):
                 client = TestClient(app_main.app)
                 resp = client.post(
                     f"/api/actions/pending/{card['id']}/resolve",
                     json={"answer": "繼續補上單元測試"},
                 )
             assert resp.status_code == 200
+            assert mock_relay.called
             body = resp.json()
             updated = body["actions"][0]
             assert updated["round_no"] == 2

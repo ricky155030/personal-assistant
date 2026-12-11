@@ -260,7 +260,7 @@ class WorkerSpawnRequest(BaseModel):
     project: str = ""
     prompt: str
     worker_role: str = "general"  # research | coding | backlog | general
-    origin: str = "ios"           # main_brain | backlog | ios | cli
+    origin: str = "api"           # main_brain | backlog | ios | cli | api
     engine: Optional[str] = None  # auto | agy | omp
     label: str = ""
     name: str = ""
@@ -3402,7 +3402,7 @@ def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify
         cwd=str(cwd_path.resolve()),
         prompt=prompt_clean,
         worker_role=(req.worker_role or "general").strip().lower(),
-        origin=(req.origin or "ios").strip().lower(),
+        origin=(req.origin or "api").strip().lower(),
         engine=req.engine,
         label=(req.label or "").strip() or None,
         name=(req.name or "").strip() or None,

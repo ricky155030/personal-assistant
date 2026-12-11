@@ -152,6 +152,17 @@ def test_workers_api_endpoints_spawn_log_and_close(tmp_path, monkeypatch):
         assert close_data["close_reason"] == "manual_close"
         assert any(h.get("agent") == wid and h.get("close_reason") == "manual_close" for h in close_data["history"])
 
+        # Default origin should be 'api' (not 'ios') when omitted
+        resp_default_origin = client.post("/api/workers/spawn", json={
+            "cwd": str(tmp_path),
+            "prompt": "檢查預設來源標記",
+        })
+        assert resp_default_origin.status_code == 200
+        wid2 = resp_default_origin.json()["worker_id"]
+        w_list2 = client.get("/api/workers").json()["workers"]
+        found2 = next(x for x in w_list2 if x["id"] == wid2)
+        assert found2["origin"] == "api"
+        client.post(f"/api/workers/{wid2}/close")
 
 def test_run_worker_lifecycle_qa_merge_and_report_params(tmp_path, monkeypatch):
     """驗證 _run_worker_lifecycle 正確傳遞 git_evidence 與 trigger_brain_completion_report 參數"""

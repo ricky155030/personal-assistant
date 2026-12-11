@@ -922,7 +922,7 @@ class WorkerManager:
                 cwd=str(fallback_meta.get("cwd") or settings.BASE_DIR),
                 engine=str(fallback_meta.get("engine") or "agy"),
                 worker_role=str(fallback_meta.get("worker_role") or "general"),
-                origin=str(fallback_meta.get("origin") or "ios"),
+                origin=str(fallback_meta.get("origin") or "api"),
                 name=str(fallback_meta.get("title") or worker_id),
                 task_title=str(fallback_meta.get("task_title") or ""),
                 task_summary=str(fallback_meta.get("task_summary") or ""),
