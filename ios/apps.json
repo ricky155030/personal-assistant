@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.16.2",
+          "buildVersion": "328",
+          "date": "2026-12-11T01:01:38Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.2/MacMiniAssistant.ipa",
+          "size": 4559755,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.16.1",
           "buildVersion": "327",
           "date": "2026-12-10T23:46:40Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.31/MacMiniAssistant.ipa",
           "size": 6517997,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.30",
-          "buildVersion": "305",
-          "date": "2026-12-09T05:45:28Z",
-          "localizedDescription": "優化 iOS 回報卡片標頭布局：移除喇叭圖示並將標題獨立全寬顯示",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.30/MacMiniAssistant.ipa",
-          "size": 6490051,
           "minOSVersion": "17.0"
         }
       ]
