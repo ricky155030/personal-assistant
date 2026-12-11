@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.18.1",
+          "buildVersion": "334",
+          "date": "2026-12-11T22:18:40Z",
+          "localizedDescription": "優化無頭 Worker 督工卡片排版與工具呼叫單行原地合併顯示",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.18.1/MacMiniAssistant.ipa",
+          "size": 4620204,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.18.0",
           "buildVersion": "333",
           "date": "2026-12-11T09:29:05Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "Workers 抽屜與無頭長駐 Worker",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.2/MacMiniAssistant.ipa",
           "size": 4485458,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.14.1",
-          "buildVersion": "321",
-          "date": "2026-12-10T12:57:15Z",
-          "localizedDescription": "改用 Release 模式編譯並移除 debug.dylib，修復 SideStore 更新啟動閃退",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.1/MacMiniAssistant.ipa",
-          "size": 4477848,
           "minOSVersion": "17.0"
         }
       ]
