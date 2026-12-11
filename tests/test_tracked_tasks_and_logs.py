@@ -544,10 +544,17 @@ def test_background_task_citation_injection_and_chat_endpoint(tmp_path: Path):
         captured_queries.append(query)
         return "已檢查該背景任務日誌", []
 
+    def fake_stream(query, client=None, media=None, level=None):
+        captured_queries.append(query)
+        yield "text", "已檢查該背景任務日誌"
+        return {"response": "已檢查該背景任務日誌", "clean_reply": "已檢查該背景任務日誌"}
+
     client = TestClient(main.app)
     with patch("task_manager.task_manager", tm), patch.object(
         main.settings, "API_KEY", "test-secret-key"
     ), patch.object(main.personal_agent, "process", side_effect=fake_process), patch.object(
+        main.personal_agent, "stream", side_effect=fake_stream
+    ), patch.object(
         main, "send_formatted_telegram_reply"
     ):
         raw_prompt = "[引用任務 #task_20261211_140000] 幫我確認略過的那筆原因"
@@ -572,3 +579,28 @@ def test_background_task_citation_injection_and_chat_endpoint(tmp_path: Path):
         assert len(captured_queries) == 1
         assert "【系統自動補齊背景任務完整脈絡】" in captured_queries[0]
         assert "共寫入 4 筆待辦事項" in captured_queries[0]
+
+        # 驗證 POST /api/voice-chat/stream 正常串流輸出且不會因 existing_reports 遺失拋出 NameError
+        stream_events: list[dict] = []
+        with client.stream(
+            "POST",
+            "/api/voice-chat/stream",
+            json={
+                "query": raw_prompt,
+                "client": "ios-voice",
+                "enable_tts": False,
+            },
+            headers={"X-Agent-Key": "test-secret-key"},
+        ) as stream_res:
+            assert stream_res.status_code == 200
+            for line in stream_res.iter_lines():
+                if line.startswith("data: "):
+                    stream_events.append(json.loads(line[6:]))
+
+        error_events = [ev for ev in stream_events if ev.get("type") == "error"]
+        assert error_events == []
+        done_events = [ev for ev in stream_events if ev.get("type") == "done"]
+        assert len(done_events) == 1
+        assert "已檢查該背景任務日誌" in done_events[0]["full_reply"]
+        assert len(captured_queries) == 2
+        assert "【系統自動補齊背景任務完整脈絡】" in captured_queries[1]

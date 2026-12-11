@@ -1619,6 +1619,7 @@ async def voice_chat_stream(
     if user_query:
         user_query = _inject_herdr_action_citations(user_query)
         user_query = _inject_background_task_citations(user_query)
+    existing_reports = {f.name: f.stat().st_mtime for f in settings.REPORTS_DIR.glob("*.html")}
 
     def stream_worker():
         actions = [f"client: {client_source}"]
