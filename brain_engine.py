@@ -523,8 +523,13 @@ class BrainRouter:
             except Exception:
                 pass
 
-            raw_reply = (turn_result.get("clean_reply") or "".join(collected_text)).strip()
+            if "clean_reply" in turn_result and turn_result["clean_reply"] is not None:
+                raw_reply = str(turn_result["clean_reply"]).strip()
+            else:
+                raw_reply = "".join(collected_text).strip()
             meta = dict(turn_result.get("metadata") or {})
+            if turn_result.get("thought") and not meta.get("thought"):
+                meta["thought"] = str(turn_result["thought"]).strip()
             clean_reply, widget_html, image_urls = extract_rich_blocks(raw_reply)
             clean_reply = clean_reply.strip()
             if widget_html and not meta.get("widget_html"):
@@ -534,8 +539,6 @@ class BrainRouter:
             turn_result["clean_reply"] = clean_reply
             if meta:
                 turn_result["metadata"] = meta
-
-            if clean_reply and "quick_replies" not in turn_result:
                 try:
                     from agy_singleton import extract_quick_replies
                     qr = extract_quick_replies(clean_reply, raw_clean_query)

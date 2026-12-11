@@ -1624,6 +1624,7 @@ async def voice_chat_stream(
     def stream_worker():
         actions = [f"client: {client_source}"]
         full_reply_parts = []
+        stage_buffer: List[str] = []
         turn_result = {}
         has_browser_relay_web_action = False
         extractor = TTSSentenceExtractor()
@@ -1635,6 +1636,21 @@ async def voice_chat_stream(
             level=level,
             client=client_source,
         )
+
+        def _flush_stage_to_thought(force_newline: bool = True) -> str:
+            if not stage_buffer:
+                return ""
+            narration = "".join(stage_buffer)
+            stage_buffer.clear()
+            if not narration.strip():
+                return ""
+            thought_chunk = narration if (not force_newline or narration.endswith("\n")) else f"{narration}\n"
+            _TURN_QUEUE.update_active(active_turn_id, thought_delta=thought_chunk)
+            loop.call_soon_threadsafe(
+                event_queue.put_nowait,
+                {"type": "thought_delta", "delta": thought_chunk},
+            )
+            return narration.strip()
 
         try:
             if not is_active_now:
@@ -1672,7 +1688,10 @@ async def voice_chat_stream(
                     brain_router.cancel_active_turns(level=level)
                     break
 
-                if ev_type in ("heartbeat", "tool_done"):
+                if ev_type == "heartbeat":
+                    _TURN_QUEUE.update_active(active_turn_id)
+                elif ev_type == "tool_done":
+                    _flush_stage_to_thought()
                     _TURN_QUEUE.update_active(active_turn_id)
                 elif ev_type == "thought":
                     _TURN_QUEUE.update_active(active_turn_id, thought_delta=ev_data)
@@ -1680,7 +1699,8 @@ async def voice_chat_stream(
                         event_queue.put_nowait,
                         {"type": "thought_delta", "delta": ev_data}
                     )
-                elif ev_type == "status":
+                elif ev_type in ("status", "tool_call"):
+                    narration_summary = _flush_stage_to_thought()
                     status_text = ev_data
                     _TURN_QUEUE.update_active(active_turn_id, tool_status=status_text)
                     clean_status = sanitize_for_tts(status_text)
@@ -1694,41 +1714,50 @@ async def voice_chat_stream(
                                 {"type": "browser_status", "browser": b_card}
                             )
                     actions.append(f"tool: {status_text[:30]}")
+                    status_payload = {"type": "status", "text": status_text, "tts": clean_status}
+                    if narration_summary:
+                        status_payload["summary"] = narration_summary[:80]
                     loop.call_soon_threadsafe(
                         event_queue.put_nowait,
-                        {"type": "status", "text": status_text, "tts": clean_status}
+                        status_payload
                     )
                 elif ev_type == "text":
-                    delta = ev_data
-                    full_reply_parts.append(delta)
-                    visible_delta = widget_filter.feed(delta)
-                    if visible_delta:
-                        _TURN_QUEUE.update_active(active_turn_id, text_delta=visible_delta)
-                        loop.call_soon_threadsafe(
-                            event_queue.put_nowait,
-                            {"type": "text_delta", "delta": visible_delta}
-                        )
-                        sentences = extractor.feed(visible_delta)
-                        if not client_disconnected.is_set():
-                            for sent in sentences:
-                                seq = sentence_seq
-                                sentence_seq += 1
-                                loop.call_soon_threadsafe(
-                                    event_queue.put_nowait,
-                                    {"type": "tts_sentence", "sentence": sent, "seq": seq}
-                                )
-                                if enable_tts:
-                                    loop.call_soon_threadsafe(
-                                        tts_queue.put_nowait,
-                                        (seq, sent)
-                                    )
+                    if ev_data:
+                        stage_buffer.append(ev_data)
 
             was_cancelled = cancel_event.is_set() or bool(turn_result.get("cancelled"))
             if was_cancelled:
+                stage_buffer.clear()
                 if enable_tts:
                     loop.call_soon_threadsafe(tts_queue.put_nowait, None)
                 print(f"[voice_chat_stream] 🛑 本次語音請求已中途取消，略過後續 TTS 與 Telegram 推播: {user_query[:30]}")
                 return
+
+            # 僅將最後不再觸發工具呼叫的收尾輪次送入主對話氣泡與語音朗讀管線
+            for delta in stage_buffer:
+                full_reply_parts.append(delta)
+                visible_delta = widget_filter.feed(delta)
+                if visible_delta:
+                    _TURN_QUEUE.update_active(active_turn_id, text_delta=visible_delta)
+                    loop.call_soon_threadsafe(
+                        event_queue.put_nowait,
+                        {"type": "text_delta", "delta": visible_delta}
+                    )
+                    sentences = extractor.feed(visible_delta)
+                    if not client_disconnected.is_set():
+                        for sent in sentences:
+                            seq = sentence_seq
+                            sentence_seq += 1
+                            loop.call_soon_threadsafe(
+                                event_queue.put_nowait,
+                                {"type": "tts_sentence", "sentence": sent, "seq": seq}
+                            )
+                            if enable_tts:
+                                loop.call_soon_threadsafe(
+                                    tts_queue.put_nowait,
+                                    (seq, sent)
+                                )
+            stage_buffer.clear()
 
             # Flush 剩餘未結尾句子（若客戶端已離線則略過 TTS 合成，直接完成任務寫入歷史與 Telegram）
             rem_visible = widget_filter.flush()
@@ -1780,10 +1809,9 @@ async def voice_chat_stream(
                 return
 
             total_latency = round(time.perf_counter() - start_ts, 3)
-            full_reply = "".join(full_reply_parts) or turn_result.get("response", "") or turn_result.get("clean_reply", "")
+            full_reply = "".join(full_reply_parts) or turn_result.get("clean_reply", "") or turn_result.get("response", "")
             stripped_reply, extracted_widget, extracted_image_urls = extract_rich_blocks(full_reply)
             clean_reply = stripped_reply.replace("[TELEGRAM_FULL_REPORT]", "\n\n").strip()
-
             new_reports = [
                 f for f in settings.REPORTS_DIR.glob("*.html")
                 if f.name not in existing_reports or f.stat().st_mtime > existing_reports.get(f.name, 0)

@@ -35,6 +35,19 @@ def _finalize_reply_and_metadata(raw_reply: str, metadata: dict) -> str:
         metadata["image_urls"] = image_urls
     return clean_reply.strip()
 
+
+def _merge_thought_and_narration(thought_parts: List[str], narration_parts: List[str]) -> str:
+    """合併模型原生思考鏈與工具呼叫前的過渡性旁白，供思考區與歷史 metadata 保存。"""
+    segments: List[str] = []
+    raw_thought = "".join(thought_parts).strip()
+    if raw_thought:
+        segments.append(raw_thought)
+    cleaned_narrations = [p.strip() for p in narration_parts if p and p.strip()]
+    if cleaned_narrations:
+        segments.append("\n\n".join(cleaned_narrations))
+    return "\n\n".join(segments).strip()
+
+
 def _quick_replies_for(clean_reply: str, user_query: str = "", was_cancelled: bool = False) -> List[str]:
     """與 agy 同規格的候選回覆：取消/空回覆直接回空，否則 lazy 復用 agy 輕量判斷。"""
     if was_cancelled or not clean_reply:
@@ -943,7 +956,8 @@ class OmpResidentWorker:
         last_activity_t = start_t
         last_heartbeat_t = start_t
         first_token_t: Optional[float] = None
-        reply_parts: List[str] = []
+        stage_reply_parts: List[str] = []
+        pre_tool_narration_parts: List[str] = []
         thought_parts: List[str] = []
         turn_usage: dict = {}
         turn_cost_usd = 0.0
@@ -955,6 +969,14 @@ class OmpResidentWorker:
         tool_labels_by_id: dict[str, str] = {}
         idle_limit = float(OMP_STREAM_IDLE_TIMEOUT_SEC)
         max_total_limit = float(OMP_STREAM_MAX_TOTAL_SEC)
+
+        def _demote_stage_narration() -> None:
+            if stage_reply_parts:
+                text = "".join(stage_reply_parts).strip()
+                stage_reply_parts.clear()
+                if text:
+                    pre_tool_narration_parts.append(text)
+
         try:
             while True:
                 if self._cancel_requested:
@@ -1035,7 +1057,7 @@ class OmpResidentWorker:
                         if delta:
                             if first_token_t is None:
                                 first_token_t = time.perf_counter()
-                            reply_parts.append(delta)
+                            stage_reply_parts.append(delta)
                             yield ("text", delta)
                     elif kind in ("agent_thought_chunk", "thought_chunk", "reasoning_chunk"):
                         content = update.get("content", {}) or {}
@@ -1057,6 +1079,7 @@ class OmpResidentWorker:
                         except (TypeError, ValueError):
                             pass
                     elif kind == "tool_call":
+                        _demote_stage_narration()
                         tool_calls_count += 1
                         call_id = str(update.get("toolCallId") or update.get("id") or "").strip()
                         label = str(
@@ -1073,6 +1096,7 @@ class OmpResidentWorker:
                         else:
                             yield ("status", f"執行工具：{label[:40]}")
                     elif kind == "tool_call_update":
+                        _demote_stage_narration()
                         call_id = str(update.get("toolCallId") or update.get("id") or "").strip()
                         raw_label = str(
                             update.get("title")
@@ -1089,6 +1113,7 @@ class OmpResidentWorker:
                             if call_id:
                                 tool_labels_by_id.pop(call_id, None)
                     elif "tool" in kind:
+                        _demote_stage_narration()
                         raw_label = str(
                             update.get("title")
                             or update.get("toolName")
@@ -1107,8 +1132,7 @@ class OmpResidentWorker:
                 self.last_active_time = time.time()
         total_latency = time.perf_counter() - start_t
         ttft = (first_token_t - start_t) if first_token_t else total_latency
-        clean_reply = "".join(reply_parts).strip()
-        full_thought = "".join(thought_parts).strip()
+        full_thought = _merge_thought_and_narration(thought_parts, pre_tool_narration_parts)
         if turn_usage and turn_usage.get("total_tokens"):
             self.last_tokens = int(turn_usage["total_tokens"])
         self.last_usage = dict(turn_usage) if turn_usage else {"total_tokens": self.last_tokens}
@@ -1134,14 +1158,16 @@ class OmpResidentWorker:
             "estimated_cost_usd": turn_cost_usd,
             "engine": "omp-resident",
         }
+        if full_thought:
+            metadata["thought"] = full_thought
         if timed_out:
             timeout_note = f"助理處理逾時（{timeout_reason}），請再試一次。"
-            prefix_note = f"\n\n{timeout_note}" if reply_parts else timeout_note
-            reply_parts.append(prefix_note)
+            prefix_note = f"\n\n{timeout_note}" if stage_reply_parts else timeout_note
+            stage_reply_parts.append(prefix_note)
             yield ("text", prefix_note)
             if timed_out_by_idle:
                 self.restart(force_new_session=False)
-        clean_reply = _finalize_reply_and_metadata("".join(reply_parts).strip(), metadata)
+        clean_reply = _finalize_reply_and_metadata("".join(stage_reply_parts).strip(), metadata)
         quick_replies = _quick_replies_for(
             clean_reply,
             user_query=query,
@@ -1734,11 +1760,19 @@ class OmpBrainEngine(BaseBrainEngine):
 
         start_t = time.perf_counter()
         first_token_t: Optional[float] = None
-        reply_parts: List[str] = []
+        stage_reply_parts: List[str] = []
+        pre_tool_narration_parts: List[str] = []
         thought_parts: List[str] = []
         turn_usage: dict = {}
         turn_cost_usd: float = 0.0
         cancelled = False
+
+        def _demote_stage_narration() -> None:
+            if stage_reply_parts:
+                text = "".join(stage_reply_parts).strip()
+                stage_reply_parts.clear()
+                if text:
+                    pre_tool_narration_parts.append(text)
 
         with self._lock:
             self._cancel_requested = False
@@ -1779,12 +1813,14 @@ class OmpBrainEngine(BaseBrainEngine):
                     elif sub_type == "text_delta" and delta:
                         if first_token_t is None:
                             first_token_t = time.perf_counter()
-                        reply_parts.append(delta)
+                        stage_reply_parts.append(delta)
                         yield ("text", delta)
                 elif ev_type == "tool_execution_start":
+                    _demote_stage_narration()
                     tool_name = str(ev.get("toolName") or ev.get("name") or "工具")
                     yield ("status", f"執行工具：{tool_name}")
                 elif ev_type == "tool_execution_end":
+                    _demote_stage_narration()
                     tool_name = str(ev.get("toolName") or ev.get("name") or "工具")
                     yield ("tool_done", f"完成工具：{tool_name}")
                 elif ev_type in ("turn_end", "agent_end"):
@@ -1829,7 +1865,8 @@ class OmpBrainEngine(BaseBrainEngine):
 
         total_latency = time.perf_counter() - start_t
         ttft = (first_token_t - start_t) if first_token_t else total_latency
-        clean_reply = "".join(reply_parts).strip()
+        full_thought = _merge_thought_and_narration(thought_parts, pre_tool_narration_parts)
+        clean_reply = "".join(stage_reply_parts).strip()
         level_norm = _format_metadata_thinking_level(level)
         if turn_cost_usd <= 0 and turn_usage:
             turn_cost_usd = _estimate_omp_turn_cost(chosen_model, turn_usage)
@@ -1848,13 +1885,15 @@ class OmpBrainEngine(BaseBrainEngine):
             "estimated_cost_usd": turn_cost_usd,
             "engine": "omp",
         }
+        if full_thought:
+            metadata["thought"] = full_thought
 
         if cancelled or self._cancel_requested:
             return {
                 "status": "CANCELLED",
                 "cancelled": True,
                 "clean_reply": clean_reply,
-                "thought": "".join(thought_parts),
+                "thought": full_thought,
                 "total_latency": total_latency,
                 "time_to_first_token": ttft,
                 "thinking_level": level_norm,
@@ -1877,7 +1916,7 @@ class OmpBrainEngine(BaseBrainEngine):
         return {
             "status": "OK",
             "clean_reply": clean_reply,
-            "thought": "".join(thought_parts),
+            "thought": full_thought,
             "actions": [f"engine:omp ({chosen_model})"],
             "total_latency": total_latency,
             "time_to_first_token": ttft,
@@ -1886,6 +1925,5 @@ class OmpBrainEngine(BaseBrainEngine):
             "metadata": metadata,
             "quick_replies": _quick_replies_for(clean_reply, user_query=query, was_cancelled=False),
         }
-
 
 omp_singleton = OmpBrainEngine()
