@@ -1061,3 +1061,102 @@ def test_manual_close_and_idle_timeout_stay_silent_without_brain_error_report(tm
         assert w_manual.close_reason == "manual_close"
 
     spy_report.assert_not_called()
+
+
+def test_resident_worker_tool_call_in_place_merge_and_error_summary(tmp_path, monkeypatch):
+    """驗證同 toolCallId 的 tool_call 與 tool_call_update 原地單行合併、還原工具名稱並附帶 60 字內失敗摘要"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    w = ResidentAcpWorker(
+        worker_id="w-tool-merge-1",
+        cwd=str(tmp_path),
+        engine="omp",
+        name="工具合併測試",
+    )
+    w.session_id = "sess-merge-001"
+    w.session_alive = True
+
+    class _DummyProc:
+        def poll(self):
+            return None
+
+    w.proc = _DummyProc()
+
+    def _fake_send_rpc(payload):
+        req_id = payload["id"]
+        w.stdout_queue.put({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-merge-001",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-read-1",
+                    "title": "read",
+                    "rawInput": {"path": "worker_manager.py"},
+                    "status": "in_progress",
+                },
+            },
+        })
+        w.stdout_queue.put({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-merge-001",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-edit-2",
+                    "title": "edit",
+                    "rawInput": {"path": "main.py"},
+                    "status": "in_progress",
+                },
+            },
+        })
+        # 模擬無 title 的 tool_call_update 完成第一個工具（應原地覆寫且不出現 ✅ tool）
+        w.stdout_queue.put({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-merge-001",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-read-1",
+                    "status": "completed",
+                },
+            },
+        })
+        # 模擬第二個工具失敗並帶有超過 60 字的錯誤訊息（應原地覆寫並截斷至 <= 60 字）
+        long_err = "舊片段未命中，請確認檔案行號與錨點標記是否已因前次編輯而變更且內容完全一致" * 2
+        w.stdout_queue.put({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-merge-001",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-edit-2",
+                    "status": "failed",
+                    "error": {"message": long_err},
+                },
+            },
+        })
+        w.stdout_queue.put({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn", "usage": {"totalTokens": 128}},
+        })
+
+    w._send_rpc = _fake_send_rpc
+    res = w.run_prompt("執行工具測試")
+    assert res["success"] is True
+
+    lines = list(w.event_log)
+    assert len(lines) == 2
+    assert lines[0] == "✅ read: worker_manager.py"
+    assert not any("✅ tool" in ln or "❌ tool" in ln for ln in lines)
+    assert lines[1].startswith("❌ edit: main.py（")
+    assert lines[1].endswith("）")
+    summary_part = lines[1].split("（", 1)[1][:-1]
+    assert 0 < len(summary_part) <= 60

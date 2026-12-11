@@ -6265,8 +6265,9 @@ private struct PendingActionsSheetView: View {
                     .buttonStyle(.plain)
                 }
 
-                HStack(spacing: 6) {
-                    if !item.shortId.isEmpty {
+                let cleanShortId = item.shortId.replacingOccurrences(of: "^#+", with: "", options: .regularExpression)
+                FlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                    if !cleanShortId.isEmpty {
                         let isCopied = (copiedActionId == item.id)
                         Button(action: {
                             UIPasteboard.general.string = item.id
@@ -6282,7 +6283,7 @@ private struct PendingActionsSheetView: View {
                             HStack(spacing: 2.5) {
                                 Image(systemName: isCopied ? "checkmark" : "number")
                                     .font(.system(size: 8.5, weight: .bold))
-                                Text(isCopied ? "已複製" : item.shortId)
+                                Text(isCopied ? "已複製" : cleanShortId)
                                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                     .lineLimit(1)
                             }
@@ -6299,64 +6300,80 @@ private struct PendingActionsSheetView: View {
                     Button(action: {
                         toggleCardExpansion(item, isHistoryTab: isHistoryTab)
                     }) {
-                        HStack(spacing: 5) {
-                            Text(st.label)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundColor(st.color)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(st.color.opacity(0.16)))
-
-                            if !item.displayRoleBadge.isEmpty {
-                                Text(item.displayRoleBadge)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundColor(.white.opacity(0.85))
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.white.opacity(0.1)))
-                            }
-
-                            if !item.engine.isEmpty {
-                                Text(item.engine.uppercased())
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundColor(.cyan.opacity(0.9))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.14)))
-                            }
-
-                            if !isHistoryTab && item.sessionAlive {
-                                Text("🟢 長駐")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundColor(.mint)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.mint.opacity(0.14)))
-                            }
-
-                            if item.roundNo > 1 {
-                                Text("第 \(item.roundNo) 輪")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundColor(.cyan)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                            }
-                        }
+                        Text(st.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundColor(st.color)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(st.color.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
 
-                    Spacer(minLength: 0)
+                    if !item.displayRoleBadge.isEmpty {
+                        Button(action: {
+                            toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                        }) {
+                            Text(item.displayRoleBadge)
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.white.opacity(0.85))
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.white.opacity(0.1)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !item.engine.isEmpty {
+                        Button(action: {
+                            toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                        }) {
+                            Text(item.engine.uppercased())
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.cyan.opacity(0.9))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.cyan.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !isHistoryTab && item.sessionAlive {
+                        Button(action: {
+                            toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                        }) {
+                            Text("🟢 長駐")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.mint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.mint.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if item.roundNo > 1 {
+                        Button(action: {
+                            toggleCardExpansion(item, isHistoryTab: isHistoryTab)
+                        }) {
+                            Text("第 \(item.roundNo) 輪")
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 // 第 3 層：輕量純文字指標列（建立時間 · 總耗時 · 工具次數 · 工作區路徑，徹底告別擠壓換行）
@@ -6570,19 +6587,24 @@ private struct PendingActionsSheetView: View {
                         .fill(item.isRetrying ? Color.yellow.opacity(0.11) : Color.white.opacity(0.045))
                 )
 
-                // 5. 三段式區塊 C：✅ 結果（待決策問題 / 完工結構化摘要 / 執行中可橫向滑動終端機）
+                // 5. 三段式區塊 C：執行中顯示「即時動態」，正式結案後才顯示綠色「✅ 結果」框
                 let rawResultBody = (item.isCompleted || isHistoryTab) && !item.summary.isEmpty ? item.summary : item.question
                 let isPlaceholderQuestion = item.isWorking && (
                     rawResultBody.hasPrefix("🔨") || rawResultBody.hasPrefix("🔁") || rawResultBody == "工人正在執行任務..."
                 )
                 let resultBody = isPlaceholderQuestion ? "" : rawResultBody
+                let isSectionCompleted = !item.isWorking && (item.isCompleted || isHistoryTab)
 
                 if !resultBody.isEmpty || canOpenTerminal {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("✅ 結果")
+                            Text(item.isWorking ? "📡 即時動態" : (isSectionCompleted ? "✅ 結果" : "💬 回覆與動態"))
                                 .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(Color(red: 0.99, green: 0.83, blue: 0.30))
+                                .foregroundColor(
+                                    item.isWorking
+                                        ? .cyan
+                                        : (isSectionCompleted ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.99, green: 0.83, blue: 0.30))
+                                )
                             Spacer()
                             if canOpenTerminal {
                                 Button(action: {
@@ -6616,7 +6638,11 @@ private struct PendingActionsSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.white.opacity(0.045))
+                            .fill(isSectionCompleted ? Color.green.opacity(0.10) : Color.white.opacity(0.045))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isSectionCompleted ? Color.green.opacity(0.32) : Color.clear, lineWidth: 1)
+                            )
                     )
                 }
             }
@@ -6916,7 +6942,7 @@ private struct HerdrTerminalMonitorSheet: View {
 
     @State private var detail: HerdrAgentTerminalResponse? = nil
     @State private var isLoading: Bool = true
-    @State private var wrapLines: Bool = false
+    @State private var wrapLines: Bool = true
     @State private var followTail: Bool = true
     @State private var copiedAll: Bool = false
     @State private var loadFailed: Bool = false
@@ -7912,5 +7938,51 @@ struct ConversationQueueSheetView: View {
         _ = await coordinator.apiClient.clearPendingQueue()
         await reload()
         isClearingAll = false
+    }
+}
+
+private struct FlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                maxRowWidth = max(maxRowWidth, currentX - horizontalSpacing)
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        maxRowWidth = max(maxRowWidth, max(0, currentX - horizontalSpacing))
+        let totalHeight = subviews.isEmpty ? 0 : currentY + rowHeight
+        return CGSize(width: proposal.width ?? maxRowWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: .unspecified)
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

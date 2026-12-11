@@ -181,12 +181,70 @@ def _build_omp_env(cwd: Path, worker_id: str) -> Dict[str, str]:
     return env
 
 
+def _extract_tool_arg_preview(update: Dict[str, Any]) -> str:
+    for key in ("rawInput", "input", "args", "arguments", "parameters", "params"):
+        val = update.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_str = val.strip()
+            try:
+                parsed = json.loads(raw_str)
+                if isinstance(parsed, dict):
+                    val = parsed
+                else:
+                    return " ".join(raw_str.split())[:48]
+            except Exception:
+                return " ".join(raw_str.split())[:48]
+        if isinstance(val, dict) and val:
+            for field in ("path", "file_path", "filePath", "command", "cmd", "pattern", "query", "url", "name"):
+                v = val.get(field)
+                if v is not None and str(v).strip():
+                    return " ".join(str(v).split())[:48]
+    return ""
+
+
 def _format_tool_call_name(update: Dict[str, Any]) -> str:
     title = str(update.get("title") or update.get("name") or update.get("toolName") or "").strip()
-    if not title:
+    if not title or title.lower() == "tool":
         kind = str(update.get("kind") or "tool").strip()
-        title = kind
+        title = kind or "tool"
+    arg_preview = _extract_tool_arg_preview(update)
+    if arg_preview and arg_preview not in title:
+        return f"{title}: {arg_preview}"
     return title
+
+
+def _extract_tool_error_summary(update: Dict[str, Any], max_len: int = 60) -> str:
+    candidates: List[str] = []
+    exit_code = update.get("exitCode") if "exitCode" in update else update.get("exit_code")
+    if exit_code is not None and str(exit_code).strip() != "":
+        candidates.append(f"exit code {exit_code}")
+    for key in ("error", "message", "reason", "rawOutput", "output", "content"):
+        val = update.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val)
+        elif isinstance(val, dict):
+            msg = val.get("message") or val.get("text") or val.get("error") or val.get("output")
+            if isinstance(msg, str) and msg.strip():
+                candidates.append(msg)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    content_obj = item.get("content")
+                    nested_txt = content_obj.get("text") if isinstance(content_obj, dict) else None
+                    txt = item.get("text") or item.get("message") or nested_txt
+                    if isinstance(txt, str) and txt.strip():
+                        candidates.append(txt)
+                        break
+                elif isinstance(item, str) and item.strip():
+                    candidates.append(item)
+                    break
+    for raw in candidates:
+        cleaned = " ".join(str(raw).split()).strip()
+        if cleaned:
+            if len(cleaned) > max_len:
+                return cleaned[: max_len - 1] + "…"
+            return cleaned
+    return ""
 
 
 class ResidentAcpWorker:
@@ -254,6 +312,8 @@ class ResidentAcpWorker:
         self.stderr_file = None
 
         self.event_log: Deque[str] = deque(maxlen=_MAX_EVENT_LOG_LINES)
+        self._tool_call_names: Dict[str, str] = {}
+        self._tool_log_lines: Dict[str, str] = {}
         self.tool_calls: List[str] = []
         self.artifacts: List[str] = []
         self.last_reply: str = ""
@@ -487,16 +547,63 @@ class ResidentAcpWorker:
                             if parts[-1]:
                                 pending_line_buf.append(parts[-1])
                 elif utype == "tool_call":
+                    call_id = str(update.get("toolCallId") or update.get("id") or update.get("tool_call_id") or "").strip()
                     tname = _format_tool_call_name(update)
                     turn_tools.append(tname)
                     self.tool_calls.append(tname)
-                    self._append_log(f"🔧 {tname}")
+                    log_line = f"🔧 {tname}"
+                    if call_id:
+                        self._tool_call_names[call_id] = tname
+                        self._tool_log_lines[call_id] = log_line
+                    self._append_log(log_line)
                 elif utype == "tool_call_update":
+                    call_id = str(update.get("toolCallId") or update.get("id") or update.get("tool_call_id") or "").strip()
                     status_u = str(update.get("status") or "").lower()
+                    raw_title = str(update.get("title") or update.get("name") or update.get("toolName") or "").strip()
+                    has_explicit_name = bool(raw_title and raw_title.lower() != "tool")
+                    has_args = bool(_extract_tool_arg_preview(update))
+                    if has_explicit_name or has_args:
+                        candidate_name = _format_tool_call_name(update)
+                        if not has_explicit_name and call_id and call_id in self._tool_call_names:
+                            base_name = self._tool_call_names[call_id].split(":", 1)[0].strip()
+                            arg_prev = _extract_tool_arg_preview(update)
+                            tname = f"{base_name}: {arg_prev}" if arg_prev and arg_prev not in base_name else self._tool_call_names[call_id]
+                        else:
+                            tname = candidate_name
+                        if call_id:
+                            self._tool_call_names[call_id] = tname
+                    else:
+                        tname = (self._tool_call_names.get(call_id) if call_id else "") or _format_tool_call_name(update)
                     if status_u in ("completed", "failed", "error"):
-                        tname = _format_tool_call_name(update)
                         icon = "✅" if status_u == "completed" else "❌"
-                        self._append_log(f"{icon} {tname}")
+                        err_suffix = ""
+                        if status_u in ("failed", "error"):
+                            err_summary = _extract_tool_error_summary(update, max_len=60)
+                            if err_summary:
+                                err_suffix = f"（{err_summary}）"
+                        updated_line = f"{icon} {tname}{err_suffix}"
+                        replaced = False
+                        if call_id and call_id in self._tool_log_lines:
+                            prev_line = self._tool_log_lines[call_id]
+                            for idx in range(len(self.event_log) - 1, -1, -1):
+                                if self.event_log[idx] == prev_line:
+                                    self.event_log[idx] = updated_line
+                                    replaced = True
+                                    break
+                        if not replaced:
+                            self._append_log(updated_line)
+                        if call_id:
+                            self._tool_call_names.pop(call_id, None)
+                            self._tool_log_lines.pop(call_id, None)
+                    elif call_id and call_id in self._tool_log_lines:
+                        new_prog_line = f"🔧 {tname}"
+                        prev_line = self._tool_log_lines[call_id]
+                        if new_prog_line != prev_line:
+                            for idx in range(len(self.event_log) - 1, -1, -1):
+                                if self.event_log[idx] == prev_line:
+                                    self.event_log[idx] = new_prog_line
+                                    self._tool_log_lines[call_id] = new_prog_line
+                                    break
 
                 now = time.time()
                 if on_progress and (now - last_progress_ts >= 2.5):
