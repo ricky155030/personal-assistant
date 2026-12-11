@@ -485,3 +485,336 @@ def test_run_worker_lifecycle_does_not_close_backlog_on_failures(tmp_path, monke
     pending = app_main._load_pending_actions()
     action = next(x for x in pending if x.get("agent") == w.worker_id)
     assert action["status"] == "needs_attention"
+
+
+def _init_git_repo_with_commit(
+    repo_dir: Path,
+    files: dict[str, str],
+    commit_message: str,
+    executable_package_script: bool = True,
+) -> str:
+    """Create a minimal git repo with a commit containing `files` and return HEAD SHA."""
+    import subprocess
+
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    # Initial base commit so HEAD~1 exists
+    readme = repo_dir / "README.md"
+    readme.write_text("# Demo Repo\n", encoding="utf-8")
+    if executable_package_script is not None:
+        pkg = repo_dir / "package_ios.sh"
+        pkg.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+        pkg.chmod(0o755 if executable_package_script else 0o644)
+    subprocess.run(["git", "add", "-A"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "chore: initial commit"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    for rel_path, content in files.items():
+        target = repo_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    subprocess.run(["git", "add", "-A"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", commit_message], cwd=str(repo_dir), check=True, capture_output=True)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return sha
+
+
+@pytest.mark.parametrize(
+    "commit_msg,expected_bump",
+    [
+        ("feat(ios): add live voice waveform view", "minor"),
+        ("fix(ios): resolve audio recorder crash", "patch"),
+        ("refactor(ios): simplify sheet title layout", "patch"),
+    ],
+)
+def test_run_worker_lifecycle_auto_schedules_ios_package_on_ios_code_merge(
+    tmp_path,
+    monkeypatch,
+    commit_msg,
+    expected_bump,
+):
+    """合流含 ios/ 程式碼異動且具可執行 package_ios.sh 時，依 commit 類型自動排程背景打包並標註 summary/event_log"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    data_dir = tmp_path / "data"
+    repo_dir = tmp_path / "repo"
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", data_dir)
+
+    head_sha = _init_git_repo_with_commit(
+        repo_dir,
+        files={"ios/MacMiniAssistant/Views/WaveformView.swift": "import SwiftUI\nstruct WaveformView: View { var body: some View { EmptyView() } }\n"},
+        commit_message=commit_msg,
+        executable_package_script=True,
+    )
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id="backlog-ios-01",
+        cwd=str(tmp_path / "wt"),
+        orig_cwd=str(repo_dir),
+        repo_cwd=str(repo_dir),
+        worktree_branch="feat/ios-waveform",
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="iOS 功能更新",
+        task_title="新增語音波形顯示元件",
+        task_prompt="實作 iOS 波形元件",
+        criteria="編譯通過",
+        auto_review=True,
+    )
+
+    spawn_calls = []
+    captured_report = {}
+
+    def _fake_spawn_cmd(**kwargs):
+        spawn_calls.append(kwargs)
+        return {"success": True, "task_id": "task_ios_pkg_001", "pid": 43210}
+
+    with patch.object(w, "start", return_value="sess-ios"), \
+         patch.object(w, "run_prompt", return_value={"reply": "已完成 iOS 元件開發與本機預檢", "tool_calls": ["edit"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="ios diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "PASS", "feedback": "", "summary": "OK"}), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value={"success": True, "head_commit": head_sha}), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=lambda **kw: captured_report.update(kw) or True), \
+         patch("task_manager.TaskManager.spawn_cmd", side_effect=_fake_spawn_cmd):
+        wm._run_worker_lifecycle(w, "實作 iOS 波形元件")
+
+    assert len(spawn_calls) == 1
+    call = spawn_calls[0]
+    assert call["cwd"] == str(repo_dir.resolve())
+    assert call["cmd"].startswith(f"./package_ios.sh --bump {expected_bump} ")
+    assert "新增語音波形顯示元件" in call["cmd"]
+    assert call["notify"] == "ios"
+    assert call["sync_memory"] is True
+
+    assert w.status == "idle"
+    assert "已自動排程 iOS 正式打包" in w.summary
+    assert f"--bump {expected_bump}" in w.summary
+    assert "已自動排程 iOS 正式打包" in captured_report["worker_output"]
+    assert any("已自動排程 iOS 正式打包" in line for line in w.event_log)
+    assert "ios_package:task_ios_pkg_001" in w.artifacts
+
+
+@pytest.mark.parametrize(
+    "case_name,files,commit_msg,exec_script",
+    [
+        (
+            "pure_python",
+            {"worker_manager.py": "# python change\n", "tests/test_demo.py": "def test_ok(): assert True\n"},
+            "feat(worker): update python module",
+            True,
+        ),
+        (
+            "ios_release_only_files",
+            {
+                "ios/apps.json": '{"apps": []}\n',
+                "ios/project.yml": 'MARKETING_VERSION: "1.0.1"\n',
+                "ios/MacMiniAssistant/Info.plist": "<plist/>\n",
+                "ios/MacMiniAssistantWidget/Info.plist": "<plist/>\n",
+                "ios/MacMiniAssistantShare/Info.plist": "<plist/>\n",
+            },
+            "chore(ios): release v1.0.1 (Build 10)",
+            True,
+        ),
+        (
+            "non_executable_package_script",
+            {"ios/MacMiniAssistant/Views/DemoView.swift": "struct DemoView {}\n"},
+            "feat(ios): add demo view",
+            False,
+        ),
+        (
+            "missing_package_script",
+            {"ios/MacMiniAssistant/Views/DemoView.swift": "struct DemoView {}\n"},
+            "feat(ios): add demo view",
+            None,
+        ),
+    ],
+)
+def test_run_worker_lifecycle_skips_ios_package_for_non_code_or_unusable_script(
+    tmp_path,
+    monkeypatch,
+    case_name,
+    files,
+    commit_msg,
+    exec_script,
+):
+    """純 Python、純 iOS 版本發布檔、缺少或不可執行 package_ios.sh 時絕不誤觸發打包"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path / "data")
+    repo_dir = tmp_path / f"repo_{case_name}"
+    head_sha = _init_git_repo_with_commit(
+        repo_dir,
+        files=files,
+        commit_message=commit_msg,
+        executable_package_script=exec_script,
+    )
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id=f"backlog-skip-{case_name}",
+        cwd=str(tmp_path / "wt"),
+        orig_cwd=str(repo_dir),
+        repo_cwd=str(repo_dir),
+        worktree_branch=f"feat/{case_name}",
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name=f"略過打包測試-{case_name}",
+        task_title="略過打包測試",
+        task_prompt="執行任務",
+        criteria="通過測試",
+        auto_review=True,
+    )
+
+    with patch.object(w, "start", return_value="sess-skip"), \
+         patch.object(w, "run_prompt", return_value={"reply": "已完成", "tool_calls": ["edit"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "PASS", "feedback": "", "summary": "OK"}), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value={"success": True, "head_commit": head_sha}), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", return_value=True), \
+         patch("task_manager.TaskManager.spawn_cmd") as spy_spawn:
+        wm._run_worker_lifecycle(w, "執行任務")
+
+    spy_spawn.assert_not_called()
+    assert w.status == "idle"
+    assert "已自動排程 iOS 正式打包" not in w.summary
+
+
+@pytest.mark.parametrize("failure_mode", ["qa_rejected", "merge_conflict"])
+def test_run_worker_lifecycle_does_not_schedule_ios_package_on_qa_fail_or_conflict(
+    tmp_path,
+    monkeypatch,
+    failure_mode,
+):
+    """驗收未過或合流衝突時，即使 repo 含 ios/ 程式碼異動與 package_ios.sh 也絕不觸發打包"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path / "data")
+    repo_dir = tmp_path / f"repo_{failure_mode}"
+    _init_git_repo_with_commit(
+        repo_dir,
+        files={"ios/MacMiniAssistant/Views/BrokenView.swift": "struct BrokenView {}\n"},
+        commit_message="feat(ios): add broken view",
+        executable_package_script=True,
+    )
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id=f"backlog-ios-fail-{failure_mode}",
+        cwd=str(tmp_path / "wt"),
+        orig_cwd=str(repo_dir),
+        repo_cwd=str(repo_dir),
+        worktree_branch="feat/ios-fail",
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="iOS 失敗保護測試",
+        task_title="iOS 失敗保護測試",
+        task_prompt="修改 iOS",
+        criteria="編譯通過",
+        max_retries=1,
+        auto_review=True,
+    )
+
+    review_ret = (
+        {"verdict": "REJECT", "feedback": "編譯失敗", "summary": "FAIL"}
+        if failure_mode == "qa_rejected"
+        else {"verdict": "PASS", "feedback": "", "summary": "OK"}
+    )
+    merge_ret = {"success": False, "conflict": True, "error": "CONFLICT in ios/"}
+
+    with patch.object(w, "start", return_value="sess-fail"), \
+         patch.object(w, "run_prompt", return_value={"reply": "嘗試完成", "tool_calls": ["edit"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value=review_ret), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value=merge_ret), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", return_value=True), \
+         patch("task_manager.TaskManager.spawn_cmd") as spy_spawn:
+        wm._run_worker_lifecycle(w, "修改 iOS")
+
+    spy_spawn.assert_not_called()
+    pending = app_main._load_pending_actions()
+    action = next(x for x in pending if x.get("agent") == w.worker_id)
+    assert action["status"] == "needs_attention"
+
+
+def test_run_worker_lifecycle_isolates_ios_package_spawn_failure(tmp_path, monkeypatch):
+    """iOS 背景打包排程拋錯時必須做好異常隔離，不影響既有完工通知與 Backlog 自動結案"""
+    import backlog_store
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    data_dir = tmp_path / "data"
+    repo_dir = tmp_path / "repo"
+    db_path = tmp_path / "backlog.db"
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", data_dir)
+    monkeypatch.setattr(backlog_store, "DEFAULT_BACKLOG_DB_PATH", db_path)
+
+    created = backlog_store.add_backlog_item(
+        title="iOS 打包異常隔離測試",
+        project="personal-assistant",
+        context="規格",
+    )
+    backlog_store.update_backlog_item(created["id"], status="ready")
+
+    _init_git_repo_with_commit(
+        repo_dir,
+        files={"ios/MacMiniAssistant/Views/SafeView.swift": "struct SafeView {}\n"},
+        commit_message="fix(ios): safe view tweak",
+        executable_package_script=True,
+    )
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    w = ResidentAcpWorker(
+        worker_id="backlog-ios-iso-01",
+        cwd=str(tmp_path / "wt"),
+        orig_cwd=str(repo_dir),
+        repo_cwd=str(repo_dir),
+        worktree_branch="feat/ios-iso",
+        backlog_id=created["id"],
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="iOS 異常隔離",
+        task_title="iOS 打包異常隔離測試",
+        task_prompt="修改 iOS 介面",
+        criteria="編譯通過",
+        auto_review=True,
+    )
+
+    reported = {}
+    merge_res = {
+        "success": True,
+        "merged_commits": 1,
+        "changed_files": ["ios/MacMiniAssistant/Views/SafeView.swift"],
+    }
+
+    with patch.object(w, "start", return_value="sess-iso"), \
+         patch.object(w, "run_prompt", return_value={"reply": "已完成修改", "tool_calls": ["edit"]}), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "PASS", "feedback": "", "summary": "OK"}), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value=merge_res), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=lambda **kw: reported.update(kw) or True), \
+         patch("task_manager.TaskManager.spawn_cmd", side_effect=RuntimeError("spawn_cmd unavailable")):
+        wm._run_worker_lifecycle(w, "修改 iOS 介面")
+
+    assert w.status == "idle"
+    assert reported.get("is_error") is False
+    updated_item = backlog_store.get_backlog_item(created["id"])
+    assert updated_item is not None
+    assert updated_item["status"] == "completed"
+    assert any("自動排程 iOS 正式打包異常" in line for line in w.event_log)

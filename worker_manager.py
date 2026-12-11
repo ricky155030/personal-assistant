@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -29,6 +31,100 @@ from config import settings
 DEFAULT_IDLE_TIMEOUT_SECONDS = 1800  # 30 minutes
 _REAPER_INTERVAL_SECONDS = 30.0
 _MAX_EVENT_LOG_LINES = 300
+_IOS_RELEASE_ONLY_FILENAMES = frozenset({"apps.json", "info.plist", "project.yml"})
+_FEAT_COMMIT_RE = re.compile(r"^feat(?:\([^)]*\))?!?[:\s]|^feat$", re.IGNORECASE)
+
+
+def _has_ios_code_changes(changed_files: List[str]) -> bool:
+    """Return True if changed_files includes ios/ code or project files (excluding pure release/doc files)."""
+    for raw_path in changed_files or []:
+        norm = str(raw_path or "").strip().replace("\\", "/").lstrip("./")
+        if not norm.startswith("ios/"):
+            continue
+        basename = norm.rsplit("/", 1)[-1].lower()
+        if not basename or basename in _IOS_RELEASE_ONLY_FILENAMES:
+            continue
+        if basename.endswith(".md"):
+            continue
+        return True
+    return False
+
+
+def _collect_merged_changed_files(repo_cwd: str, merge_res: Dict[str, Any]) -> List[str]:
+    """Resolve changed files from merge_res or by inspecting the merged commit diff in repo_cwd."""
+    explicit_files = merge_res.get("changed_files")
+    if isinstance(explicit_files, (list, tuple, set)):
+        return [str(p).strip() for p in explicit_files if str(p).strip()]
+
+    merged_commits = merge_res.get("merged_commits")
+    head_commit = str(merge_res.get("head_commit") or "").strip()
+    if merged_commits == 0 and not head_commit:
+        return []
+
+    commit_ref = head_commit or "HEAD"
+    try:
+        if isinstance(merged_commits, int) and merged_commits > 1 and not head_commit:
+            proc = subprocess.run(
+                ["git", "diff", "--name-only", f"HEAD~{merged_commits}..HEAD"],
+                cwd=repo_cwd,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        else:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    "--root",
+                    "-m",
+                    "--first-parent",
+                    commit_ref,
+                ],
+                cwd=repo_cwd,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        if proc.returncode == 0:
+            return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _determine_ios_bump_mode(repo_cwd: str, merge_res: Dict[str, Any]) -> str:
+    """Return 'minor' if merged commit message starts with feat, else 'patch'."""
+    subjects: List[str] = []
+    explicit_msg = str(merge_res.get("commit_message") or "").strip()
+    if explicit_msg:
+        subjects.append(explicit_msg.splitlines()[0].strip())
+
+    if not subjects:
+        head_commit = str(merge_res.get("head_commit") or "").strip()
+        commit_ref = head_commit or "HEAD"
+        merged_commits = merge_res.get("merged_commits")
+        count = merged_commits if (isinstance(merged_commits, int) and merged_commits > 1 and not head_commit) else 1
+        try:
+            proc = subprocess.run(
+                ["git", "log", f"-n{count}", "--format=%s", commit_ref],
+                cwd=repo_cwd,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            if proc.returncode == 0:
+                subjects = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        except Exception:
+            subjects = []
+
+    for subj in subjects:
+        if _FEAT_COMMIT_RE.match(subj):
+            return "minor"
+    return "patch"
 
 
 def _resolve_agy_bin() -> str:
@@ -741,6 +837,61 @@ class WorkerManager:
         except Exception:
             pass
 
+    def _maybe_schedule_ios_package(
+        self,
+        worker: ResidentAcpWorker,
+        merge_res: Dict[str, Any],
+    ) -> str:
+        """After a verified worktree merge, schedule detached iOS packaging when ios/ code changed."""
+        repo_cwd = str(worker.repo_cwd or "").strip()
+        if not repo_cwd:
+            return ""
+        try:
+            repo_path = Path(repo_cwd).expanduser().resolve()
+            pkg_script = repo_path / "package_ios.sh"
+            if not pkg_script.is_file() or not os.access(pkg_script, os.X_OK):
+                return ""
+
+            changed_files = _collect_merged_changed_files(str(repo_path), merge_res)
+            if not _has_ios_code_changes(changed_files):
+                return ""
+
+            bump_mode = _determine_ios_bump_mode(str(repo_path), merge_res)
+            changelog = " ".join((worker.task_title or worker.name or "iOS 自動打包更新").split()).strip()[:120]
+            if not changelog:
+                changelog = "iOS 自動打包更新"
+
+            pkg_cmd = f"./package_ios.sh --bump {bump_mode} {shlex.quote(changelog)}"
+            task_name = f"iOS 正式打包 ({bump_mode}): {changelog[:40]}"
+
+            from task_manager import TaskManager
+
+            tm = TaskManager()
+            spawn_res = tm.spawn_cmd(
+                name=task_name,
+                cmd=pkg_cmd,
+                cwd=str(repo_path),
+                ttl_minutes=30,
+                notify="ios",
+                sync_memory=True,
+            )
+            if isinstance(spawn_res, dict) and spawn_res.get("success"):
+                task_id = str(spawn_res.get("task_id") or "").strip()
+                if task_id:
+                    worker.artifacts.append(f"ios_package:{task_id}")
+                    note = f"📦 已自動排程 iOS 正式打包（--bump {bump_mode}，task_id={task_id}）"
+                else:
+                    note = f"📦 已自動排程 iOS 正式打包（--bump {bump_mode}）"
+                worker._append_log(note)
+                return note
+
+            err = (spawn_res.get("error") if isinstance(spawn_res, dict) else str(spawn_res)) or "spawn_cmd_failed"
+            worker._append_log(f"⚠️ 自動排程 iOS 正式打包失敗：{err}")
+            return ""
+        except Exception as exc:
+            worker._append_log(f"⚠️ 自動排程 iOS 正式打包異常：{exc}")
+            return ""
+
     def _run_worker_lifecycle(
         self,
         worker: ResidentAcpWorker,
@@ -869,6 +1020,7 @@ class WorkerManager:
                     qa_passed = (verdict == "PASS")
 
                 # Merge worktree if isolated
+                ios_pkg_note = ""
                 if worker.worktree_branch and worker.repo_cwd:
                     merge_res = merge_and_cleanup_worktree(
                         worktree_cwd=worker.cwd,
@@ -887,9 +1039,13 @@ class WorkerManager:
                         return
                     if merge_res.get("head_commit"):
                         worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
+                    if qa_passed:
+                        ios_pkg_note = self._maybe_schedule_ios_package(worker, merge_res)
 
                 # Task completed! Auto-close linked Backlog item if QA passed & merged (or non-worktree completed)
                 summary = (reply or "").strip()[:2000] or "任務已完成"
+                if ios_pkg_note and ios_pkg_note not in summary:
+                    summary = f"{summary}\n\n{ios_pkg_note}"
                 if worker.backlog_id and qa_passed and not worker._backlog_closed:
                     try:
                         import backlog_store
