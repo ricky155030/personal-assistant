@@ -485,3 +485,143 @@ assert.deepStrictEqual(ddRes.visible_options, ['18:30 晚餐時段', '20:00 宵�
 """
     proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, f"JS 執行驗證失敗: {proc.stderr}"
+
+
+def test_inject_relative_input_skips_target_scan_and_activate_when_screencast_active(tmp_path):
+    import threading
+
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+    tid = "tab_stream_fast_1"
+    key = client._stream_key(tid)
+
+    class AliveThread:
+        def is_alive(self):
+            return True
+
+    class FakeCDPSession:
+        created_urls = []
+        sent_methods = []
+        click_calls = []
+        scroll_calls = []
+
+        def __init__(self, ws_url, timeout=15.0):
+            self.ws_url = ws_url
+            self.timeout = timeout
+            FakeCDPSession.created_urls.append(ws_url)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def send(self, method, params=None, timeout=None):
+            FakeCDPSession.sent_methods.append((method, params))
+            return {}
+
+        def dispatch_relative_click(self, norm_x, norm_y, button="left", click_count=1, hold_ms=50, cached_viewport=None):
+            FakeCDPSession.click_calls.append((norm_x, norm_y, hold_ms, cached_viewport))
+            vw, vh = cached_viewport or (1280, 800)
+            return {"ok": True, "x": round(norm_x * vw, 1), "y": round(norm_y * vh, 1), "viewport_width": vw, "viewport_height": vh}
+
+        def dispatch_relative_scroll(self, norm_x, norm_y, delta_x=0.0, delta_y=0.0, cached_viewport=None):
+            FakeCDPSession.scroll_calls.append((norm_x, norm_y, delta_x, delta_y, cached_viewport))
+            vw, vh = cached_viewport or (1280, 800)
+            return {
+                "ok": True,
+                "x": round(norm_x * vw, 1),
+                "y": round(norm_y * vh, 1),
+                "delta_x": delta_x,
+                "delta_y": delta_y,
+                "viewport_width": vw,
+                "viewport_height": vh,
+            }
+
+    stop_evt = threading.Event()
+    with client._stream_lock:
+        client._stream_workers[key] = {"stop_event": stop_evt, "last_poll": 9999999999.0, "thread": AliveThread()}
+    client._update_stream_cache(
+        tid,
+        {
+            "viewport_width": 1280,
+            "viewport_height": 800,
+            "ws_url": f"ws://127.0.0.1:9223/devtools/page/{tid}",
+        },
+    )
+
+    try:
+        with patch.object(client, "ensure_chrome", side_effect=AssertionError("should skip ensure_chrome")) as mock_ensure, \
+             patch.object(client, "_pick_target", side_effect=AssertionError("should skip _pick_target")) as mock_pick, \
+             patch.object(client, "list_targets", side_effect=AssertionError("should skip list_targets")) as mock_list, \
+             patch.object(client, "activate_target", side_effect=AssertionError("should skip activate_target")) as mock_activate, \
+             patch.object(browser_relay, "CDPSession", FakeCDPSession):
+            click_res = client.inject_relative_input(tab=tid, kind="click", x=0.5, y=0.25, hold_ms=50)
+            long_press_res = client.inject_relative_input(tab=tid, kind="long_press", x=0.25, y=0.5)
+            scroll_res = client.inject_relative_input(tab=tid, kind="scroll", x=0.5, y=0.5, delta_x=0.0, delta_y=240.0)
+
+        assert mock_ensure.call_count == 0
+        assert mock_pick.call_count == 0
+        assert mock_list.call_count == 0
+        assert mock_activate.call_count == 0
+        assert not any(m == "Page.bringToFront" for m, _ in FakeCDPSession.sent_methods)
+
+        assert click_res["ok"] is True
+        assert click_res["x"] == 640.0 and click_res["y"] == 200.0
+        assert click_res["target_id"] == tid
+        assert long_press_res["ok"] is True
+        assert FakeCDPSession.click_calls == [
+            (0.5, 0.25, 50, (1280, 800)),
+            (0.25, 0.5, 650, (1280, 800)),
+        ]
+        assert scroll_res["ok"] is True
+        assert scroll_res["delta_y"] == 240.0
+        assert FakeCDPSession.scroll_calls == [(0.5, 0.5, 0.0, 240.0, (1280, 800))]
+        assert FakeCDPSession.created_urls == [f"ws://127.0.0.1:9223/devtools/page/{tid}"] * 3
+    finally:
+        with client._stream_lock:
+            client._stream_workers.pop(key, None)
+            client._stream_cache.pop(key, None)
+
+
+def test_inject_relative_input_uses_pick_and_activate_without_screencast(tmp_path):
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+    tid = "tab_cold_no_stream"
+    key = client._stream_key(tid)
+
+    class FakeSession:
+        def __init__(self):
+            self.sent = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def send(self, method, params=None, timeout=None):
+            self.sent.append((method, params))
+            return {}
+
+        def dispatch_relative_click(self, norm_x, norm_y, button="left", click_count=1, hold_ms=50, cached_viewport=None):
+            return {"ok": True, "x": 500.0, "y": 400.0, "viewport_width": 1000, "viewport_height": 800}
+
+    fake_session = FakeSession()
+    try:
+        with patch.object(client, "ensure_chrome") as mock_ensure, \
+             patch.object(client, "_pick_target", return_value={"id": tid}) as mock_pick, \
+             patch.object(client, "activate_target", return_value=True) as mock_activate, \
+             patch.object(client, "connect_target", return_value=fake_session) as mock_connect:
+            res = client.inject_relative_input(tab=tid, kind="click", x=0.5, y=0.5, hold_ms=50)
+
+        assert res["ok"] is True
+        assert res["target_id"] == tid
+        assert mock_ensure.call_count == 1
+        assert mock_pick.call_count == 1
+        assert mock_activate.call_count == 1
+        mock_activate.assert_called_once_with(tid)
+        assert mock_connect.call_count == 1
+        assert any(m == "Page.bringToFront" for m, _ in fake_session.sent)
+    finally:
+        with client._stream_lock:
+            client._stream_workers.pop(key, None)
+            client._stream_cache.pop(key, None)

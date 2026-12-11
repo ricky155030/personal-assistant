@@ -723,6 +723,22 @@ class ChromeAssistantClient:
     def _stream_key(self, target_id: str) -> str:
         return f"{self.port}:{target_id}"
 
+    def _has_active_screencast(self, target_id: Optional[str]) -> bool:
+        """檢查指定分頁是否已建立且仍在運作中的背景 Screencast 串流"""
+        tid = str(target_id or "").strip()
+        if not tid:
+            return False
+        key = self._stream_key(tid)
+        with self._stream_lock:
+            worker = self._stream_workers.get(key)
+            if not worker:
+                return False
+            stop_evt = worker.get("stop_event")
+            if stop_evt is not None and stop_evt.is_set():
+                return False
+            th = worker.get("thread")
+            return bool(th and th.is_alive())
+
     def _get_cached_viewport(self, target_id: str) -> Optional[Tuple[int, int]]:
         key = self._stream_key(target_id)
         with self._stream_lock:
@@ -789,6 +805,8 @@ class ChromeAssistantClient:
         last_meta_refresh = 0.0
         try:
             with self.connect_target(target_id, timeout=15.0) as session:
+                if getattr(session, "ws_url", None):
+                    self._update_stream_cache(target_id, {"ws_url": session.ws_url})
                 session.send("Page.enable", timeout=5.0)
                 session.send(
                     "Page.startScreencast",
@@ -1001,22 +1019,33 @@ class ChromeAssistantClient:
         click_count: int = 1,
         button: str = "left",
     ) -> Dict[str, Any]:
-        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），優先複用快取 Viewport 寬高零阻塞注入"""
-        self.ensure_chrome()
-        tid = self._pick_target(tab)["id"]
+        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），優先複用快取 Viewport 寬高與現有 Screencast Target 零阻塞注入"""
         op = (kind or "click").strip().lower()
+        fast_path_op = op in ("click", "long_press", "press", "scroll", "wheel")
+        raw_tab = str(tab).strip() if tab is not None else ""
+        has_active_stream = bool(raw_tab and self._has_active_screencast(raw_tab))
+
+        if fast_path_op and has_active_stream:
+            tid = raw_tab
+        else:
+            self.ensure_chrome()
+            tid = self._pick_target(tab)["id"]
+            if not has_active_stream:
+                has_active_stream = self._has_active_screencast(tid)
+
         cached_vp = self._get_cached_viewport(tid)
-        if op in ("click", "long_press", "press"):
+        if op in ("click", "long_press", "press") and not has_active_stream:
             try:
                 self.activate_target(tid)
             except Exception:
                 pass
         with self.connect_target(tid, timeout=10.0) as session:
             if op in ("click", "long_press", "press"):
-                try:
-                    session.send("Page.bringToFront", timeout=2.0)
-                except Exception:
-                    pass
+                if not has_active_stream:
+                    try:
+                        session.send("Page.bringToFront", timeout=2.0)
+                    except Exception:
+                        pass
                 if x is None or y is None:
                     raise ValueError("點擊/長按操作必須提供相對座標 x 與 y (0.0 ~ 1.0)")
                 eff_hold = 650 if op == "long_press" else hold_ms
@@ -1261,6 +1290,17 @@ class ChromeAssistantClient:
         return CDPSession(self._get_browser_ws_url(), timeout=timeout)
 
     def connect_target(self, target_id: str, timeout: float = 15.0) -> CDPSession:
+        if self._has_active_screencast(target_id):
+            cached_ws_url: Optional[str] = None
+            with self._stream_lock:
+                entry = self._stream_cache.get(self._stream_key(target_id))
+                if entry and entry.get("ws_url"):
+                    cached_ws_url = str(entry["ws_url"])
+            direct_ws_url = cached_ws_url or f"ws://127.0.0.1:{self.port}/devtools/page/{target_id}"
+            try:
+                return CDPSession(direct_ws_url, timeout=timeout)
+            except Exception:
+                pass
         targets = self.list_targets()
         for t in targets:
             if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):

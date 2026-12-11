@@ -8,6 +8,7 @@ struct BrowserRelayTakeoverSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var currentFrame: BrowserScreencastFrame? = nil
+    @State private var lastFrameUpdatedAt: Date? = nil
     @State private var takeoverState: BrowserTakeoverState? = nil
     @State private var isLoadingFrame: Bool = true
     @State private var isSendingInput: Bool = false
@@ -32,6 +33,13 @@ struct BrowserRelayTakeoverSheetView: View {
 
     private let haptic = UIImpactFeedbackGenerator(style: .medium)
     private let softHaptic = UIImpactFeedbackGenerator(style: .light)
+
+    private static let frameTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     private var effectiveZoom: CGFloat {
         min(3.0, max(1.0, zoomScale * pinchDelta))
@@ -72,6 +80,11 @@ struct BrowserRelayTakeoverSheetView: View {
             VStack(spacing: 10) {
                 // 1. 瀏覽器導覽與可編輯網址列
                 headerCard
+
+                // 1.5 畫面最後更新時間與串流存活狀態膠囊（超過 3 秒未更新轉橘色警示）
+                if let updatedAt = lastFrameUpdatedAt {
+                    frameFreshnessBar(updatedAt: updatedAt)
+                }
 
                 if let banner = statusBanner {
                     HStack(spacing: 6) {
@@ -434,6 +447,42 @@ struct BrowserRelayTakeoverSheetView: View {
         .cornerRadius(12)
     }
 
+    private func frameFreshnessBar(updatedAt: Date) -> some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let elapsedInterval = max(0, context.date.timeIntervalSince(updatedAt))
+            let elapsedSeconds = Int(elapsedInterval.rounded(.down))
+            let isStale = elapsedInterval > 3.0
+            let timeText = Self.frameTimeFormatter.string(from: updatedAt)
+
+            HStack {
+                Spacer()
+                HStack(spacing: 5) {
+                    if isStale {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    } else {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text("更新於 \(timeText) · \(elapsedSeconds) 秒前")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundColor(isStale ? .orange : .secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(isStale ? Color.orange.opacity(0.18) : Color.white.opacity(0.07))
+                .overlay(
+                    Capsule()
+                        .stroke(isStale ? Color.orange.opacity(0.6) : Color.white.opacity(0.12), lineWidth: 0.8)
+                )
+                .clipShape(Capsule())
+                .accessibilityIdentifier("browserFrameFreshnessPill")
+            }
+        }
+    }
+
     private var bottomControlBar: some View {
         HStack(spacing: 10) {
             Button {
@@ -531,6 +580,9 @@ struct BrowserRelayTakeoverSheetView: View {
         if !silent { isLoadingFrame = true }
         if let frame = await coordinator.apiClient.fetchBrowserScreencastFrame(sessionId: initialSession.session_id) {
             currentFrame = frame
+            if frame.ok, let b64 = frame.frame_b64, !b64.isEmpty {
+                lastFrameUpdatedAt = Date()
+            }
             if !isEditingAddress && !frame.url.isEmpty {
                 addressInput = frame.url
             }
@@ -558,7 +610,7 @@ struct BrowserRelayTakeoverSheetView: View {
         )
         if ok {
             if statusBannerIsError { statusBanner = nil }
-            try? await Task.sleep(nanoseconds: 140_000_000)
+            try? await Task.sleep(nanoseconds: 50_000_000)
             await refreshFrame(silent: true)
         } else {
             showBanner("點擊操作同步失敗，請確認瀏覽器分頁連線後重試", isError: true)
