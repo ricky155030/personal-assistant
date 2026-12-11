@@ -31,6 +31,8 @@ from config import settings
 DEFAULT_IDLE_TIMEOUT_SECONDS = 1800  # 30 minutes
 _REAPER_INTERVAL_SECONDS = 30.0
 _MAX_EVENT_LOG_LINES = 300
+_ERROR_REPORT_TAIL_LINES = 15
+_ERROR_REPORT_MAX_OUTPUT_CHARS = 2400
 _IOS_RELEASE_ONLY_FILENAMES = frozenset({"apps.json", "info.plist", "project.yml"})
 _FEAT_COMMIT_RE = re.compile(r"^feat(?:\([^)]*\))?!?[:\s]|^feat$", re.IGNORECASE)
 
@@ -892,6 +894,71 @@ class WorkerManager:
             worker._append_log(f"⚠️ 自動排程 iOS 正式打包異常：{exc}")
             return ""
 
+    def _report_worker_error(
+        self,
+        worker: ResidentAcpWorker,
+        error_reason: str,
+        tail_lines: int = _ERROR_REPORT_TAIL_LINES,
+    ) -> None:
+        """Build diagnostic context and notify main brain when a worker terminates abnormally."""
+        reason = str(error_reason or "").strip() or "Worker 執行異常終止"
+        header_line = reason if reason.startswith(("❌", "⚠️")) else f"❌ {reason}"
+        parts: List[str] = [header_line]
+        if worker.backlog_id:
+            parts.append(f"關聯 backlog_id：{worker.backlog_id}")
+
+        try:
+            recent_lines = [str(ln) for ln in worker.get_tail_lines(lines=tail_lines) if str(ln).strip()]
+        except Exception:
+            recent_lines = []
+
+        # Fallback to stderr log tail if event_log has no diagnostic content besides close marker
+        meaningful_lines = [ln for ln in recent_lines if not ln.startswith("⏹️ Worker 已關閉")]
+        if not meaningful_lines:
+            try:
+                stderr_path = settings.DATA_DIR / "worker_logs" / f"{worker.worker_id}.stderr.log"
+                if stderr_path.is_file():
+                    raw_stderr = stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    stderr_tail = [ln.strip() for ln in raw_stderr if ln.strip()][-tail_lines:]
+                    if stderr_tail:
+                        recent_lines = stderr_tail
+            except Exception:
+                pass
+
+        if recent_lines:
+            tail_header = f"【最後 {len(recent_lines)} 行執行紀錄摘要】"
+            tail_text = "\n".join(recent_lines)
+            parts.append(f"{tail_header}\n{tail_text}")
+
+        worker_output = "\n\n".join(parts)
+        if len(worker_output) > _ERROR_REPORT_MAX_OUTPUT_CHARS:
+            if recent_lines:
+                header_text = "\n\n".join(parts[:-1])
+                tail_header = f"【最後 {len(recent_lines)} 行執行紀錄摘要】\n"
+                budget = _ERROR_REPORT_MAX_OUTPUT_CHARS - len(header_text) - len(tail_header) - 2
+                if budget > 20:
+                    tail_text = "\n".join(recent_lines)
+                    if len(tail_text) > budget:
+                        tail_text = "…" + tail_text[-(budget - 1):]
+                    worker_output = f"{header_text}\n\n{tail_header}{tail_text}"
+                else:
+                    worker_output = header_text[:_ERROR_REPORT_MAX_OUTPUT_CHARS]
+            else:
+                worker_output = worker_output[:_ERROR_REPORT_MAX_OUTPUT_CHARS]
+
+        try:
+            from scripts.herdr_coordinator import trigger_brain_completion_report
+
+            trigger_brain_completion_report(
+                agent=worker.worker_id,
+                display_title=worker.name,
+                task_prompt=worker.task_prompt,
+                worker_output=worker_output,
+                is_error=True,
+            )
+        except Exception:
+            pass
+
     def _run_worker_lifecycle(
         self,
         worker: ResidentAcpWorker,
@@ -920,6 +987,7 @@ class WorkerManager:
                 summary=f"啟動失敗：{exc}",
                 live_preview=f"啟動失敗：{exc}",
             )
+            self._report_worker_error(worker, f"Worker 啟動失敗：{exc}")
             return
 
         full_prompt = initial_prompt
@@ -948,6 +1016,7 @@ class WorkerManager:
                     summary=f"執行錯誤：{exc}",
                     live_preview=f"執行錯誤：{exc}",
                 )
+                self._report_worker_error(worker, f"Worker 執行錯誤：{exc}")
                 return
 
             reply = turn.get("reply") or ""
@@ -1036,6 +1105,10 @@ class WorkerManager:
                             question_text=f"⚠️ 分支 `{worker.worktree_branch}` 合流衝突，請主人介入",
                             summary=worker.summary,
                         )
+                        self._report_worker_error(
+                            worker,
+                            f"Worktree 自動合流衝突（分支 {worker.worktree_branch}）：{merge_res.get('error', '')}",
+                        )
                         return
                     if merge_res.get("head_commit"):
                         worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
@@ -1104,6 +1177,7 @@ class WorkerManager:
                     summary=worker.summary,
                     live_preview=f"⚠️ 收尾異常：{str(exc)[:80]}",
                 )
+                self._report_worker_error(worker, f"任務收尾流程異常：{exc}")
                 return
     def relay_to_worker(self, worker_id: str, answer: str, fallback_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Send an answer or follow-up prompt directly to a resident (or resumable) worker."""
@@ -1151,6 +1225,7 @@ class WorkerManager:
                     question_text=f"❌ 續派失敗：{exc}",
                     summary=f"續派失敗：{exc}",
                 )
+                self._report_worker_error(worker, f"續派執行失敗：{exc}")
 
         threading.Thread(target=_follow_up, daemon=True, name=f"worker-relay-{worker_id}").start()
         return {"success": True, "worker_id": worker_id, "session_id": worker.session_id}

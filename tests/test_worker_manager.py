@@ -818,3 +818,246 @@ def test_run_worker_lifecycle_isolates_ios_package_spawn_failure(tmp_path, monke
     assert updated_item is not None
     assert updated_item["status"] == "completed"
     assert any("自動排程 iOS 正式打包異常" in line for line in w.event_log)
+
+
+@pytest.mark.parametrize(
+    "error_path,expected_keyword",
+    [
+        ("start_failed", "Worker 啟動失敗：acp bootstrap failed"),
+        ("run_prompt_failed", "Worker 執行錯誤：ACP connection dropped"),
+        ("merge_conflict", "Worktree 自動合流衝突"),
+        ("finalize_exception", "任務收尾流程異常：post-merge hook crashed"),
+    ],
+)
+def test_worker_lifecycle_error_paths_trigger_brain_error_report(
+    tmp_path,
+    monkeypatch,
+    error_path,
+    expected_keyword,
+):
+    """驗證 start 失敗、run_prompt 異常、worktree 合流衝突與收尾流程異常皆統一呼叫主大腦異常回報並附帶診斷上下文"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    wm = WorkerManager(idle_timeout_seconds=60)
+
+    w = ResidentAcpWorker(
+        worker_id=f"w-err-{error_path}",
+        cwd=str(tmp_path),
+        orig_cwd=str(tmp_path),
+        repo_cwd=str(tmp_path),
+        worktree_branch="feat/error-report-test",
+        backlog_id="b9afa113e510",
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name=f"異常測試-{error_path}",
+        task_title="異常回報驗證",
+        task_prompt="實作 Worker 異常主動回報",
+        criteria="通過測試",
+        auto_review=True,
+    )
+    for i in range(1, 21):
+        w._append_log(f"exec-step-{i:02d}")
+
+    report_calls = []
+
+    def _capture_report(**kwargs):
+        report_calls.append(kwargs)
+        return True
+
+    start_mock = MagicMock(
+        side_effect=RuntimeError("acp bootstrap failed") if error_path == "start_failed" else None,
+        return_value="sess-err",
+    )
+    run_prompt_mock = MagicMock(
+        side_effect=RuntimeError("ACP connection dropped") if error_path == "run_prompt_failed" else None,
+        return_value={"reply": "已完成實作", "tool_calls": ["edit"]},
+    )
+    merge_kwargs = (
+        {"side_effect": RuntimeError("post-merge hook crashed")}
+        if error_path == "finalize_exception"
+        else {"return_value": {"success": False, "error": "CONFLICT in worker_manager.py"}}
+    )
+
+    with patch.object(w, "start", start_mock), \
+         patch.object(w, "run_prompt", run_prompt_mock), \
+         patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+         patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "PASS", "feedback": "", "summary": "OK"}), \
+         patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", **merge_kwargs), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=_capture_report):
+        wm._run_worker_lifecycle(w, "實作 Worker 異常主動回報")
+
+    assert len(report_calls) == 1
+    rep = report_calls[0]
+    assert rep["agent"] == w.worker_id
+    assert rep["display_title"] == w.name
+    assert rep["task_prompt"] == w.task_prompt
+    assert rep["is_error"] is True
+
+    output = rep["worker_output"]
+    assert expected_keyword in output
+    assert "b9afa113e510" in output
+    assert "exec-step-20" in output
+    assert "exec-step-01" not in output  # 僅附帶最後約 15 行執行紀錄
+
+    # 狀態同步與不自動重跑檢查
+    pending = app_main._load_pending_actions()
+    action = next(x for x in pending if x.get("agent") == w.worker_id)
+    assert action["status"] == "needs_attention"
+
+    if error_path == "start_failed":
+        assert start_mock.call_count == 1
+        assert run_prompt_mock.call_count == 0
+        assert w.status == "closed"
+        assert w.close_reason == "error"
+    elif error_path == "run_prompt_failed":
+        assert run_prompt_mock.call_count == 1
+        assert w.status == "closed"
+        assert w.close_reason == "error"
+    elif error_path == "merge_conflict":
+        assert "CONFLICT in worker_manager.py" in output
+        assert "feat/error-report-test" in output
+        assert w.status == "idle"
+    elif error_path == "finalize_exception":
+        assert w.status == "idle"
+
+
+def test_relay_to_worker_failure_triggers_brain_error_report(tmp_path, monkeypatch):
+    """驗證 relay_to_worker 續派執行失敗時關閉 Worker、同步 needs_attention 並觸發主大腦異常回報"""
+    import threading
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    wm = WorkerManager(idle_timeout_seconds=60)
+
+    w = ResidentAcpWorker(
+        worker_id="w-relay-fail-1",
+        cwd=str(tmp_path),
+        backlog_id="b9afa113e510",
+        engine="omp",
+        worker_role="backlog",
+        origin="main_brain",
+        name="續派失敗測試",
+        task_title="續派失敗測試",
+        task_prompt="請接續修復測試",
+    )
+    w.session_id = "sess-resume-1"
+    w.session_alive = False
+    for i in range(1, 19):
+        w._append_log(f"relay-log-{i:02d}")
+
+    with wm._lock:
+        wm._workers[w.worker_id] = w
+
+    done_evt = threading.Event()
+    report_calls = []
+
+    def _capture_report(**kwargs):
+        report_calls.append(kwargs)
+        done_evt.set()
+        return True
+
+    with patch.object(w, "start", side_effect=RuntimeError("resume session broken")) as mock_start, \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=_capture_report):
+        res = wm.relay_to_worker(w.worker_id, "繼續執行方案 A")
+        assert res["success"] is True
+        assert done_evt.wait(timeout=3.0), "expected error report callback from relay thread"
+
+    assert mock_start.call_count == 1
+    assert w.status == "closed"
+    assert w.close_reason == "error"
+    assert len(report_calls) == 1
+    rep = report_calls[0]
+    assert rep["agent"] == w.worker_id
+    assert rep["is_error"] is True
+    assert "續派執行失敗：resume session broken" in rep["worker_output"]
+    assert "b9afa113e510" in rep["worker_output"]
+    assert "relay-log-18" in rep["worker_output"]
+    assert "relay-log-01" not in rep["worker_output"]
+
+    pending = app_main._load_pending_actions()
+    action = next(x for x in pending if x.get("agent") == w.worker_id)
+    assert action["status"] == "needs_attention"
+
+
+def test_report_worker_error_omits_backlog_id_when_absent_and_falls_back_to_stderr(tmp_path, monkeypatch):
+    """無 backlog_id 時不顯示關聯欄位；event_log 僅剩關閉紀錄時回退擷取 stderr 尾端最後 15 行"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    wm = WorkerManager(idle_timeout_seconds=60)
+
+    w = ResidentAcpWorker(
+        worker_id="w-stderr-fallback",
+        cwd=str(tmp_path),
+        engine="agy",
+        name="無 backlog 測試",
+        task_prompt="檢查 stderr 回退",
+    )
+    stderr_dir = tmp_path / "worker_logs"
+    stderr_dir.mkdir(parents=True, exist_ok=True)
+    stderr_file = stderr_dir / f"{w.worker_id}.stderr.log"
+    stderr_file.write_text(
+        "\n".join(f"stderr-line-{i:02d}" for i in range(1, 21)) + "\n",
+        encoding="utf-8",
+    )
+
+    report_calls = []
+    with patch.object(w, "start", side_effect=RuntimeError("exit code 1")), \
+         patch("scripts.herdr_coordinator.trigger_brain_completion_report", side_effect=lambda **kw: report_calls.append(kw) or True):
+        wm._run_worker_lifecycle(w, "檢查 stderr 回退")
+
+    assert len(report_calls) == 1
+    output = report_calls[0]["worker_output"]
+    assert "backlog_id" not in output
+    assert "stderr-line-20" in output
+    assert "stderr-line-06" in output
+    assert "stderr-line-01" not in output
+
+
+def test_manual_close_and_idle_timeout_stay_silent_without_brain_error_report(tmp_path, monkeypatch):
+    """手動關閉（close_worker）與閒置逾時（idle_timeout）自動回收維持靜默，絕不觸發異常回報"""
+    import main as app_main
+    from worker_manager import ResidentAcpWorker, WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    wm = WorkerManager(idle_timeout_seconds=60)
+
+    w_idle = ResidentAcpWorker(
+        worker_id="w-silent-idle",
+        cwd=str(tmp_path),
+        engine="agy",
+        name="閒置測試",
+        idle_timeout_seconds=60,
+    )
+    w_idle.session_alive = True
+    w_idle.mark_idle()
+
+    w_manual = ResidentAcpWorker(
+        worker_id="w-silent-manual",
+        cwd=str(tmp_path),
+        engine="agy",
+        name="手動關閉測試",
+        idle_timeout_seconds=600,
+    )
+    w_manual.session_alive = True
+    w_manual.mark_idle()
+
+    with wm._lock:
+        wm._workers[w_idle.worker_id] = w_idle
+        wm._workers[w_manual.worker_id] = w_manual
+
+    with patch("scripts.herdr_coordinator.trigger_brain_completion_report") as spy_report:
+        reaped = wm.reap_idle_workers(now_ts=time.time() + 120)
+        assert reaped == ["w-silent-idle"]
+        assert w_idle.close_reason == "idle_timeout"
+        close_res = wm.close_worker("w-silent-manual", reason="manual_close")
+        assert close_res["success"] is True
+        assert close_res["close_reason"] == "manual_close"
+        assert w_manual.close_reason == "manual_close"
+
+    spy_report.assert_not_called()
