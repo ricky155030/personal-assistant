@@ -231,3 +231,61 @@ def test_brain_router_preserves_purified_reply_and_thought_in_history(tmp_path):
     mock_log.assert_called_once()
     assert mock_log.call_args.args[1] == "最終純淨回覆"
     assert mock_log.call_args.kwargs["metadata"]["thought"] == "過渡旁白"
+
+
+def test_brain_router_quick_replies_guard_and_empty_meta(tmp_path):
+    class _NoMetaEngine(BaseBrainEngine):
+        engine_id = "omp"
+        display_name = "OMP"
+        handles_own_postprocess = False
+
+        def __init__(self, reply_text: str, preset_qr=None):
+            self._reply_text = reply_text
+            self._preset_qr = preset_qr
+
+        def start(self, force_new_session: bool = False) -> None: ...
+        def stop(self) -> None: ...
+        def restart(self, force_new_session: bool = True) -> None: ...
+        def cancel_active_turns(self, level=None) -> dict: return {}
+        def compact_session(self, timeout: float = 45.0) -> dict: return {}
+        def get_status(self) -> dict: return {}
+        def get_available_models(self) -> list[dict]: return [{"id": "m1", "label": "M1"}]
+
+        def send_query_stream(self, query, media=None, level=None, model_override=None):
+            yield ("text", self._reply_text)
+            res = {"status": "OK", "clean_reply": self._reply_text}
+            if self._preset_qr is not None:
+                res["quick_replies"] = self._preset_qr
+            return res
+
+    def _run_turn(engine: BaseBrainEngine):
+        router = BrainRouter(prefs_path=tmp_path / "prefs.json", history_path=tmp_path / "h.jsonl")
+        router.register_engine(engine)
+        router.select_engine("omp", "m1")
+        gen = router.send_query_stream("測試")
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop_ex:
+            return stop_ex.value
+
+    with patch("brain_engine.memory_manager.log_interaction", return_value=88), patch(
+        "agy_singleton.extract_quick_replies", return_value=["繼續查看"]
+    ) as mock_extract:
+        # 1. meta 為空時仍應正常抽取 quick_replies
+        res_empty_meta = _run_turn(_NoMetaEngine("要幫您繼續嗎？"))
+        assert res_empty_meta["quick_replies"] == ["繼續查看"]
+        assert res_empty_meta["metadata"]["quick_replies"] == ["繼續查看"]
+        mock_extract.assert_called_once_with("要幫您繼續嗎？", "測試")
+
+        # 2. clean_reply 為空時不應誤呼叫 extract_quick_replies
+        mock_extract.reset_mock()
+        res_empty_reply = _run_turn(_NoMetaEngine(""))
+        assert "quick_replies" not in res_empty_reply
+        mock_extract.assert_not_called()
+
+        # 3. 引擎已回傳 quick_replies 時不應覆寫
+        mock_extract.reset_mock()
+        res_preset = _run_turn(_NoMetaEngine("完成設定", preset_qr=["引擎自帶選項"]))
+        assert res_preset["quick_replies"] == ["引擎自帶選項"]
+        mock_extract.assert_not_called()

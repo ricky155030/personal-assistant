@@ -539,6 +539,8 @@ class BrainRouter:
             turn_result["clean_reply"] = clean_reply
             if meta:
                 turn_result["metadata"] = meta
+
+            if clean_reply and "quick_replies" not in turn_result:
                 try:
                     from agy_singleton import extract_quick_replies
                     qr = extract_quick_replies(clean_reply, raw_clean_query)
@@ -546,7 +548,6 @@ class BrainRouter:
                         turn_result["quick_replies"] = qr
                 except Exception:
                     pass
-
             if turn_result.get("quick_replies"):
                 meta["quick_replies"] = turn_result["quick_replies"]
                 turn_result["metadata"] = meta
