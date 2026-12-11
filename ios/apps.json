@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.16.3",
+          "buildVersion": "330",
+          "date": "2026-12-11T01:24:26Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.3/MacMiniAssistant.ipa",
+          "size": 4559754,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.16.2",
-          "buildVersion": "328",
-          "date": "2026-12-11T01:01:38Z",
+          "buildVersion": "329",
+          "date": "2026-12-11T01:24:02Z",
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.2/MacMiniAssistant.ipa",
-          "size": 4559755,
+          "size": 4559754,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.32/MacMiniAssistant.ipa",
           "size": 6517996,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.13.31",
-          "buildVersion": "310",
-          "date": "2026-12-09T16:46:12Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.13.31/MacMiniAssistant.ipa",
-          "size": 6517997,
           "minOSVersion": "17.0"
         }
       ]
