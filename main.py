@@ -2418,8 +2418,9 @@ class BrowserTakeoverRequest(BaseModel):
     port: Optional[int] = None
     target_id: Optional[str] = None
     reason: str = "iOS 端人工接手操作"
-
-
+    container_width: Optional[float] = None
+    container_height: Optional[float] = None
+    aspect_ratio: Optional[float] = None
 class BrowserCloseSessionRequest(BaseModel):
     session_id: Optional[str] = None
     port: Optional[int] = None
@@ -2545,10 +2546,10 @@ async def get_browser_screencast_frame(
     target_id: Optional[str] = None,
     quality: int = 60,
     max_width: int = 1024,
-    max_height: int = 768,
+    max_height: int = 2400,
     _authorized: bool = Depends(verify_token),
 ):
-    """啟動 CDP Page.startScreencast 擷取並回傳最新壓縮畫格與實際 Viewport 寬高"""
+    """啟動 CDP Page.startScreencast 擷取並回傳最新壓縮畫格與實際 Viewport 寬高（支援直立高解析度）"""
     eff_port, eff_target = _parse_browser_session_id(session_id, port, target_id)
     client = _get_browser_relay_client(eff_port)
     try:
@@ -2561,8 +2562,6 @@ async def get_browser_screencast_frame(
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"瀏覽器畫面擷取失敗: {exc}")
-
-
 @app.post("/api/browser/screencast/stop")
 async def stop_browser_screencast(
     payload: Optional[BrowserTakeoverRequest] = None,
@@ -2615,10 +2614,17 @@ async def pause_browser_for_takeover(
     payload: BrowserTakeoverRequest,
     _authorized: bool = Depends(verify_token),
 ):
-    """進入人工接手模式：暫停背景自動化步驟並聚焦目標分頁"""
+    """進入人工接手模式：暫停背景自動化步驟、聚焦目標分頁並依手機容器比例套用 1024px 桌面直向 Viewport"""
     eff_port, eff_target = _parse_browser_session_id(payload.session_id, payload.port, payload.target_id)
     client = _get_browser_relay_client(eff_port)
-    st = await asyncio.to_thread(client.pause_for_takeover, tab=eff_target, reason=payload.reason)
+    st = await asyncio.to_thread(
+        client.pause_for_takeover,
+        tab=eff_target,
+        reason=payload.reason,
+        container_width=payload.container_width,
+        container_height=payload.container_height,
+        aspect_ratio=payload.aspect_ratio,
+    )
     return {"ok": True, "takeover": st}
 
 
@@ -2627,16 +2633,15 @@ async def resume_browser_from_takeover(
     payload: Optional[BrowserTakeoverRequest] = None,
     _authorized: bool = Depends(verify_token),
 ):
-    """結束人工接手並交還控制權給助理，停止 Screencast 並恢復背景腳本"""
-    eff_port, _ = _parse_browser_session_id(
+    """結束人工接手並交還控制權給助理，清除 Viewport 覆寫、停止 Screencast 並恢復背景腳本（保留新分頁）"""
+    eff_port, eff_target = _parse_browser_session_id(
         payload.session_id if payload else None,
         payload.port if payload else None,
         payload.target_id if payload else None,
     )
     client = _get_browser_relay_client(eff_port)
-    st = await asyncio.to_thread(client.resume_from_takeover, True)
+    st = await asyncio.to_thread(client.resume_from_takeover, True, tab=eff_target)
     return {"ok": True, "takeover": st}
-
 
 @app.post("/api/memory/sync-now")
 async def trigger_memory_sync():

@@ -559,40 +559,147 @@ class ChromeAssistantClient:
         os.replace(tmp_p, self.takeover_state_file)
         return state
 
-    def pause_for_takeover(self, tab: Optional[str] = None, reason: str = "人工接手操作") -> Dict[str, Any]:
-        """進入人工接手模式：暫停背景自動化步驟，並視需要將目標分頁帶到前景"""
+    @staticmethod
+    def compute_desktop_portrait_viewport(
+        container_width: Optional[float] = None,
+        container_height: Optional[float] = None,
+        aspect_ratio: Optional[float] = None,
+    ) -> Tuple[int, int]:
+        """依手機互動容器比例換算邏輯寬度固定 1024px 的桌面直向解析度 (width=1024, height=round(1024 * h / w))"""
+        target_w = 1024
+        ratio: Optional[float] = None
+        try:
+            cw = float(container_width) if container_width is not None else 0.0
+            ch = float(container_height) if container_height is not None else 0.0
+            if cw > 0 and ch > 0:
+                ratio = ch / cw
+        except (TypeError, ValueError):
+            ratio = None
+        if ratio is None and aspect_ratio is not None:
+            try:
+                ar = float(aspect_ratio)
+                if ar > 0:
+                    # aspect_ratio 支援 w/h (如 0.5625) 或 h/w (如 1.78)
+                    ratio = (1.0 / ar) if ar < 1.0 else ar
+            except (TypeError, ValueError):
+                ratio = None
+        if ratio is None or ratio <= 0:
+            # 預設 iPhone 常見直立比例 (~9:16)
+            target_h = 1820
+        else:
+            target_h = int(round(target_w * ratio))
+        target_h = max(768, min(2600, target_h))
+        return (target_w, target_h)
+
+    def _apply_viewport_override(self, target_id: str, width: int, height: int) -> bool:
+        """透過 CDP Emulation.setDeviceMetricsOverride 設定桌面直向 Viewport (mobile=False)"""
+        if not target_id or not self.is_running():
+            return False
+        try:
+            with self.connect_target(str(target_id), timeout=6.0) as session:
+                session.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": int(width),
+                        "height": int(height),
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                    },
+                    timeout=4.0,
+                )
+            self._update_stream_cache(
+                str(target_id),
+                {"viewport_width": int(width), "viewport_height": int(height)},
+            )
+            return True
+        except Exception:
+            return False
+
+    def _clear_viewport_override(self, target_id: Optional[str]) -> bool:
+        """清除 CDP Emulation.setDeviceMetricsOverride 恢復原桌面視窗比例"""
+        if not target_id or not self.is_running():
+            return False
+        try:
+            with self.connect_target(str(target_id), timeout=6.0) as session:
+                session.send("Emulation.clearDeviceMetricsOverride", timeout=4.0)
+            key = self._stream_key(str(target_id))
+            with self._stream_lock:
+                if key in self._stream_cache:
+                    self._stream_cache[key].pop("viewport_width", None)
+                    self._stream_cache[key].pop("viewport_height", None)
+                    self._stream_cache[key]["updated_at"] = 0.0
+            return True
+        except Exception:
+            return False
+
+    def pause_for_takeover(
+        self,
+        tab: Optional[str] = None,
+        reason: str = "人工接手操作",
+        container_width: Optional[float] = None,
+        container_height: Optional[float] = None,
+        aspect_ratio: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """進入人工接手模式：暫停背景自動化步驟、聚焦目標分頁，並依手機比例套用 1024px 桌面直向 Viewport"""
         tid: Optional[str] = None
+        target_url = ""
+        target_title = ""
+        target_w, target_h = self.compute_desktop_portrait_viewport(
+            container_width=container_width,
+            container_height=container_height,
+            aspect_ratio=aspect_ratio,
+        )
         if self.is_running():
             try:
-                tid = self._pick_target(tab).get("id")
+                picked = self._pick_target(tab)
+                tid = picked.get("id")
+                target_url = str(picked.get("url") or "")
+                target_title = str(picked.get("title") or "")
                 if tid:
                     self.activate_target(tid)
+                    self._apply_viewport_override(tid, target_w, target_h)
+                    # 若已有背景 Screencast worker 以舊解析度運行，重啟以套用直立高解析度
+                    key = self._stream_key(tid)
+                    with self._stream_lock:
+                        old_worker = self._stream_workers.pop(key, None)
+                        if old_worker and old_worker.get("stop_event"):
+                            old_worker["stop_event"].set()
+                        if key in self._stream_cache:
+                            self._stream_cache[key]["updated_at"] = 0.0
             except Exception:
                 tid = None
         state = {
             "active": True,
             "port": self.port,
             "tab_id": tid,
+            "target_id": tid,
+            "session_id": f"{self.port}:{tid}" if tid else None,
+            "url": target_url,
+            "title": target_title,
+            "viewport_width": target_w,
+            "viewport_height": target_h,
             "reason": str(reason or "人工接手操作").strip(),
             "paused_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "resumed_at": None,
         }
         return self._write_takeover_state(state)
 
-    def resume_from_takeover(self, stop_screencast: bool = True) -> Dict[str, Any]:
-        """結束人工接手並交還控制權給助理，恢復背景自動化"""
+    def resume_from_takeover(self, stop_screencast: bool = True, tab: Optional[str] = None) -> Dict[str, Any]:
+        """結束人工接手並交還控制權給助理，清除 Viewport 覆寫、停止 Screencast 並保留新分頁不關閉"""
         cur = self._read_takeover_state()
-        tid = cur.get("tab_id")
-        if stop_screencast and tid and self.is_running():
-            try:
-                with self.connect_target(str(tid), timeout=5.0) as session:
-                    session.send("Page.stopScreencast", timeout=3.0)
-            except Exception:
-                pass
+        tid = cur.get("tab_id") or (str(tab).strip() if tab else None)
+        if tid and self.is_running():
+            self._clear_viewport_override(str(tid))
+            if stop_screencast:
+                self.stop_screencast(tab=str(tid))
         state = {
             "active": False,
             "port": self.port,
             "tab_id": tid,
+            "target_id": tid,
+            "session_id": f"{self.port}:{tid}" if tid else None,
+            "url": cur.get("url") or "",
+            "title": cur.get("title") or "",
             "reason": "",
             "paused_at": cur.get("paused_at"),
             "resumed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -612,8 +719,8 @@ class ChromeAssistantClient:
             waited = True
             time.sleep(max(0.05, float(poll_interval)))
 
-    def _encode_jpeg_60(self, raw_bytes: bytes, max_width: int = 960) -> bytes:
-        """將原始 PNG/JPEG 影像壓縮為 JPEG（60% 畫質），供輕量縮圖與畫格傳輸"""
+    def _encode_jpeg_60(self, raw_bytes: bytes, max_width: int = 1024, max_height: Optional[int] = None) -> bytes:
+        """將原始 PNG/JPEG 影像壓縮為 JPEG（60% 畫質），支援直立高解析度不裁切"""
         if not raw_bytes:
             return b""
         try:
@@ -622,15 +729,20 @@ class ChromeAssistantClient:
 
             with Image.open(BytesIO(raw_bytes)) as img:
                 rgb = img.convert("RGB")
+                scale = 1.0
                 if max_width and rgb.width > max_width:
-                    new_h = max(1, int(round(rgb.height * (max_width / float(rgb.width)))))
-                    rgb = rgb.resize((max_width, new_h), Image.Resampling.LANCZOS)
+                    scale = min(scale, max_width / float(rgb.width))
+                if max_height and rgb.height > max_height:
+                    scale = min(scale, max_height / float(rgb.height))
+                if scale < 1.0:
+                    new_w = max(1, int(round(rgb.width * scale)))
+                    new_h = max(1, int(round(rgb.height * scale)))
+                    rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
                 out = BytesIO()
                 rgb.save(out, format="JPEG", quality=60, optimize=True)
                 return out.getvalue()
         except Exception:
             return raw_bytes
-
     def capture_jpeg_thumbnail(
         self,
         tab: Optional[str] = None,
@@ -867,7 +979,7 @@ class ChromeAssistantClient:
                                     pass
                             if frame_data:
                                 raw_bytes = base64.b64decode(frame_data)
-                                jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width)
+                                jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width, max_height=max_height)
                                 if jpeg_bytes:
                                     try:
                                         out_p.write_bytes(jpeg_bytes)
@@ -895,19 +1007,92 @@ class ChromeAssistantClient:
                 if self._stream_workers.get(key) is worker_meta:
                     self._stream_workers.pop(key, None)
 
+    def _detect_and_adopt_new_popup_target(
+        self,
+        source_tid: str,
+        before_ids: set,
+        quality: int = 60,
+        max_width: int = 1024,
+        max_height: int = 2400,
+    ) -> Optional[Dict[str, Any]]:
+        """偵測由 target=_blank 彈出之新分頁，並自動切換人工接手與 Screencast 串流焦點至該新分頁"""
+        try:
+            targets = self.list_targets()
+        except Exception:
+            return None
+        new_pages = [
+            t for t in targets
+            if t.get("type") == "page"
+            and t.get("id")
+            and str(t.get("id")) != str(source_tid)
+            and str(t.get("id")) not in before_ids
+        ]
+        if not new_pages:
+            return None
+        new_target = new_pages[-1]
+        new_tid = str(new_target["id"])
+        new_url = str(new_target.get("url") or "")
+        new_title = str(new_target.get("title") or "")
+
+        try:
+            self.activate_target(new_tid)
+        except Exception:
+            pass
+
+        cur_takeover = self._read_takeover_state()
+        vw = int(cur_takeover.get("viewport_width") or 0)
+        vh = int(cur_takeover.get("viewport_height") or 0)
+        if vw <= 0 or vh <= 0:
+            cached_vp = self._get_cached_viewport(source_tid)
+            if cached_vp:
+                vw, vh = cached_vp
+        if cur_takeover.get("active") and vw > 0 and vh > 0:
+            self._apply_viewport_override(new_tid, vw, vh)
+
+        # 停止舊分頁串流 worker 並切換至新分頁串流 worker
+        old_key = self._stream_key(source_tid)
+        with self._stream_lock:
+            old_worker = self._stream_workers.pop(old_key, None)
+            if old_worker and old_worker.get("stop_event"):
+                old_worker["stop_event"].set()
+        self._ensure_screencast_worker(new_tid, quality=quality, max_width=max_width, max_height=max_height)
+
+        if cur_takeover.get("active"):
+            updated_takeover = dict(cur_takeover)
+            updated_takeover["tab_id"] = new_tid
+            updated_takeover["target_id"] = new_tid
+            updated_takeover["session_id"] = f"{self.port}:{new_tid}"
+            if new_url:
+                updated_takeover["url"] = new_url
+            if new_title:
+                updated_takeover["title"] = new_title
+            self._write_takeover_state(updated_takeover)
+
+        return {
+            "target_id": new_tid,
+            "session_id": f"{self.port}:{new_tid}",
+            "url": new_url,
+            "title": new_title,
+            "switched": True,
+        }
+
     def capture_screencast_frame(
         self,
         tab: Optional[str] = None,
         format: str = "jpeg",
         quality: int = 60,
         max_width: int = 1024,
-        max_height: int = 768,
+        max_height: int = 2400,
         every_nth_frame: int = 1,
         ack_frame: bool = True,
     ) -> Dict[str, Any]:
-        """優先秒讀常駐 Screencast 畫格快取並維持背景串流；冷啟動時擷取首幀並啟動背景常駐串流"""
+        """優先秒讀常駐 Screencast 畫格快取並維持背景串流；若接手中已切換至新彈出分頁則自動跟隨新分頁"""
         self.ensure_chrome()
-        target = self._pick_target(tab)
+        takeover_st = self._read_takeover_state()
+        effective_tab = tab
+        if takeover_st.get("active") and takeover_st.get("tab_id"):
+            effective_tab = str(takeover_st["tab_id"])
+        target = self._pick_target(effective_tab)
         tid = target["id"]
         key = self._stream_key(tid)
         self._ensure_screencast_worker(tid, quality=quality, max_width=max_width, max_height=max_height)
@@ -921,6 +1106,7 @@ class ChromeAssistantClient:
                 "port": self.port,
                 "instance": "patrol" if self.port == PATROL_CDP_PORT else "interactive",
                 "target_id": tid,
+                "session_id": f"{self.port}:{tid}",
                 "url": cached.get("url") or target.get("url", ""),
                 "title": cached.get("title") or target.get("title", ""),
                 "viewport_width": max(1, int(cached.get("viewport_width") or 1280)),
@@ -929,7 +1115,7 @@ class ChromeAssistantClient:
                 "quality": 60,
                 "frame_b64": cached["frame_b64"],
                 "thumbnail_path": cached.get("thumbnail_path"),
-                "takeover": self._read_takeover_state(),
+                "takeover": takeover_st,
             }
 
         with self.connect_target(tid, timeout=15.0) as session:
@@ -948,7 +1134,7 @@ class ChromeAssistantClient:
 
         out_p = self.thumb_cache_dir / f"stream_{self.port}_{tid}.jpg"
         raw_bytes = base64.b64decode(frame_data) if frame_data else b""
-        jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width)
+        jpeg_bytes = self._encode_jpeg_60(raw_bytes, max_width=max_width, max_height=max_height)
         if jpeg_bytes:
             out_p.write_bytes(jpeg_bytes)
             b64_out = base64.b64encode(jpeg_bytes).decode("ascii")
@@ -977,6 +1163,7 @@ class ChromeAssistantClient:
             "port": self.port,
             "instance": "patrol" if self.port == PATROL_CDP_PORT else "interactive",
             "target_id": tid,
+            "session_id": f"{self.port}:{tid}",
             "url": cur_url,
             "title": cur_title,
             "viewport_width": vw,
@@ -985,7 +1172,7 @@ class ChromeAssistantClient:
             "quality": 60,
             "frame_b64": b64_out,
             "thumbnail_path": str(out_p) if jpeg_bytes else None,
-            "takeover": self._read_takeover_state(),
+            "takeover": takeover_st,
         }
 
     def stop_screencast(self, tab: Optional[str] = None) -> Dict[str, Any]:
@@ -1019,21 +1206,35 @@ class ChromeAssistantClient:
         click_count: int = 1,
         button: str = "left",
     ) -> Dict[str, Any]:
-        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），優先複用快取 Viewport 寬高與現有 Screencast Target 零阻塞注入"""
+        """接收 0.0~1.0 相對座標（或鍵盤/文字輸入），優先複用快取 Viewport 寬高與現有 Screencast Target 零阻塞注入；點擊開啟新分頁時自動追蹤切換"""
         op = (kind or "click").strip().lower()
         fast_path_op = op in ("click", "long_press", "press", "scroll", "wheel")
+        takeover_st = self._read_takeover_state()
         raw_tab = str(tab).strip() if tab is not None else ""
+        if takeover_st.get("active") and takeover_st.get("tab_id"):
+            raw_tab = str(takeover_st["tab_id"]).strip()
         has_active_stream = bool(raw_tab and self._has_active_screencast(raw_tab))
 
         if fast_path_op and has_active_stream:
             tid = raw_tab
         else:
             self.ensure_chrome()
-            tid = self._pick_target(tab)["id"]
+            tid = self._pick_target(raw_tab or tab)["id"]
             if not has_active_stream:
                 has_active_stream = self._has_active_screencast(tid)
 
         cached_vp = self._get_cached_viewport(tid)
+        before_page_ids: Optional[set] = None
+        if op in ("click", "long_press", "press") and takeover_st.get("active"):
+            try:
+                before_page_ids = {
+                    str(t.get("id"))
+                    for t in self.list_targets()
+                    if t.get("type") == "page" and t.get("id")
+                }
+            except Exception:
+                before_page_ids = None
+
         if op in ("click", "long_press", "press") and not has_active_stream:
             try:
                 self.activate_target(tid)
@@ -1058,7 +1259,32 @@ class ChromeAssistantClient:
                     cached_viewport=cached_vp,
                 )
                 self._update_stream_cache(tid, {"viewport_width": res["viewport_width"], "viewport_height": res["viewport_height"]})
-                return {**res, "kind": op, "target_id": tid, "port": self.port}
+                active_tid = tid
+                switched_info: Optional[Dict[str, Any]] = None
+                if before_page_ids is not None:
+                    for wait_step in (0.12, 0.18):
+                        time.sleep(wait_step)
+                        switched_info = self._detect_and_adopt_new_popup_target(
+                            source_tid=tid,
+                            before_ids=before_page_ids,
+                            max_width=res["viewport_width"],
+                            max_height=max(2400, res["viewport_height"]),
+                        )
+                        if switched_info and switched_info.get("target_id"):
+                            active_tid = str(switched_info["target_id"])
+                            break
+                out: Dict[str, Any] = {
+                    **res,
+                    "kind": op,
+                    "target_id": active_tid,
+                    "session_id": f"{self.port}:{active_tid}",
+                    "port": self.port,
+                }
+                if switched_info:
+                    out["switched_tab"] = True
+                    out["url"] = switched_info.get("url") or ""
+                    out["title"] = switched_info.get("title") or ""
+                return out
             if op in ("scroll", "wheel"):
                 rx = 0.5 if x is None else float(x)
                 ry = 0.5 if y is None else float(y)
@@ -1070,16 +1296,14 @@ class ChromeAssistantClient:
                     cached_viewport=cached_vp,
                 )
                 self._update_stream_cache(tid, {"viewport_width": res["viewport_width"], "viewport_height": res["viewport_height"]})
-                return {**res, "kind": op, "target_id": tid, "port": self.port}
+                return {**res, "kind": op, "target_id": tid, "session_id": f"{self.port}:{tid}", "port": self.port}
             if op == "text":
                 session.insert_text(str(text or ""))
-                return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
+                return {"ok": True, "kind": op, "target_id": tid, "session_id": f"{self.port}:{tid}", "port": self.port}
             if op == "key":
                 session.press_key(str(key or "Enter"))
-                return {"ok": True, "kind": op, "target_id": tid, "port": self.port}
+                return {"ok": True, "kind": op, "target_id": tid, "session_id": f"{self.port}:{tid}", "port": self.port}
             raise ValueError(f"不支援的輸入類型: {kind}")
-
-    @staticmethod
     def normalize_navigation_url(raw_input: str) -> str:
         """將網址或搜尋關鍵字正規化：非網址字串自動轉為 Google 搜尋 URL"""
         text = (raw_input or "").strip()

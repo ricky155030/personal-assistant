@@ -239,11 +239,16 @@ public struct BrowserTakeoverState: Codable, Equatable {
     public var active: Bool
     public var port: Int?
     public var tab_id: String?
+    public var target_id: String?
+    public var session_id: String?
+    public var url: String?
+    public var title: String?
+    public var viewport_width: Int?
+    public var viewport_height: Int?
     public var reason: String?
     public var paused_at: String?
     public var resumed_at: String?
 }
-
 public struct BrowserSessionInfo: Codable, Equatable, Identifiable {
     public var session_id: String
     public var target_id: String
@@ -295,6 +300,7 @@ public struct BrowserScreencastFrame: Codable, Equatable {
     public var port: Int
     public var instance: String?
     public var target_id: String
+    public var session_id: String?
     public var url: String
     public var title: String
     public var viewport_width: Int
@@ -306,6 +312,18 @@ public struct BrowserScreencastFrame: Codable, Equatable {
     public var takeover: BrowserTakeoverState?
 }
 
+public struct BrowserInputDispatchResponse: Codable, Equatable {
+    public var ok: Bool
+    public var kind: String?
+    public var port: Int?
+    public var target_id: String?
+    public var session_id: String?
+    public var switched_tab: Bool?
+    public var url: String?
+    public var title: String?
+    public var viewport_width: Int?
+    public var viewport_height: Int?
+}
 public struct TurnMetadata: Codable, Equatable {
     public var model: String?
     public var thinking_level: String?

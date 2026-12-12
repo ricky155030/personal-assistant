@@ -1692,7 +1692,7 @@ public final class MacMiniAPIClient {
         sessionId: String,
         quality: Int = 60,
         maxWidth: Int = 1024,
-        maxHeight: Int = 768
+        maxHeight: Int = 2400
     ) async -> BrowserScreencastFrame? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard var components = URLComponents(string: "\(cleanBase)/api/browser/screencast/frame") else { return nil }
@@ -1704,7 +1704,6 @@ public final class MacMiniAPIClient {
         ]
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 12.0
         request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
         do {
             let (data, response) = try await session.data(for: request)
@@ -1741,9 +1740,9 @@ public final class MacMiniAPIClient {
         key: String? = nil,
         holdMs: Int = 50,
         clickCount: Int = 1
-    ) async -> Bool {
+    ) async -> BrowserInputDispatchResponse? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(cleanBase)/api/browser/input") else { return false }
+        guard let url = URL(string: "\(cleanBase)/api/browser/input") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 6.0
@@ -1763,14 +1762,18 @@ public final class MacMiniAPIClient {
         if let key { payload["key"] = key }
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (_, response) = try await session.data(for: request)
-            guard let httpResp = response as? HTTPURLResponse else { return false }
-            return (200...299).contains(httpResp.statusCode)
+            let (data, response) = try await session.data(for: request)
+            guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
+                return nil
+            }
+            if let decoded = try? JSONDecoder().decode(BrowserInputDispatchResponse.self, from: data) {
+                return decoded
+            }
+            return BrowserInputDispatchResponse(ok: true)
         } catch {
-            return false
+            return nil
         }
     }
-
     public func closeBrowserSession(sessionId: String) async -> Bool {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(cleanBase)/api/browser/sessions/close") else { return false }
@@ -1844,7 +1847,13 @@ public final class MacMiniAPIClient {
         }
     }
 
-    public func pauseBrowserForTakeover(sessionId: String, reason: String = "iOS 端人工接手操作") async -> BrowserTakeoverState? {
+    public func pauseBrowserForTakeover(
+        sessionId: String,
+        reason: String = "iOS 端人工接手操作",
+        containerWidth: Double? = nil,
+        containerHeight: Double? = nil,
+        aspectRatio: Double? = nil
+    ) async -> BrowserTakeoverState? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(cleanBase)/api/browser/takeover") else { return nil }
         var request = URLRequest(url: url)
@@ -1852,10 +1861,20 @@ public final class MacMiniAPIClient {
         request.timeoutInterval = 6.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "session_id": sessionId,
             "reason": reason,
-        ])
+        ]
+        if let containerWidth, containerWidth > 0 {
+            body["container_width"] = containerWidth
+        }
+        if let containerHeight, containerHeight > 0 {
+            body["container_height"] = containerHeight
+        }
+        if let aspectRatio, aspectRatio > 0 {
+            body["aspect_ratio"] = aspectRatio
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (data, response) = try await session.data(for: request)
             guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else { return nil }
@@ -1868,7 +1887,6 @@ public final class MacMiniAPIClient {
             return nil
         }
     }
-
     public func resumeBrowserFromTakeover(sessionId: String) async -> BrowserTakeoverState? {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(cleanBase)/api/browser/resume") else { return nil }

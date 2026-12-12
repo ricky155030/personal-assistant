@@ -625,3 +625,119 @@ def test_inject_relative_input_uses_pick_and_activate_without_screencast(tmp_pat
         with client._stream_lock:
             client._stream_workers.pop(key, None)
             client._stream_cache.pop(key, None)
+
+
+def test_takeover_desktop_portrait_viewport_override_and_resume_clear(tmp_path):
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+    client.takeover_state_file = tmp_path / "takeover_9223.json"
+
+    sent_commands = []
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def send(self, method, params=None, timeout=None):
+            sent_commands.append((method, params))
+            return {}
+
+    w, h = client.compute_desktop_portrait_viewport(container_width=390, container_height=693.3)
+    assert w == 1024
+    assert h == 1820
+
+    with patch.object(client, "is_running", return_value=True), \
+         patch.object(client, "_pick_target", return_value={"id": "tab_vp_1", "url": "https://example.com", "title": "Example"}), \
+         patch.object(client, "activate_target", return_value=True) as mock_act, \
+         patch.object(client, "connect_target", return_value=FakeSession()), \
+         patch.object(client, "stop_screencast") as mock_stop:
+        paused = client.pause_for_takeover(
+            tab="tab_vp_1",
+            reason="測試直立視窗",
+            container_width=390,
+            container_height=693.3,
+        )
+        assert paused["active"] is True
+        assert paused["viewport_width"] == 1024
+        assert paused["viewport_height"] == 1820
+        mock_act.assert_called_once_with("tab_vp_1")
+        assert (
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1024, "height": 1820, "deviceScaleFactor": 1, "mobile": False},
+        ) in sent_commands
+        assert client._get_cached_viewport("tab_vp_1") == (1024, 1820)
+
+        resumed = client.resume_from_takeover(stop_screencast=True)
+        assert resumed["active"] is False
+        assert resumed["tab_id"] == "tab_vp_1"
+        assert ("Emulation.clearDeviceMetricsOverride", None) in sent_commands
+        mock_stop.assert_called_once_with(tab="tab_vp_1")
+        assert client._get_cached_viewport("tab_vp_1") is None
+
+
+def test_inject_click_adopts_target_blank_popup_and_preserves_on_resume(tmp_path):
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "p9223"))
+    client.takeover_state_file = tmp_path / "takeover_9223.json"
+
+    with patch.object(client, "is_running", return_value=False):
+        client.pause_for_takeover(tab="tab_orig", reason="人工接手", container_width=400, container_height=700)
+
+    targets_seq = [
+        [{"id": "tab_orig", "type": "page", "url": "https://shop.example.com", "title": "首頁"}],
+        [
+            {"id": "tab_orig", "type": "page", "url": "https://shop.example.com", "title": "首頁"},
+            {"id": "tab_popup_2", "type": "page", "url": "https://shop.example.com/detail", "title": "商品詳情"},
+        ],
+    ]
+
+    def fake_list_targets():
+        return targets_seq.pop(0) if targets_seq else [
+            {"id": "tab_orig", "type": "page", "url": "https://shop.example.com", "title": "首頁"},
+            {"id": "tab_popup_2", "type": "page", "url": "https://shop.example.com/detail", "title": "商品詳情"},
+        ]
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def send(self, method, params=None, timeout=None):
+            return {}
+
+        def dispatch_relative_click(self, norm_x, norm_y, button="left", click_count=1, hold_ms=50, cached_viewport=None):
+            return {"ok": True, "x": 512.0, "y": 350.0, "viewport_width": 1024, "viewport_height": 1792}
+
+    closed_targets = []
+    with patch.object(client, "ensure_chrome"), \
+         patch.object(client, "is_running", return_value=True), \
+         patch.object(client, "_pick_target", return_value={"id": "tab_orig"}), \
+         patch.object(client, "list_targets", side_effect=fake_list_targets), \
+         patch.object(client, "activate_target", return_value=True), \
+         patch.object(client, "connect_target", return_value=FakeSession()), \
+         patch.object(client, "_apply_viewport_override", return_value=True) as mock_vp, \
+         patch.object(client, "_ensure_screencast_worker") as mock_stream, \
+         patch.object(client, "close_target", side_effect=lambda tid: closed_targets.append(tid)):
+        res = client.inject_relative_input(tab="tab_orig", kind="click", x=0.5, y=0.2)
+        assert res["ok"] is True
+        assert res["switched_tab"] is True
+        assert res["target_id"] == "tab_popup_2"
+        assert res["session_id"] == "9223:tab_popup_2"
+        assert res["url"] == "https://shop.example.com/detail"
+        assert res["title"] == "商品詳情"
+        mock_vp.assert_called_once_with("tab_popup_2", 1024, 1792)
+        mock_stream.assert_called_once()
+
+        # 交還助理時保留新分頁不關閉
+        with patch.object(client, "_clear_viewport_override", return_value=True), \
+             patch.object(client, "stop_screencast"):
+            resumed = client.resume_from_takeover(stop_screencast=True)
+        assert resumed["active"] is False
+        assert resumed["target_id"] == "tab_popup_2"
+        assert closed_targets == []
+
+    with client._stream_lock:
+        client._stream_cache.pop("9223:tab_orig", None)

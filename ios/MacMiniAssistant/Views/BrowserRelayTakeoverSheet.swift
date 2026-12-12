@@ -7,9 +7,11 @@ struct BrowserRelayTakeoverSheetView: View {
     @ObservedObject var coordinator: VoiceSessionCoordinator
     @Environment(\.dismiss) private var dismiss
 
+    @State private var activeSessionId: String = ""
     @State private var currentFrame: BrowserScreencastFrame? = nil
     @State private var lastFrameUpdatedAt: Date? = nil
     @State private var takeoverState: BrowserTakeoverState? = nil
+    @State private var interactiveContainerSize: CGSize = .zero
     @State private var isLoadingFrame: Bool = true
     @State private var isSendingInput: Bool = false
     @State private var isTogglingTakeover: Bool = false
@@ -21,8 +23,6 @@ struct BrowserRelayTakeoverSheetView: View {
     @State private var tapIndicator: CGPoint? = nil
     @State private var statusBanner: String? = nil
     @State private var statusBannerIsError: Bool = false
-
-    // 純前端雙指縮放與放大平移狀態（1.0x ~ 3.0x）
     @State private var zoomScale: CGFloat = 1.0
     @GestureState private var pinchDelta: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
@@ -41,6 +41,11 @@ struct BrowserRelayTakeoverSheetView: View {
         return formatter
     }()
 
+    private var effectiveSessionId: String {
+        let trimmed = activeSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? initialSession.session_id : trimmed
+    }
+
     private var effectiveZoom: CGFloat {
         min(3.0, max(1.0, zoomScale * pinchDelta))
     }
@@ -52,6 +57,9 @@ struct BrowserRelayTakeoverSheetView: View {
     private var displayTitle: String {
         if let t = currentFrame?.title.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
             return t
+        }
+        if let tkTitle = takeoverState?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !tkTitle.isEmpty {
+            return tkTitle
         }
         let initialTitle = initialSession.title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !initialTitle.isEmpty {
@@ -66,15 +74,19 @@ struct BrowserRelayTakeoverSheetView: View {
 
     private var displayUrl: String {
         if let u = currentFrame?.url, !u.isEmpty { return u }
+        if let tkUrl = takeoverState?.url, !tkUrl.isEmpty { return tkUrl }
         return initialSession.url
     }
 
     private var aspectRatio: CGFloat {
-        let w = CGFloat(max(1, currentFrame?.viewport_width ?? 1280))
-        let h = CGFloat(max(1, currentFrame?.viewport_height ?? 800))
-        return w / h
+        if let fw = currentFrame?.viewport_width, let fh = currentFrame?.viewport_height, fw > 0, fh > 0 {
+            return CGFloat(fw) / CGFloat(fh)
+        }
+        if let tw = takeoverState?.viewport_width, let th = takeoverState?.viewport_height, tw > 0, th > 0 {
+            return CGFloat(tw) / CGFloat(th)
+        }
+        return 1280.0 / 800.0
     }
-
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
@@ -280,8 +292,17 @@ struct BrowserRelayTakeoverSheetView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onAppear {
+                        if geo.size.width > 0 && geo.size.height > 0 {
+                            interactiveContainerSize = geo.size
+                        }
+                    }
+                    .onChange(of: geo.size) { _, newSize in
+                        if newSize.width > 0 && newSize.height > 0 {
+                            interactiveContainerSize = newSize
+                        }
+                    }
                 }
-
                 // 3. 文字與常用按鍵輸入列（僅人工接手模式啟用）
                 if showKeyboardBar && isTakenOver {
                     VStack(spacing: 8) {
@@ -346,6 +367,7 @@ struct BrowserRelayTakeoverSheetView: View {
                 }
             }
             .task {
+                activeSessionId = initialSession.session_id
                 addressInput = initialSession.url
                 // 預設唯讀旁觀模式：不自動呼叫 pauseBrowserForTakeover，避免中斷背景自動化流程
                 await refreshFrame()
@@ -357,7 +379,7 @@ struct BrowserRelayTakeoverSheetView: View {
                 }
             }
             .onDisappear {
-                let sid = initialSession.session_id
+                let sid = effectiveSessionId
                 Task {
                     await coordinator.apiClient.stopBrowserScreencast(sessionId: sid)
                 }
@@ -365,7 +387,6 @@ struct BrowserRelayTakeoverSheetView: View {
         }
         .preferredColorScheme(.dark)
     }
-
     private var headerCard: some View {
         // 導覽與可編輯網址列：上一頁 / 下一頁 / 重整 / 網址輸入
         HStack(spacing: 6) {
@@ -542,8 +563,9 @@ struct BrowserRelayTakeoverSheetView: View {
     }
 
     private func fittedSize(container: CGSize, ratio: CGFloat) -> CGSize {
-        let maxW = max(1, container.width - 8)
-        let maxH = max(1, container.height - 8)
+        let pad: CGFloat = isTakenOver ? 2 : 8
+        let maxW = max(1, container.width - pad)
+        let maxH = max(1, container.height - pad)
         if maxW / maxH > ratio {
             let h = maxH
             return CGSize(width: h * ratio, height: h)
@@ -552,7 +574,6 @@ struct BrowserRelayTakeoverSheetView: View {
             return CGSize(width: w, height: w / ratio)
         }
     }
-
     private func clampedPanOffset(base: CGSize, fitted: CGSize, scale: CGFloat) -> CGSize {
         guard scale > 1.01 else { return .zero }
         let maxX = fitted.width * (scale - 1.0) * 0.5
@@ -576,10 +597,41 @@ struct BrowserRelayTakeoverSheetView: View {
         statusBanner = text
     }
 
+    private func syncSwitchedSession(newSessionId: String?, newTargetId: String?, port: Int?, url: String?, title: String?) {
+        let resolvedSid: String? = {
+            if let s = newSessionId, !s.isEmpty { return s }
+            if let tid = newTargetId, !tid.isEmpty {
+                return "\(port ?? initialSession.port):\(tid)"
+            }
+            return nil
+        }()
+        if let sid = resolvedSid, sid != effectiveSessionId {
+            activeSessionId = sid
+            if !isEditingAddress, let u = url, !u.isEmpty {
+                addressInput = u
+            }
+            if let idx = coordinator.activeBrowserSessions.firstIndex(where: { $0.session_id == initialSession.session_id || $0.session_id == sid }) {
+                var updated = coordinator.activeBrowserSessions[idx]
+                updated.session_id = sid
+                if let tid = newTargetId, !tid.isEmpty { updated.target_id = tid }
+                if let u = url, !u.isEmpty { updated.url = u }
+                if let t = title, !t.isEmpty { updated.title = t }
+                coordinator.activeBrowserSessions[idx] = updated
+            }
+        }
+    }
+
     private func refreshFrame(silent: Bool = false) async {
         if !silent { isLoadingFrame = true }
-        if let frame = await coordinator.apiClient.fetchBrowserScreencastFrame(sessionId: initialSession.session_id) {
+        if let frame = await coordinator.apiClient.fetchBrowserScreencastFrame(sessionId: effectiveSessionId) {
             currentFrame = frame
+            syncSwitchedSession(
+                newSessionId: frame.session_id ?? frame.takeover?.session_id,
+                newTargetId: frame.target_id,
+                port: frame.port,
+                url: frame.url,
+                title: frame.title
+            )
             if frame.ok, let b64 = frame.frame_b64, !b64.isEmpty {
                 lastFrameUpdatedAt = Date()
             }
@@ -601,15 +653,26 @@ struct BrowserRelayTakeoverSheetView: View {
         guard isTakenOver else { return }
         isSendingInput = true
         defer { isSendingInput = false }
-        let ok = await coordinator.apiClient.sendBrowserInput(
-            sessionId: initialSession.session_id,
+        if let resp = await coordinator.apiClient.sendBrowserInput(
+            sessionId: effectiveSessionId,
             kind: kind,
             x: rx,
             y: ry,
             holdMs: kind == "long_press" ? 650 : 50
-        )
-        if ok {
-            if statusBannerIsError { statusBanner = nil }
+        ), resp.ok {
+            let prevSid = effectiveSessionId
+            syncSwitchedSession(
+                newSessionId: resp.session_id,
+                newTargetId: resp.target_id,
+                port: resp.port,
+                url: resp.url,
+                title: resp.title
+            )
+            if resp.switched_tab == true || effectiveSessionId != prevSid {
+                showBanner("已自動切換至新開啟分頁", isError: false)
+            } else if statusBannerIsError {
+                statusBanner = nil
+            }
             try? await Task.sleep(nanoseconds: 50_000_000)
             await refreshFrame(silent: true)
         } else {
@@ -621,15 +684,14 @@ struct BrowserRelayTakeoverSheetView: View {
         guard isTakenOver else { return }
         isSendingInput = true
         defer { isSendingInput = false }
-        let ok = await coordinator.apiClient.sendBrowserInput(
-            sessionId: initialSession.session_id,
+        if let resp = await coordinator.apiClient.sendBrowserInput(
+            sessionId: effectiveSessionId,
             kind: "scroll",
             x: rx,
             y: ry,
             deltaX: deltaX,
             deltaY: deltaY
-        )
-        if ok {
+        ), resp.ok {
             if statusBannerIsError { statusBanner = nil }
             try? await Task.sleep(nanoseconds: 140_000_000)
             await refreshFrame(silent: true)
@@ -644,12 +706,11 @@ struct BrowserRelayTakeoverSheetView: View {
         guard !content.isEmpty else { return }
         isSendingInput = true
         defer { isSendingInput = false }
-        let ok = await coordinator.apiClient.sendBrowserInput(
-            sessionId: initialSession.session_id,
+        if let resp = await coordinator.apiClient.sendBrowserInput(
+            sessionId: effectiveSessionId,
             kind: "text",
             text: content
-        )
-        if ok {
+        ), resp.ok {
             textToSend = ""
             if statusBannerIsError { statusBanner = nil }
             try? await Task.sleep(nanoseconds: 140_000_000)
@@ -663,12 +724,11 @@ struct BrowserRelayTakeoverSheetView: View {
         guard isTakenOver else { return }
         isSendingInput = true
         defer { isSendingInput = false }
-        let ok = await coordinator.apiClient.sendBrowserInput(
-            sessionId: initialSession.session_id,
+        if let resp = await coordinator.apiClient.sendBrowserInput(
+            sessionId: effectiveSessionId,
             kind: "key",
             key: key
-        )
-        if ok {
+        ), resp.ok {
             if statusBannerIsError { statusBanner = nil }
             try? await Task.sleep(nanoseconds: 140_000_000)
             await refreshFrame(silent: true)
@@ -681,7 +741,7 @@ struct BrowserRelayTakeoverSheetView: View {
         isNavigating = true
         defer { isNavigating = false }
         let res = await coordinator.apiClient.navigateBrowserSession(
-            sessionId: initialSession.session_id,
+            sessionId: effectiveSessionId,
             action: action,
             url: url
         )
@@ -705,9 +765,10 @@ struct BrowserRelayTakeoverSheetView: View {
 
     private func closeCurrentTab() async {
         haptic.impactOccurred()
-        let ok = await coordinator.apiClient.closeBrowserSession(sessionId: initialSession.session_id)
+        let closingSid = effectiveSessionId
+        let ok = await coordinator.apiClient.closeBrowserSession(sessionId: closingSid)
         if ok {
-            coordinator.activeBrowserSessions.removeAll { $0.session_id == initialSession.session_id }
+            coordinator.activeBrowserSessions.removeAll { $0.session_id == closingSid || $0.session_id == initialSession.session_id }
             dismiss()
         } else {
             showBanner("關閉分頁失敗，請重試", isError: true)
@@ -718,15 +779,33 @@ struct BrowserRelayTakeoverSheetView: View {
         isTogglingTakeover = true
         defer { isTogglingTakeover = false }
         if isTakenOver {
-            if let st = await coordinator.apiClient.resumeBrowserFromTakeover(sessionId: initialSession.session_id) {
+            if let st = await coordinator.apiClient.resumeBrowserFromTakeover(sessionId: effectiveSessionId) {
                 takeoverState = st
                 showKeyboardBar = false
                 isTextFieldFocused = false
                 showBanner("✅ 已交還控制權，背景自動化腳本恢復執行", isError: false)
             }
         } else {
-            if let st = await coordinator.apiClient.pauseBrowserForTakeover(sessionId: initialSession.session_id) {
+            let cw = interactiveContainerSize.width > 0 ? Double(interactiveContainerSize.width) : nil
+            let ch = interactiveContainerSize.height > 0 ? Double(interactiveContainerSize.height) : nil
+            let ar: Double? = {
+                if let w = cw, let h = ch, h > 0 { return w / h }
+                return nil
+            }()
+            if let st = await coordinator.apiClient.pauseBrowserForTakeover(
+                sessionId: effectiveSessionId,
+                containerWidth: cw,
+                containerHeight: ch,
+                aspectRatio: ar
+            ) {
                 takeoverState = st
+                syncSwitchedSession(
+                    newSessionId: st.session_id,
+                    newTargetId: st.target_id ?? st.tab_id,
+                    port: st.port,
+                    url: st.url,
+                    title: st.title
+                )
                 showBanner("✋ 已進入人工接手模式，可直接在上方畫面點擊、滑動或輸入", isError: false)
             }
         }
