@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
@@ -36,6 +36,19 @@ _ERROR_REPORT_TAIL_LINES = 15
 _ERROR_REPORT_MAX_OUTPUT_CHARS = 2400
 _IOS_RELEASE_ONLY_FILENAMES = frozenset({"apps.json", "info.plist", "project.yml"})
 _FEAT_COMMIT_RE = re.compile(r"^feat(?:\([^)]*\))?!?[:\s]|^feat$", re.IGNORECASE)
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+_TIMESTAMP_PREFIX_RE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]\s*")
+
+
+def _format_taipei_ts(now: Optional[datetime] = None) -> str:
+    """Return current Asia/Taipei wall-clock time formatted as `[HH:MM:SS]`."""
+    dt = now.astimezone(_TAIPEI_TZ) if now is not None else datetime.now(_TAIPEI_TZ)
+    return dt.strftime("[%H:%M:%S]")
+
+
+def strip_timestamp_prefix(text: str) -> str:
+    """Strip leading `[HH:MM:SS] ` prefix from a log/progress line."""
+    return _TIMESTAMP_PREFIX_RE.sub("", str(text or "").strip())
 
 
 def _has_ios_code_changes(changed_files: List[str]) -> bool:
@@ -384,8 +397,11 @@ class ResidentAcpWorker:
 
     def _append_log(self, line: str) -> None:
         clean = str(line or "").strip()
-        if clean:
-            self.event_log.append(clean)
+        if not clean:
+            return
+        if not _TIMESTAMP_PREFIX_RE.match(clean):
+            clean = f"{_format_taipei_ts()} {clean}"
+        self.event_log.append(clean)
 
     def _wait_for_rpc_response(
         self,
@@ -596,7 +612,8 @@ class ResidentAcpWorker:
                     tname = _format_tool_call_name(update)
                     turn_tools.append(tname)
                     self.tool_calls.append(tname)
-                    log_line = f"🔧 {tname}"
+                    ts_prefix = _format_taipei_ts()
+                    log_line = f"{ts_prefix} 🔧 {tname}"
                     if call_id:
                         self._tool_call_names[call_id] = tname
                         self._tool_log_lines[call_id] = log_line
@@ -626,10 +643,12 @@ class ResidentAcpWorker:
                             err_summary = _extract_tool_error_summary(update, max_len=60)
                             if err_summary:
                                 err_suffix = f"（{err_summary}）"
-                        updated_line = f"{icon} {tname}{err_suffix}"
+                        prev_line = self._tool_log_lines.get(call_id, "") if call_id else ""
+                        ts_match = _TIMESTAMP_PREFIX_RE.match(prev_line)
+                        start_ts = ts_match.group(0).strip() if ts_match else _format_taipei_ts()
+                        updated_line = f"{start_ts} {icon} {tname}{err_suffix}"
                         replaced = False
-                        if call_id and call_id in self._tool_log_lines:
-                            prev_line = self._tool_log_lines[call_id]
+                        if prev_line:
                             for idx in range(len(self.event_log) - 1, -1, -1):
                                 if self.event_log[idx] == prev_line:
                                     self.event_log[idx] = updated_line
@@ -641,8 +660,10 @@ class ResidentAcpWorker:
                             self._tool_call_names.pop(call_id, None)
                             self._tool_log_lines.pop(call_id, None)
                     elif call_id and call_id in self._tool_log_lines:
-                        new_prog_line = f"🔧 {tname}"
                         prev_line = self._tool_log_lines[call_id]
+                        ts_match = _TIMESTAMP_PREFIX_RE.match(prev_line)
+                        start_ts = ts_match.group(0).strip() if ts_match else _format_taipei_ts()
+                        new_prog_line = f"{start_ts} 🔧 {tname}"
                         if new_prog_line != prev_line:
                             for idx in range(len(self.event_log) - 1, -1, -1):
                                 if self.event_log[idx] == prev_line:
@@ -958,7 +979,10 @@ class WorkerManager:
     ) -> None:
         try:
             from main import _upsert_pending_action
-            tail = "\n".join(worker.get_tail_lines(80))
+            tail_lines = worker.get_tail_lines(80)
+            tail = "\n".join(tail_lines)
+            derived_preview = strip_timestamp_prefix(tail_lines[-1]) if tail_lines else ""
+            clean_preview = strip_timestamp_prefix(live_preview) if live_preview else derived_preview
             _upsert_pending_action(
                 agent=worker.worker_id,
                 title=worker.name,
@@ -971,7 +995,7 @@ class WorkerManager:
                 elapsed_seconds=int(max(0, time.time() - worker.started_ts)),
                 tool_count=len(worker.tool_calls),
                 tool_calls=worker.tool_calls[-12:],
-                live_preview=live_preview or (tail.splitlines()[-1] if tail else ""),
+                live_preview=clean_preview,
                 terminal_tail=tail,
                 retry_count=worker.retry_count,
                 max_retries=worker.max_retries,
@@ -1129,7 +1153,7 @@ class WorkerManager:
             recent_lines = []
 
         # Fallback to stderr log tail if event_log has no diagnostic content besides close marker
-        meaningful_lines = [ln for ln in recent_lines if not ln.startswith("⏹️ Worker 已關閉")]
+        meaningful_lines = [ln for ln in recent_lines if not strip_timestamp_prefix(ln).startswith("⏹️ Worker 已關閉")]
         if not meaningful_lines:
             try:
                 stderr_path = settings.DATA_DIR / "worker_logs" / f"{worker.worker_id}.stderr.log"

@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -1154,13 +1155,112 @@ def test_resident_worker_tool_call_in_place_merge_and_error_summary(tmp_path, mo
 
     lines = list(w.event_log)
     assert len(lines) == 2
-    assert lines[0] == "✅ read: worker_manager.py"
+    assert lines[0].endswith(" ✅ read: worker_manager.py")
+    assert re.match(r"^\[\d{2}:\d{2}:\d{2}\] ✅ read: worker_manager\.py$", lines[0])
     assert not any("✅ tool" in ln or "❌ tool" in ln for ln in lines)
-    assert lines[1].startswith("❌ edit: main.py（")
+    assert re.match(r"^\[\d{2}:\d{2}:\d{2}\] ❌ edit: main\.py（", lines[1])
     assert lines[1].endswith("）")
     summary_part = lines[1].split("（", 1)[1][:-1]
     assert 0 < len(summary_part) <= 60
 
+
+def test_resident_worker_event_log_taipei_timestamp_preserve_start_and_strip_preview(tmp_path, monkeypatch):
+    """驗證 _append_log 自動加註台北時間 [HH:MM:SS]、不重複疊加、tool_call_update 原地更新保留開始時間，以及外部督工進度欄剝離時間前綴"""
+    from datetime import datetime, timedelta, timezone
+    import main as app_main
+    import worker_manager as wm_mod
+    from worker_manager import ResidentAcpWorker, WorkerManager, strip_timestamp_prefix
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    taipei_tz = timezone(timedelta(hours=8))
+    clock_box = {"now": datetime(2026, 12, 12, 9, 15, 30, tzinfo=taipei_tz)}
+    monkeypatch.setattr(wm_mod, "_format_taipei_ts", lambda now=None: clock_box["now"].strftime("[%H:%M:%S]"))
+
+    w = ResidentAcpWorker(
+        worker_id="w-ts-test-1",
+        cwd=str(tmp_path),
+        engine="omp",
+        name="時間戳測試",
+    )
+    w.session_id = "sess-ts-001"
+    w.session_alive = True
+
+    # 1. 一般日誌自動加註台北時間，且已含 [HH:MM:SS] 前綴時不重複疊加
+    w._append_log("🚀 任務啟動")
+    w._append_log("[08:00:00] 既有時間戳訊息")
+    assert list(w.event_log)[0] == "[09:15:30] 🚀 任務啟動"
+    assert list(w.event_log)[1] == "[08:00:00] 既有時間戳訊息"
+
+    # 2. 工具呼叫於 09:15:30 啟動，於 09:16:05 完成時原地更新並保留 09:15:30 開始時間
+    class _DummyProc:
+        def poll(self):
+            return None
+
+    w.proc = _DummyProc()
+
+    orig_append = w._append_log
+
+    def _advancing_append(line: str) -> None:
+        orig_append(line)
+        if "🔧 bash: pytest -q" in line:
+            clock_box["now"] = datetime(2026, 12, 12, 9, 16, 5, tzinfo=taipei_tz)
+            w.stdout_queue.put({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-ts-001",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-ts-1",
+                        "status": "completed",
+                    },
+                },
+            })
+            w.stdout_queue.put({
+                "jsonrpc": "2.0",
+                "id": w._last_req_id,
+                "result": {"stopReason": "end_turn", "usage": {"totalTokens": 64}},
+            })
+
+    def _fake_send_rpc(payload):
+        w._last_req_id = payload["id"]
+        w.stdout_queue.put({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-ts-001",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-ts-1",
+                    "title": "bash",
+                    "rawInput": {"command": "pytest -q"},
+                    "status": "in_progress",
+                },
+            },
+        })
+
+    w._append_log = _advancing_append
+    w._send_rpc = _fake_send_rpc
+    w.run_prompt("測試工具開始時間保留")
+
+    assert list(w.event_log)[-1] == "[09:15:30] ✅ bash: pytest -q"
+    assert strip_timestamp_prefix("[09:15:30] ✅ bash: pytest -q") == "✅ bash: pytest -q"
+    assert strip_timestamp_prefix("無前綴文字") == "無前綴文字"
+
+    # 3. 驗證 _sync_action_queue 同步外部督工卡片 live_preview 時自動剝離時間前綴，terminal_tail 保留時間戳
+    captured = {}
+    monkeypatch.setattr(
+        app_main,
+        "_upsert_pending_action",
+        lambda **kwargs: captured.update(kwargs) or kwargs,
+    )
+    mgr = WorkerManager()
+    mgr._sync_action_queue(w, status="working")
+    assert captured["live_preview"] == "✅ bash: pytest -q"
+    assert "[09:15:30] ✅ bash: pytest -q" in captured["terminal_tail"]
+
+    mgr._sync_action_queue(w, status="working", live_preview="[09:16:05] 🔧 自訂進度")
+    assert captured["live_preview"] == "🔧 自訂進度"
 
 def test_spawn_worker_role_default_models_and_override_priority(tmp_path, monkeypatch):
     """驗證四大 worker_role 預設模型與思考等級分流、環境變數覆寫，以及顯式 model 最高優先權"""

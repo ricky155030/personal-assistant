@@ -6562,7 +6562,12 @@ private struct PendingActionsSheetView: View {
                         return "⚠️ 品管打回第 \(item.retryCount)/\(item.maxRetries) 次重修：\(item.rejectReason)"
                     }
                     if item.isWorking {
-                        let preview = item.livePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rawPreview = item.livePreview.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let preview = rawPreview.replacingOccurrences(
+                            of: #"^\[\d{2}:\d{2}:\d{2}\]\s*"#,
+                            with: "",
+                            options: .regularExpression
+                        )
                         return preview.isEmpty ? "工人正在執行任務中..." : preview
                     }
                     let durStr = formatElapsed(item.effectiveElapsedSeconds)
@@ -6943,6 +6948,7 @@ private struct HerdrTerminalMonitorSheet: View {
     @State private var detail: HerdrAgentTerminalResponse? = nil
     @State private var isLoading: Bool = true
     @State private var wrapLines: Bool = true
+    @State private var showTimestamp: Bool = true
     @State private var followTail: Bool = true
     @State private var copiedAll: Bool = false
     @State private var loadFailed: Bool = false
@@ -7010,7 +7016,17 @@ private struct HerdrTerminalMonitorSheet: View {
     private var terminalLines: [String] {
         let raw = terminalText
         guard !raw.isEmpty else { return [] }
-        return raw.components(separatedBy: .newlines)
+        let lines = raw.components(separatedBy: .newlines)
+        if showTimestamp {
+            return lines
+        }
+        return lines.map { line in
+            line.replacingOccurrences(
+                of: #"^\[\d{2}:\d{2}:\d{2}\]\s*"#,
+                with: "",
+                options: .regularExpression
+            )
+        }
     }
 
     private func lineColor(_ line: String) -> Color {
@@ -7089,6 +7105,11 @@ private struct HerdrTerminalMonitorSheet: View {
 
                     // 2. 唯讀檢視輔助工具列（自動換行、追隨最新行、一鍵複製全文）
                     HStack(spacing: 8) {
+                        Toggle("顯示時間", isOn: $showTimestamp)
+                            .toggleStyle(.button)
+                            .font(.caption)
+                            .tint(.orange)
+
                         Toggle("自動換行", isOn: $wrapLines)
                             .toggleStyle(.button)
                             .font(.caption)
@@ -7098,7 +7119,6 @@ private struct HerdrTerminalMonitorSheet: View {
                             .toggleStyle(.button)
                             .font(.caption)
                             .tint(.green)
-
                         Spacer()
 
                         Button {
