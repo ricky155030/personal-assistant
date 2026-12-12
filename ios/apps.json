@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.19.0",
+          "buildVersion": "335",
+          "date": "2026-12-12T07:06:56Z",
+          "localizedDescription": "大腦 Context 明細加註時間耗時、雙模式排序與肥大佔用除錯",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.19.0/MacMiniAssistant.ipa",
+          "size": 4654933,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.18.1",
           "buildVersion": "334",
           "date": "2026-12-11T22:18:40Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "新增 Workers 抽屜與無頭長駐派工系統",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.15.0/MacMiniAssistant.ipa",
           "size": 4485460,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.14.2",
-          "buildVersion": "323",
-          "date": "2026-12-10T14:24:40Z",
-          "localizedDescription": "Workers 抽屜與無頭長駐 Worker",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.14.2/MacMiniAssistant.ipa",
-          "size": 4485458,
           "minOSVersion": "17.0"
         }
       ]
