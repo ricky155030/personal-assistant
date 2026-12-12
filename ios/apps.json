@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.20.0",
+          "buildVersion": "336",
+          "date": "2026-12-12T07:39:58Z",
+          "localizedDescription": "Worker 實況加註開始時間戳記（可切換顯示）與自動換行",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.20.0/MacMiniAssistant.ipa",
+          "size": 4656690,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.19.0",
           "buildVersion": "335",
           "date": "2026-12-12T07:06:56Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "重新設計 Workers 卡片膠囊防換行排版並移除終端機實況冗餘 tool use 膠囊列",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.0/MacMiniAssistant.ipa",
           "size": 4559751,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.15.0",
-          "buildVersion": "324",
-          "date": "2026-12-10T14:34:30Z",
-          "localizedDescription": "新增 Workers 抽屜與無頭長駐派工系統",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.15.0/MacMiniAssistant.ipa",
-          "size": 4485460,
           "minOSVersion": "17.0"
         }
       ]
