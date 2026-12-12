@@ -619,6 +619,9 @@ def resolve_quota_for_target(
     eff_model = (model or "").strip()
 
     if eff_engine == "omp":
+        provider_id = eff_model.split("/", 1)[0].strip().lower() if "/" in eff_model else ""
+        if provider_id and not provider_id.startswith("gemini-gw-"):
+            return 100.0, 100.0, f"omp:{provider_id}"
         gateways = summary.get("gateways")
         if not isinstance(gateways, list) or not gateways:
             try:
@@ -626,7 +629,6 @@ def resolve_quota_for_target(
             except Exception:
                 gateways = []
         if isinstance(gateways, list) and gateways:
-            provider_id = eff_model.split("/", 1)[0].strip().lower() if "/" in eff_model else ""
             matched_gw = None
             if provider_id:
                 matched_gw = next(

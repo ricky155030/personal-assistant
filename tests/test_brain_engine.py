@@ -637,6 +637,55 @@ def test_omp_models_yml_fallback_parser():
     ]
 
 
+def test_omp_nvidia_glm_models_discovered_from_models_db(tmp_path, monkeypatch):
+    import sqlite3
+    import omp_singleton
+
+    models_yml = tmp_path / "models.yml"
+    models_yml.write_text(
+        """providers:
+  Gemini-GW-LB:
+    auth: none
+    models:
+      - id: gemini-4-hydrogen
+        name: Gemini 4 Hydrogen (LB)
+""",
+        encoding="utf-8",
+    )
+    models_db = tmp_path / "models.db"
+    conn = sqlite3.connect(str(models_db))
+    conn.execute("CREATE TABLE model_cache (provider_id TEXT NOT NULL, models TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO model_cache (provider_id, models) VALUES (?, ?)",
+        (
+            "nvidia",
+            json.dumps([
+                {"id": "z-ai/glm-5.2", "name": "GLM-5.2"},
+                {"id": "z-ai/glm-5.3", "name": "GLM-5.3"},
+                {"id": "z-ai/glm-5.3-flash", "name": "GLM-5.3-Flash"},
+            ]),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.delenv("OMP_CURATED_MODELS", raising=False)
+    monkeypatch.setenv("OMP_MODELS_YML", str(models_yml))
+    monkeypatch.setenv("OMP_MODELS_DB", str(models_db))
+
+    models = omp_singleton._load_curated_omp_models()
+    assert [m["id"] for m in models] == [
+        "Gemini-GW-LB/gemini-4-hydrogen",
+        "nvidia/z-ai/glm-5.3",
+        "nvidia/z-ai/glm-5.3-flash",
+    ]
+    assert [m["label"] for m in models] == [
+        "Gemini 4 Hydrogen (LB)",
+        "GLM-5.3 (NVIDIA)",
+        "GLM-5.3-Flash (NVIDIA)",
+    ]
+
+
 def test_omp_resident_syncs_thinking_level_via_acp_config_option():
     import omp_singleton
 

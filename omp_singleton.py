@@ -101,6 +101,7 @@ DEFAULT_OMP_MODELS: List[dict] = [
 ]
 
 OMP_ALLOWED_MODEL_IDS = frozenset({"gemini-4-hydrogen", "gemini-4-neon"})
+OMP_ALLOWED_NVIDIA_MODEL_IDS = ("z-ai/glm-5.3", "z-ai/glm-5.3-flash")
 
 
 def _parse_omp_models_yml_fallback(text: str) -> dict:
@@ -225,6 +226,58 @@ def get_gemini_gw_endpoints(models_yml_path: Optional[Path] = None) -> List[dict
     return endpoints
 
 
+def _load_nvidia_models_from_db(models_db_path: Optional[Path] = None) -> List[dict]:
+    """Discover allowed GLM models under `nvidia` provider from ~/.omp/agent/models.db."""
+    env_db = os.getenv("OMP_MODELS_DB", "").strip()
+    path = models_db_path or (Path(env_db) if env_db else (Path.home() / ".omp" / "agent" / "models.db"))
+    if not path.exists():
+        return []
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT models FROM model_cache WHERE lower(provider_id) = 'nvidia'"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+    by_id: dict[str, str] = {}
+    allowed_set = {m.lower() for m in OMP_ALLOWED_NVIDIA_MODEL_IDS}
+    for (raw_models,) in rows:
+        try:
+            items = json.loads(raw_models or "[]")
+        except Exception:
+            continue
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("id") or "").strip()
+            if not mid or mid.lower() not in allowed_set:
+                continue
+            label = str(entry.get("name") or "").strip() or mid
+            if mid.lower() not in by_id:
+                by_id[mid.lower()] = label
+
+    models: List[dict] = []
+    for target_mid in OMP_ALLOWED_NVIDIA_MODEL_IDS:
+        label = by_id.get(target_mid.lower())
+        if not label:
+            continue
+        models.append(
+            {
+                "id": f"nvidia/{target_mid}",
+                "label": f"{label} (NVIDIA)",
+                "thinking_levels": ["low", "med", "high"],
+            }
+        )
+    return models
+
+
 def _load_curated_omp_models() -> List[dict]:
     raw = os.getenv("OMP_CURATED_MODELS", "").strip()
     if raw:
@@ -245,9 +298,14 @@ def _load_curated_omp_models() -> List[dict]:
         if models:
             return models
     discovered = _load_models_from_omp_yml()
-    if discovered:
-        return discovered
-    return [dict(m) for m in DEFAULT_OMP_MODELS]
+    base_models = discovered if discovered else [dict(m) for m in DEFAULT_OMP_MODELS]
+    if os.getenv("OMP_MODELS_DB", "").strip() or not os.getenv("OMP_MODELS_YML", "").strip():
+        seen_ids = {m["id"] for m in base_models}
+        for nm in _load_nvidia_models_from_db():
+            if nm["id"] not in seen_ids:
+                base_models.append(nm)
+                seen_ids.add(nm["id"])
+    return base_models
 from gateway_tag_utils import (
     ensure_omp_gateway_tag_agent_dir as _ensure_omp_gateway_tag_agent_dir,
     resolve_gateway_tag_for_brain as _resolve_gateway_tag_for_brain,
