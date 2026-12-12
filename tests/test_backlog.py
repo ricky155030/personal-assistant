@@ -1,8 +1,8 @@
+import os
 from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import patch
-
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -948,3 +948,115 @@ def test_backlog_dual_timestamp_sorting_modes(tmp_path: Path):
             r_mid_created_mid_updated["id"],
             r_old_created_new_updated["id"],
         ]
+
+
+def test_role_profiles_persistence_and_api_backward_compatibility(tmp_path: Path):
+    import backlog_store as store
+    import main
+
+    db_file = tmp_path / "role_profiles.db"
+
+    # 1. 預設四組角色設定
+    cfg0 = store.get_auto_dispatch_config(db_path=db_file)
+    assert set(cfg0["role_profiles"].keys()) == {"coding", "research", "general", "reviewer"}
+    assert cfg0["role_profiles"]["coding"] == {
+        "engine": "omp",
+        "model": "Gemini-GW-LB/gemini-4-hydrogen",
+        "thinking": "med",
+    }
+    assert cfg0["role_profiles"]["reviewer"] == {
+        "engine": "omp",
+        "model": "Gemini-GW-LB/gemini-4-neon",
+        "thinking": "low",
+    }
+    assert store.get_role_profile("backlog", db_path=db_file) == cfg0["role_profiles"]["coding"]
+
+    # 2. 更新 role_profiles 與正規化 thinking/engine
+    updated = store.update_auto_dispatch_config(
+        {
+            "role_profiles": {
+                "coding": {"engine": "agy", "model": "claude", "thinking": "high"},
+                "reviewer": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-hydrogen", "thinking": "medium"},
+            }
+        },
+        db_path=db_file,
+    )
+    assert updated["role_profiles"]["coding"] == {"engine": "agy", "model": "claude", "thinking": "high"}
+    assert updated["role_profiles"]["reviewer"] == {
+        "engine": "omp",
+        "model": "Gemini-GW-LB/gemini-4-hydrogen",
+        "thinking": "med",
+    }
+    assert updated["engine"] == "agy"
+    assert updated["model"] == "claude"
+
+    # 3. REST API GET/PATCH /api/backlog/auto-dispatch 讀寫驗證
+    client = TestClient(main.app)
+    with patch.object(store, "DEFAULT_BACKLOG_DB_PATH", db_file), patch.object(
+        main.settings, "API_KEY", "test-secret-key"
+    ):
+        headers = {"X-Agent-Key": "test-secret-key"}
+        get_res = client.get("/api/backlog/auto-dispatch", headers=headers)
+        assert get_res.status_code == 200
+        body = get_res.json()["config"]
+        assert body["role_profiles"]["coding"]["engine"] == "agy"
+        assert body["role_profiles"]["coding"]["thinking"] == "high"
+
+        patch_res = client.patch(
+            "/api/backlog/auto-dispatch",
+            headers=headers,
+            json={
+                "role_profiles": {
+                    "research": {"engine": "agy", "model": "argon", "thinking": "high"},
+                }
+            },
+        )
+        assert patch_res.status_code == 200
+        patched_cfg = patch_res.json()["config"]
+        assert patched_cfg["role_profiles"]["research"] == {
+            "engine": "agy",
+            "model": "argon",
+            "thinking": "high",
+        }
+        assert patched_cfg["role_profiles"]["coding"]["engine"] == "agy"
+
+
+def test_auto_dispatcher_and_reviewer_use_role_profiles(tmp_path: Path):
+    import backlog_store as store
+    import scripts.auto_backlog_dispatcher as disp
+    import scripts.herdr_coordinator as hc
+
+    db_file = tmp_path / "dispatch_role_profiles.db"
+    store.update_auto_dispatch_config(
+        {
+            "enabled": True,
+            "role_profiles": {
+                "coding": {"engine": "agy", "model": "claude", "thinking": "high"},
+                "reviewer": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-hydrogen", "thinking": "high"},
+            },
+        },
+        db_path=db_file,
+    )
+    cfg = store.get_auto_dispatch_config(db_path=db_file)
+    eng, mod, th = disp.resolve_target_role_profile(cfg, role="coding")
+    assert (eng, mod, th) == ("agy", "claude", "high")
+
+    class FakeQuota:
+        def get_quota_summary(self, force_refresh: bool = False):
+            return {
+                "gemini": {"rolling_5h": {"remaining_pct": 10.0}, "weekly_7d": {"remaining_pct": 10.0}},
+                "third_party": {"rolling_5h": {"remaining_pct": 85.0}, "weekly_7d": {"remaining_pct": 80.0}},
+            }
+
+    r5, r7, src = disp.resolve_quota_for_target(FakeQuota(), eng, mod)
+    assert (r5, r7, src) == (85.0, 80.0, "agy:third_party")
+
+    with patch.object(store, "DEFAULT_BACKLOG_DB_PATH", db_file), patch.dict(
+        os.environ, {"HERDR_REVIEW_ENGINE": "", "HERDR_REVIEW_MODEL": "", "HERDR_REVIEW_THINKING": ""}, clear=False
+    ):
+        rev = hc._resolve_reviewer_profile()
+        assert rev == {
+            "engine": "omp",
+            "model": "Gemini-GW-LB/gemini-4-hydrogen:high",
+            "thinking": "high",
+        }

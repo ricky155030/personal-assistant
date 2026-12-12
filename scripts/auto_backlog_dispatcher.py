@@ -36,6 +36,7 @@ from backlog_store import (
     get_auto_dispatch_config,
     get_backlog_item,
     get_nightly_new_quota_remaining,
+    get_role_profile,
     is_nightly_window,
     list_backlog_items,
     mark_backlog_dispatched,
@@ -570,24 +571,42 @@ def _read_brain_prefs() -> Dict[str, Any]:
         return {}
 
 
-def resolve_target_engine_and_model(cfg: Dict[str, Any]) -> tuple[str, str]:
-    """依自動派工設定解析目標引擎與模型；未指定時跟隨主大腦偏好。"""
+def resolve_target_role_profile(cfg: Dict[str, Any], role: str = "coding") -> tuple[str, str, str]:
+    """依 role_profiles 解析目標角色的 (engine, model, thinking)；未指定時跟隨主大腦偏好。"""
     prefs = _read_brain_prefs()
-    raw_engine = str(cfg.get("engine") or "").strip().lower()
+    profiles = cfg.get("role_profiles") if isinstance(cfg.get("role_profiles"), dict) else {}
+    entry = profiles.get(role) if isinstance(profiles.get(role), dict) else {}
+    has_explicit_legacy = (role == "coding") and ("engine" in cfg or "model" in cfg) and not entry
+    if not entry and not has_explicit_legacy:
+        try:
+            entry = get_role_profile(role)
+        except Exception:
+            entry = {}
+
+    raw_engine = str(entry.get("engine") if "engine" in entry else cfg.get("engine", "")).strip().lower()
     if raw_engine not in {"omp", "agy"}:
         brain_eng = str(prefs.get("active_engine") or "").strip().lower()
         eff_engine = brain_eng if brain_eng in {"omp", "agy"} else "omp"
     else:
         eff_engine = raw_engine
 
-    raw_model = str(cfg.get("model") or "").strip()
+    raw_model = str(entry.get("model") if "model" in entry else cfg.get("model", "")).strip()
     if raw_model:
         eff_model = raw_model
     else:
         active_models = prefs.get("active_models") if isinstance(prefs.get("active_models"), dict) else {}
         eff_model = str(active_models.get(eff_engine) or "").strip()
-    return eff_engine, eff_model
+    raw_thinking = str(entry.get("thinking") or "med").strip().lower()
+    if raw_thinking == "medium":
+        raw_thinking = "med"
+    eff_thinking = raw_thinking if raw_thinking in {"low", "med", "high"} else "med"
+    return eff_engine, eff_model, eff_thinking
 
+
+def resolve_target_engine_and_model(cfg: Dict[str, Any]) -> tuple[str, str]:
+    """向下相容介面：解析 coding 角色目標引擎與模型。"""
+    eff_engine, eff_model, _ = resolve_target_role_profile(cfg, role="coding")
+    return eff_engine, eff_model
 
 def resolve_quota_for_target(
     qs: QuotaService,
@@ -651,6 +670,7 @@ def _spawn_dispatch_for_item(
     cwd: Path,
     engine: Optional[str] = None,
     model: Optional[str] = None,
+    thinking: Optional[str] = None,
 ) -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch
 
@@ -660,12 +680,14 @@ def _spawn_dispatch_for_item(
     criteria_text = (item.get("context") or "").strip() or None
     eff_kind = (engine or "").strip().lower() or "omp"
     eff_model = (model or "").strip() or None
+    eff_thinking = (thinking or "").strip().lower() or None
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
         label=f"auto-{item['id'][:6]}",
         kind=eff_kind,
         model=eff_model,
+        thinking=eff_thinking,
         name=f"自動派工 · {project_name} · {canonical_title[:28]}",
         task_title=canonical_title,
         criteria=criteria_text,
@@ -695,6 +717,7 @@ def _spawn_nightly_draft_agent(
     item_title: str = "",
     engine: Optional[str] = None,
     model: Optional[str] = None,
+    thinking: Optional[str] = None,
 ) -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch
 
@@ -702,18 +725,19 @@ def _spawn_nightly_draft_agent(
     name, task_title = _format_nightly_draft_labels(track, item_title=item_title)
     eff_kind = (engine or "").strip().lower() or "omp"
     eff_model = (model or "").strip() or None
+    eff_thinking = (thinking or "").strip().lower() or None
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
         label=f"draft-{tag_suffix}",
         kind=eff_kind,
         model=eff_model,
+        thinking=eff_thinking,
         name=name,
         task_title=task_title,
         auto_review=False,
         max_retries=0,
     )
-
 
 def _run_nightly_draft_cycle(
     cfg: Dict[str, Any],
@@ -727,7 +751,7 @@ def _run_nightly_draft_cycle(
         return {"triggered": False, "reason": "no_ready_items_and_nightly_draft_disabled", "reconciled": reconciled}
 
     qs = quota_service or QuotaService()
-    eff_engine, eff_model = resolve_target_engine_and_model(cfg)
+    eff_engine, eff_model, eff_thinking = resolve_target_role_profile(cfg, role="coding")
     rem_5h, rem_7d, quota_source = resolve_quota_for_target(qs, eff_engine, eff_model)
     min_5h = float(cfg.get("min_5h_pct", 50.0))
     min_7d = float(cfg.get("min_7d_pct", 50.0))
@@ -735,10 +759,9 @@ def _run_nightly_draft_cycle(
         return {
             "triggered": False,
             "reason": f"nightly_quota_below_threshold:5h={rem_5h}%<={min_5h}%,7d={rem_7d}%<={min_7d}%",
-            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model},
+            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model, "thinking": eff_thinking},
             "reconciled": reconciled,
         }
-
     draft_timing_cfg = dict(cfg)
     last_auto = (cfg.get("last_auto_finish_at") or "").strip()
     last_draft = (cfg.get("last_draft_finish_at") or "").strip()
@@ -812,6 +835,7 @@ def _run_nightly_draft_cycle(
                 item_title=target_item_title,
                 engine=eff_engine,
                 model=eff_model,
+                thinking=eff_thinking,
             )
     except Exception as ex:
         disp_res = {"success": False, "error": str(ex)}
@@ -893,7 +917,7 @@ def run_auto_dispatch_cycle(
             reconciled=reconciled,
         )
     qs = quota_service or QuotaService()
-    eff_engine, eff_model = resolve_target_engine_and_model(cfg)
+    eff_engine, eff_model, eff_thinking = resolve_target_role_profile(cfg, role="coding")
     rem_5h, rem_7d, quota_source = resolve_quota_for_target(qs, eff_engine, eff_model)
     min_5h = float(cfg.get("min_5h_pct", 50.0))
     min_7d = float(cfg.get("min_7d_pct", 50.0))
@@ -902,7 +926,7 @@ def run_auto_dispatch_cycle(
         return {
             "triggered": False,
             "reason": f"quota_below_threshold:5h={rem_5h}%<={min_5h}%,7d={rem_7d}%<={min_7d}%",
-            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model},
+            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model, "thinking": eff_thinking},
             "reconciled": reconciled,
         }
 
@@ -912,10 +936,9 @@ def run_auto_dispatch_cycle(
             "triggered": False,
             "reason": timing.get("reason", "timing_not_ready"),
             "timing": timing,
-            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model},
+            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model, "thinking": eff_thinking},
             "reconciled": reconciled,
         }
-
     cwd = resolve_project_cwd(candidate.get("project", "general"))
     if not cwd or not cwd.is_dir():
         failed = record_auto_dispatch_failure(candidate["id"], db_path=db_path)
@@ -932,7 +955,7 @@ def run_auto_dispatch_cycle(
         if dispatcher_fn is not None:
             dispatch_res = dispatcher_fn(candidate, cwd)
         else:
-            dispatch_res = _spawn_dispatch_for_item(candidate, cwd, engine=eff_engine, model=eff_model)
+            dispatch_res = _spawn_dispatch_for_item(candidate, cwd, engine=eff_engine, model=eff_model, thinking=eff_thinking)
     except Exception as ex:
         dispatch_res = {"success": False, "error": str(ex)}
 

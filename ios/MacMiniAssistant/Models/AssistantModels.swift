@@ -1536,10 +1536,30 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct RoleProfileItem: Codable, Equatable, Sendable {
+    public var engine: String
+    public var model: String
+    public var thinking: String
+
+    public init(engine: String = "omp", model: String = "", thinking: String = "med") {
+        self.engine = engine
+        self.model = model
+        self.thinking = thinking
+    }
+
+    public static let defaultProfiles: [String: RoleProfileItem] = [
+        "coding": RoleProfileItem(engine: "omp", model: "Gemini-GW-LB/gemini-4-hydrogen", thinking: "med"),
+        "research": RoleProfileItem(engine: "omp", model: "Gemini-GW-LB/gemini-4-neon", thinking: "med"),
+        "general": RoleProfileItem(engine: "omp", model: "Gemini-GW-LB/gemini-4-neon", thinking: "low"),
+        "reviewer": RoleProfileItem(engine: "omp", model: "Gemini-GW-LB/gemini-4-neon", thinking: "low"),
+    ]
+}
+
 public struct AutoDispatchConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var engine: String
     public var model: String
+    public var roleProfiles: [String: RoleProfileItem]
     public var min5hPct: Double
     public var min7dPct: Double
     public var idleMinutes: Int
@@ -1555,6 +1575,7 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
         enabled: Bool = false,
         engine: String = "",
         model: String = "",
+        roleProfiles: [String: RoleProfileItem] = RoleProfileItem.defaultProfiles,
         min5hPct: Double = 50.0,
         min7dPct: Double = 50.0,
         idleMinutes: Int = 30,
@@ -1569,6 +1590,7 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
         self.enabled = enabled
         self.engine = engine
         self.model = model
+        self.roleProfiles = roleProfiles
         self.min5hPct = min5hPct
         self.min7dPct = min7dPct
         self.idleMinutes = idleMinutes
@@ -1585,6 +1607,7 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
         case enabled
         case engine
         case model
+        case roleProfiles = "role_profiles"
         case min5hPct = "min_5h_pct"
         case min7dPct = "min_7d_pct"
         case idleMinutes = "idle_minutes"
@@ -1602,6 +1625,20 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
         self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
         self.engine = (try? c.decodeIfPresent(String.self, forKey: .engine)) ?? ""
         self.model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
+        var merged = RoleProfileItem.defaultProfiles
+        if let decodedProfiles = try? c.decodeIfPresent([String: RoleProfileItem].self, forKey: .roleProfiles) {
+            for (k, v) in decodedProfiles {
+                merged[k] = v
+            }
+        } else {
+            if !self.engine.isEmpty {
+                merged["coding"]?.engine = self.engine
+            }
+            if !self.model.isEmpty {
+                merged["coding"]?.model = self.model
+            }
+        }
+        self.roleProfiles = merged
         self.min5hPct = (try? c.decodeIfPresent(Double.self, forKey: .min5hPct)) ?? 50.0
         self.min7dPct = (try? c.decodeIfPresent(Double.self, forKey: .min7dPct)) ?? 50.0
         self.idleMinutes = (try? c.decodeIfPresent(Int.self, forKey: .idleMinutes)) ?? 30

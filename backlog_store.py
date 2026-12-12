@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 import threading
@@ -18,12 +19,70 @@ DEFAULT_BACKLOG_DB_PATH = settings.DATA_DIR / "backlog.db"
 VALID_STATUSES = {"pending", "refining", "ready", "completed", "archived"}
 ACTIVE_PENDING_STATUSES = ("pending", "refining", "ready")
 CLOSED_STATUSES = ("completed", "archived")
+ROLE_PROFILE_KEYS = ("coding", "research", "general", "reviewer")
+DEFAULT_ROLE_PROFILES: Dict[str, Dict[str, str]] = {
+    "coding": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-hydrogen", "thinking": "med"},
+    "research": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-neon", "thinking": "med"},
+    "general": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-neon", "thinking": "low"},
+    "reviewer": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-neon", "thinking": "low"},
+}
 _LOCK = threading.Lock()
 
+
+def get_default_role_profiles() -> Dict[str, Dict[str, str]]:
+    return {role: dict(spec) for role, spec in DEFAULT_ROLE_PROFILES.items()}
+
+
+def normalize_role_profile_key(role: Optional[str]) -> str:
+    norm = str(role or "").strip().lower()
+    if norm == "backlog":
+        return "coding"
+    if norm in ROLE_PROFILE_KEYS:
+        return norm
+    return "general"
+
+
+def _normalize_thinking_value(raw: Any, fallback: str = "med") -> str:
+    val = str(raw or "").strip().lower()
+    if val == "medium":
+        return "med"
+    if val in {"low", "med", "high"}:
+        return val
+    return fallback
+
+
+def _coerce_role_profiles(raw: Any) -> Dict[str, Dict[str, str]]:
+    profiles = get_default_role_profiles()
+    parsed: Any = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text:
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                parsed = {}
+        else:
+            parsed = {}
+    if not isinstance(parsed, dict):
+        return profiles
+    for role in ROLE_PROFILE_KEYS:
+        entry = parsed.get(role)
+        if not isinstance(entry, dict):
+            continue
+        if "engine" in entry and entry["engine"] is not None:
+            eng = str(entry["engine"]).strip().lower()
+            if eng in {"", "omp", "agy"}:
+                profiles[role]["engine"] = eng
+        if "model" in entry and entry["model"] is not None:
+            profiles[role]["model"] = str(entry["model"]).strip()
+        if "thinking" in entry and entry["thinking"] is not None:
+            profiles[role]["thinking"] = _normalize_thinking_value(entry["thinking"], profiles[role]["thinking"])
+    return profiles
 DEFAULT_AUTO_DISPATCH_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "engine": "",
     "model": "",
+    "role_profiles": get_default_role_profiles(),
     "min_5h_pct": 50.0,
     "min_7d_pct": 50.0,
     "idle_minutes": 30,
@@ -475,6 +534,7 @@ def extract_verify_commands_from_spec(text: str) -> List[str]:
 
 def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     cfg = dict(DEFAULT_AUTO_DISPATCH_CONFIG)
+    cfg["role_profiles"] = get_default_role_profiles()
     for bool_key in ("enabled", "nightly_draft_enabled"):
         if bool_key in raw:
             val = raw[bool_key]
@@ -548,6 +608,14 @@ def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         eng = str(raw["engine"]).strip().lower()
         if eng in {"", "omp", "agy"}:
             cfg["engine"] = eng
+    if "role_profiles" in raw and raw["role_profiles"] is not None:
+        cfg["role_profiles"] = _coerce_role_profiles(raw["role_profiles"])
+    else:
+        # 向下相容：若尚未持久化 role_profiles，且舊版 top-level engine/model 有覆蓋值，同步映射至 coding
+        if cfg["engine"]:
+            cfg["role_profiles"]["coding"]["engine"] = cfg["engine"]
+        if cfg["model"]:
+            cfg["role_profiles"]["coding"]["model"] = cfg["model"]
     return cfg
 
 
@@ -577,13 +645,44 @@ def update_auto_dispatch_config(
                 str(r["key"]).removeprefix("auto_dispatch."): r["value"] for r in rows
             }
             merged = dict(current_raw)
+            base_profiles = _coerce_role_profiles(current_raw.get("role_profiles"))
+            if not current_raw.get("role_profiles"):
+                if current_raw.get("engine") is not None:
+                    eng0 = str(current_raw["engine"]).strip().lower()
+                    if eng0 in {"", "omp", "agy"}:
+                        base_profiles["coding"]["engine"] = eng0
+                if current_raw.get("model") is not None:
+                    base_profiles["coding"]["model"] = str(current_raw["model"]).strip()
             for k, v in (patch or {}).items():
-                if k in DEFAULT_AUTO_DISPATCH_CONFIG and v is not None:
+                if k == "role_profiles" and isinstance(v, dict):
+                    for role_key, role_patch in v.items():
+                        norm_r = normalize_role_profile_key(role_key) if str(role_key).strip().lower() in (*ROLE_PROFILE_KEYS, "backlog") else ""
+                        if norm_r and isinstance(role_patch, dict):
+                            updated_entry = dict(base_profiles[norm_r])
+                            updated_entry.update({pk: pv for pk, pv in role_patch.items() if pv is not None})
+                            base_profiles[norm_r] = updated_entry
+                    merged["role_profiles"] = base_profiles
+                elif k == "engine" and v is not None:
+                    eng_in = str(v).strip().lower()
+                    norm_eng = eng_in if eng_in in {"", "omp", "agy"} else ""
+                    base_profiles["coding"]["engine"] = norm_eng
+                    merged["role_profiles"] = base_profiles
+                elif k == "model" and v is not None:
+                    base_profiles["coding"]["model"] = str(v).strip()
+                    merged["role_profiles"] = base_profiles
+                elif k in DEFAULT_AUTO_DISPATCH_CONFIG and v is not None:
                     merged[k] = v
+            if "role_profiles" not in merged:
+                merged["role_profiles"] = base_profiles
             coerced = _coerce_auto_dispatch_config(merged)
+            coding_prof = coerced["role_profiles"]["coding"]
+            coerced["engine"] = coding_prof["engine"]
+            coerced["model"] = coding_prof["model"]
             for k, v in coerced.items():
                 if isinstance(v, bool):
                     stored_val = "1" if v else "0"
+                elif isinstance(v, (dict, list)):
+                    stored_val = json.dumps(v, ensure_ascii=False)
                 else:
                     stored_val = str(v)
                 conn.execute(
@@ -594,6 +693,14 @@ def update_auto_dispatch_config(
             return coerced
         finally:
             conn.close()
+
+
+def get_role_profile(role: Optional[str], db_path: Optional[Path | str] = None) -> Dict[str, str]:
+    """取得指定角色（coding / research / general / reviewer，backlog 自動對應 coding）的執行設定。"""
+    norm_role = normalize_role_profile_key(role)
+    cfg = get_auto_dispatch_config(db_path=db_path)
+    profiles = _coerce_role_profiles(cfg.get("role_profiles"))
+    return dict(profiles[norm_role])
 
 
 def record_user_chat_activity(ts_iso: Optional[str] = None, db_path: Optional[Path | str] = None) -> str:

@@ -186,36 +186,125 @@ def _resolve_omp_bin() -> Optional[str]:
     return None
 
 
-_ROLE_MODEL_SETTINGS_ATTRS: Dict[str, str] = {
-    "coding": "WORKER_MODEL_CODING",
-    "backlog": "WORKER_MODEL_BACKLOG",
-    "research": "WORKER_MODEL_RESEARCH",
-    "general": "WORKER_MODEL_GENERAL",
+_AGY_FAMILY_MODEL_PREFIX: Dict[str, str] = {
+    "hydrogen": "gemini-4-hydrogen",
+    "neon": "gemini-4-neon",
+    "argon": "gemini-4-argon",
+    "flash": "gemini-3.8-flash",
+    "claude": "claude-sonnet-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
 }
 
-_ROLE_MODEL_FALLBACKS: Dict[str, str] = {
-    "coding": "Gemini-GW-LB/gemini-4-hydrogen:med",
-    "backlog": "Gemini-GW-LB/gemini-4-hydrogen:med",
-    "research": "Gemini-GW-LB/gemini-4-neon:med",
-    "general": "Gemini-GW-LB/gemini-4-neon:low",
+_THINKING_TO_FULL: Dict[str, str] = {
+    "low": "low",
+    "med": "medium",
+    "medium": "medium",
+    "high": "high",
 }
 
 
-def resolve_worker_role_model(worker_role: str, explicit_model: Optional[str] = None) -> str:
-    """Resolve model for a worker: explicit model wins; otherwise map worker_role to settings/env defaults."""
-    cleaned_explicit = (explicit_model or "").strip()
-    if cleaned_explicit:
-        return cleaned_explicit
-    norm_role = (worker_role or "general").strip().lower()
-    env_key = _ROLE_MODEL_SETTINGS_ATTRS.get(norm_role, "WORKER_MODEL_GENERAL")
-    env_val = (os.getenv(env_key) or "").strip()
-    if env_val:
-        return env_val
-    cfg_val = str(getattr(settings, env_key, "") or "").strip()
-    if cfg_val:
-        return cfg_val
-    return _ROLE_MODEL_FALLBACKS.get(norm_role, _ROLE_MODEL_FALLBACKS["general"])
+def normalize_worker_thinking(level: Optional[str], fallback: str = "med") -> str:
+    norm = str(level or "").strip().lower()
+    if ":" in norm:
+        norm = norm.split(":", 1)[1].strip()
+    if norm == "medium":
+        return "med"
+    if norm in {"low", "med", "high"}:
+        return norm
+    return fallback
 
+
+def resolve_agy_acp_model(model: str, thinking: str) -> str:
+    """將 agy 模型家族或模型 ID 結合 thinking 等級轉為 agy acp 實際模型 ID。"""
+    raw = (model or "").strip()
+    th_full = _THINKING_TO_FULL.get(normalize_worker_thinking(thinking, "med"), "medium")
+    if not raw:
+        return f"gemini-4-hydrogen-{th_full}"
+    low_raw = raw.lower()
+    if low_raw in _AGY_FAMILY_MODEL_PREFIX:
+        return f"{_AGY_FAMILY_MODEL_PREFIX[low_raw]}-{th_full}"
+    for suffix in ("-low", "-medium", "-high", "-xhigh"):
+        if low_raw.endswith(suffix):
+            return raw
+    if low_raw.startswith(("gemini-", "claude-")):
+        return f"{raw}-{th_full}"
+    return raw
+
+
+def _resolve_main_brain_model_for_engine(engine: str) -> str:
+    try:
+        from brain_engine import brain_router
+        sel = (brain_router.get_selected_model(engine) or "").strip()
+        if sel:
+            return sel
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_worker_role_profile(
+    worker_role: str,
+    explicit_engine: Optional[str] = None,
+    explicit_model: Optional[str] = None,
+    explicit_thinking: Optional[str] = None,
+    db_path: Optional[Path | str] = None,
+) -> Dict[str, str]:
+    """解析角色對應的 {engine, model, thinking}：顯式參數優先，否則讀取 role_profiles（backlog 自動對應 coding）。"""
+    from backlog_store import get_role_profile, normalize_role_profile_key
+    from scripts.herdr_coordinator import resolve_worker_kind
+
+    raw_role = (worker_role or "general").strip().lower() or "general"
+    canonical_role = normalize_role_profile_key(raw_role)
+    profile = get_role_profile(canonical_role, db_path=db_path)
+
+    raw_engine = (explicit_engine or "").strip().lower()
+    if raw_engine in {"omp", "agy"}:
+        chosen_engine = raw_engine
+    elif raw_engine in {"", "auto"}:
+        prof_engine = (profile.get("engine") or "").strip().lower()
+        chosen_engine = resolve_worker_kind(prof_engine if prof_engine in {"omp", "agy"} else None)
+    else:
+        chosen_engine = resolve_worker_kind(raw_engine)
+
+    cleaned_explicit_model = (explicit_model or "").strip()
+    env_role_model = (
+        os.getenv(f"WORKER_MODEL_{raw_role.upper()}")
+        or os.getenv(f"WORKER_MODEL_{canonical_role.upper()}")
+        or ""
+    ).strip()
+    if cleaned_explicit_model:
+        chosen_model = cleaned_explicit_model
+    elif env_role_model:
+        chosen_model = env_role_model
+    else:
+        prof_model = (profile.get("model") or "").strip()
+        chosen_model = prof_model or _resolve_main_brain_model_for_engine(chosen_engine)
+    base_thinking = normalize_worker_thinking(profile.get("thinking"), "med")
+    if explicit_thinking is not None and str(explicit_thinking).strip():
+        chosen_thinking = normalize_worker_thinking(explicit_thinking, base_thinking)
+    else:
+        chosen_thinking = base_thinking
+    return {
+        "role": canonical_role,
+        "engine": chosen_engine,
+        "model": chosen_model,
+        "thinking": chosen_thinking,
+    }
+
+
+def resolve_worker_role_model(
+    worker_role: str,
+    explicit_model: Optional[str] = None,
+    db_path: Optional[Path | str] = None,
+) -> str:
+    """向下相容介面：回傳解析後的角色模型字串。"""
+    resolved = resolve_worker_role_profile(
+        worker_role=worker_role,
+        explicit_model=explicit_model,
+        db_path=db_path,
+    )
+    return resolved["model"]
 def _build_omp_env(cwd: Path, worker_id: str) -> Dict[str, str]:
     try:
         from omp_singleton import _build_omp_subprocess_env
@@ -321,6 +410,7 @@ class ResidentAcpWorker:
         max_retries: int = 3,
         auto_review: bool = True,
         model: Optional[str] = None,
+        thinking: Optional[str] = None,
         idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS,
         worktree_branch: str = "",
         repo_cwd: str = "",
@@ -347,8 +437,8 @@ class ResidentAcpWorker:
         self.max_retries = max_retries
         self.auto_review = auto_review
         self.model = (model or "").strip()
+        self.thinking = normalize_worker_thinking(thinking, "med") if thinking is not None and str(thinking).strip() else ""
         self.idle_timeout_seconds = max(30, int(idle_timeout_seconds))
-
         self.proc: Optional[subprocess.Popen] = None
         self.session_id: str = ""
         self.status: str = "starting"  # starting | working | waiting_decision | retrying | idle | closed
@@ -444,10 +534,14 @@ class ResidentAcpWorker:
                 omp_bin = _resolve_omp_bin()
                 if not omp_bin:
                     raise RuntimeError("找不到 omp 執行檔，無法啟動無頭 Worker")
-                cmd = [omp_bin, "acp"] if not self.model else [omp_bin, "--model", self.model, "acp"]
+                cmd = [omp_bin]
+                if self.model:
+                    cmd.extend(["--model", self.model])
+                if self.thinking:
+                    omp_th = _THINKING_TO_FULL.get(normalize_worker_thinking(self.thinking, "med"), "medium")
+                    cmd.extend(["--thinking", omp_th])
+                cmd.append("acp")
                 env = _build_omp_env(Path(self.cwd), self.worker_id)
-
-            log_dir = settings.DATA_DIR / "worker_logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             stderr_path = log_dir / f"{self.worker_id}.stderr.log"
             self.stderr_file = open(stderr_path, "a", encoding="utf-8")
@@ -561,13 +655,46 @@ class ResidentAcpWorker:
             if not self.session_id:
                 raise RuntimeError(f"Worker [{self.worker_id}] 未取得有效 sessionId")
 
+            if self.engine == "agy" and (self.model or self.thinking):
+                try:
+                    target_agy_model = resolve_agy_acp_model(self.model, self.thinking or "med")
+                    m_id = self._next_rpc_id()
+                    self._send_rpc({
+                        "jsonrpc": "2.0",
+                        "id": m_id,
+                        "method": "session/set_model",
+                        "params": {
+                            "sessionId": self.session_id,
+                            "modelId": target_agy_model,
+                        },
+                    })
+                    self._wait_for_rpc_response(m_id, timeout=15.0)
+                except Exception:
+                    pass
+            elif self.engine == "omp" and self.thinking:
+                try:
+                    omp_th = _THINKING_TO_FULL.get(normalize_worker_thinking(self.thinking, "med"), "medium")
+                    t_id = self._next_rpc_id()
+                    self._send_rpc({
+                        "jsonrpc": "2.0",
+                        "id": t_id,
+                        "method": "session/set_config_option",
+                        "params": {
+                            "sessionId": self.session_id,
+                            "configId": "thinking",
+                            "value": omp_th,
+                        },
+                    })
+                    self._wait_for_rpc_response(t_id, timeout=15.0)
+                except Exception:
+                    pass
+
             self.session_alive = True
             self.close_reason = ""
             self.closed_at = ""
             self.last_active_ts = time.time()
             self._append_log(f"🚀 無頭常駐 {self.engine.upper()} Worker 已就緒 (Session: {self.session_id[:8]})")
             return self.session_id
-
     def run_prompt(
         self,
         prompt: str,
@@ -784,8 +911,8 @@ class ResidentAcpWorker:
             "artifacts": list(self.artifacts),
             "context_tokens": self.last_tokens,
             "model_name": self.model,
+            "thinking_level": self.thinking,
         }
-
 
 class WorkerManager:
     """Singleton manager for headless resident Workers and idle timeout reaping."""
@@ -870,6 +997,7 @@ class WorkerManager:
         use_worktree: bool = False,
         worktree_slug: Optional[str] = None,
         model: Optional[str] = None,
+        thinking: Optional[str] = None,
         idle_timeout_seconds: Optional[int] = None,
         batch_id: Optional[str] = None,
         batch_total: Optional[int] = None,
@@ -880,18 +1008,30 @@ class WorkerManager:
         from scripts.herdr_coordinator import (
             create_task_worktree,
             refine_task_requirement_for_action_queue,
-            resolve_worker_kind,
         )
 
         orig_cwd_path = Path(cwd).expanduser().resolve()
         if not orig_cwd_path.is_dir():
             return {"success": False, "error": f"cwd_not_found: {orig_cwd_path}"}
 
-        resolved_engine = resolve_worker_kind(engine)
         norm_role = (worker_role or "general").strip().lower() or "general"
-        resolved_model = resolve_worker_role_model(norm_role, explicit_model=model)
-        slug = (label or f"{norm_role}-{uuid.uuid4().hex[:6]}").strip()
-        worker_id = "".join(c if c.isalnum() or c in "-_" else "-" for c in slug).strip("-") or f"worker-{uuid.uuid4().hex[:6]}"
+        profile = resolve_worker_role_profile(
+            worker_role=norm_role,
+            explicit_engine=engine,
+            explicit_model=model,
+            explicit_thinking=thinking,
+        )
+        resolved_engine = profile["engine"]
+        resolved_model = profile["model"]
+        resolved_thinking = profile["thinking"]
+        if (
+            resolved_engine == "omp"
+            and resolved_model
+            and ":" not in resolved_model
+            and resolved_thinking in {"low", "med", "high"}
+        ):
+            resolved_model = f"{resolved_model}:{resolved_thinking}"
+        worker_id = f"{norm_role}-{uuid.uuid4().hex[:6]}"
         eff_cwd = str(orig_cwd_path)
         worktree_branch = ""
         repo_cwd = ""
@@ -932,6 +1072,7 @@ class WorkerManager:
             max_retries=max_retries,
             auto_review=auto_review,
             model=resolved_model,
+            thinking=resolved_thinking,
             idle_timeout_seconds=idle_timeout_seconds or self._idle_timeout_seconds,
         )
         with self._lock:
@@ -959,6 +1100,7 @@ class WorkerManager:
             "engine": resolved_engine,
             "worker_role": norm_role,
             "model": resolved_model,
+            "thinking": resolved_thinking,
             "origin": origin,
             "cwd": eff_cwd,
             "worktree_branch": worktree_branch,
@@ -967,7 +1109,6 @@ class WorkerManager:
             "task_title": canonical_title,
             "spawned": True,
         }
-
     def _sync_action_queue(
         self,
         worker: ResidentAcpWorker,

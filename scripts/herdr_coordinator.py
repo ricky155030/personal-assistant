@@ -846,21 +846,30 @@ def spawn_herdr_agent(
         if eff_thinking:
             extra_args.extend(["--thinking", eff_thinking])
     elif kind == "agy":
-        if model:
+        if model or thinking:
             agy_family_defaults = {
-                "hydrogen": "gemini-4-hydrogen-medium",
-                "neon": "gemini-4-neon-medium",
-                "argon": "gemini-4-argon-medium",
-                "flash": "gemini-3.8-flash-medium",
-                "claude": "claude-sonnet-5-5-medium",
-                "sonnet": "claude-sonnet-5-5-medium",
-                "opus": "claude-opus-5-5-medium",
+                "hydrogen": "gemini-4-hydrogen",
+                "neon": "gemini-4-neon",
+                "argon": "gemini-4-argon",
+                "flash": "gemini-3.8-flash",
+                "claude": "claude-sonnet-5-5",
+                "sonnet": "claude-sonnet-5-5",
+                "opus": "claude-opus-5-5",
             }
-            m_clean = model.strip()
-            eff_agy_model = agy_family_defaults.get(m_clean.lower(), m_clean)
+            th_map = {"low": "low", "med": "medium", "medium": "medium", "high": "high"}
+            th_full = th_map.get((thinking or "med").strip().lower(), "medium")
+            m_clean = (model or "hydrogen").strip()
+            low_m = m_clean.lower()
+            if low_m in agy_family_defaults:
+                eff_agy_model = f"{agy_family_defaults[low_m]}-{th_full}"
+            elif low_m.endswith(("-low", "-medium", "-high", "-xhigh")):
+                eff_agy_model = m_clean
+            elif low_m.startswith(("gemini-", "claude-")):
+                eff_agy_model = f"{m_clean}-{th_full}"
+            else:
+                eff_agy_model = m_clean
             extra_args.extend(["--model", eff_agy_model])
         extra_args.append("--dangerously-skip-permissions")
-    if extra_args:
         start_cmd.append("--")
         start_cmd.extend(extra_args)
     last_err = ""
@@ -2527,6 +2536,46 @@ def _parse_review_json_payload(raw_text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _resolve_reviewer_profile() -> Dict[str, str]:
+    """讀取 reviewer 角色的 {engine, model, thinking}，環境變數覆蓋優先，異常時安全回退預設值。"""
+    try:
+        from config import settings
+        default_engine = getattr(settings, "STATELESS_ENGINE", "omp") or "omp"
+        default_thinking = (getattr(settings, "STATELESS_THINKING", "low") or "low").strip()
+    except Exception:
+        default_engine = "omp"
+        default_thinking = "low"
+
+    prof_engine = ""
+    prof_model = ""
+    prof_thinking = ""
+    try:
+        from backlog_store import get_role_profile
+        prof = get_role_profile("reviewer")
+        prof_engine = str(prof.get("engine") or "").strip().lower()
+        prof_model = str(prof.get("model") or "").strip()
+        prof_thinking = str(prof.get("thinking") or "").strip().lower()
+    except Exception:
+        pass
+
+    if not prof_engine:
+        prof_engine = resolve_default_worker_kind(default=default_engine)
+    engine = (os.getenv("HERDR_REVIEW_ENGINE") or prof_engine or default_engine).strip().lower()
+    raw_th = (os.getenv("HERDR_REVIEW_THINKING") or prof_thinking or default_thinking or "low").strip().lower()
+    if raw_th == "medium":
+        raw_th = "med"
+    thinking = raw_th if raw_th in {"low", "med", "high"} else "low"
+    env_model = (os.getenv("HERDR_REVIEW_MODEL") or "").strip()
+    if env_model:
+        model = env_model
+    else:
+        base_model = (prof_model or "Gemini-GW-LB/gemini-4-neon").strip()
+        if engine == "omp" and ":" not in base_model and thinking in {"low", "med", "high"}:
+            model = f"{base_model}:{thinking}"
+        else:
+            model = base_model
+    return {"engine": engine, "model": model, "thinking": thinking}
+
 def _invoke_readonly_cli_review(
     review_prompt: str,
     cwd: str,
@@ -2535,21 +2584,23 @@ def _invoke_readonly_cli_review(
     """派發一次性、具備唯讀工具權限的獨立無狀態 CLI 審查代理（用完即丟，零污染主大腦）。"""
     try:
         from config import settings
-        default_engine = getattr(settings, "STATELESS_ENGINE", "agy") or "agy"
         omp_bin = getattr(settings, "OMP_BIN", "") or "omp"
         claude_bin = getattr(settings, "CLAUDE_BIN", "") or "claude"
         agy_bin = getattr(settings, "AGY_BIN", "") or "agy"
-        thinking = (getattr(settings, "STATELESS_THINKING", "low") or "low").strip()
     except Exception:
-        default_engine = "agy"
-        omp_bin, claude_bin, agy_bin, thinking = "omp", "claude", "agy", "low"
+        omp_bin, claude_bin, agy_bin = "omp", "claude", "agy"
 
-    engine = (os.getenv("HERDR_REVIEW_ENGINE") or default_engine).strip().lower()
-    review_model = (os.getenv("HERDR_REVIEW_MODEL") or "Gemini-GW-LB/gemini-4-neon:low").strip()
+    rev = _resolve_reviewer_profile()
+    engine = rev["engine"]
+    review_model = rev["model"]
+    thinking = rev["thinking"]
+    th_full_map = {"low": "low", "med": "medium", "high": "high"}
+    thinking_full = th_full_map.get(thinking, "low")
+
     if engine == "omp":
         cmd = [
             omp_bin,
-            f"--thinking={thinking}",
+            f"--thinking={thinking_full}",
             "--no-session",
             "--no-lsp",
             "--tools=read,grep,find,ls",
@@ -2574,14 +2625,32 @@ def _invoke_readonly_cli_review(
             cmd.extend(["--model", review_model])
         cmd.append(review_prompt)
     elif engine == "agy":
+        agy_family_defaults = {
+            "hydrogen": "gemini-4-hydrogen",
+            "neon": "gemini-4-neon",
+            "argon": "gemini-4-argon",
+            "flash": "gemini-3.8-flash",
+            "claude": "claude-sonnet-5-5",
+            "sonnet": "claude-sonnet-5-5",
+            "opus": "claude-opus-5-5",
+        }
+        low_m = review_model.lower()
+        if low_m in agy_family_defaults:
+            eff_agy_model = f"{agy_family_defaults[low_m]}-{thinking_full}"
+        elif low_m.endswith(("-low", "-medium", "-high", "-xhigh")):
+            eff_agy_model = review_model
+        elif low_m.startswith(("gemini-", "claude-")):
+            eff_agy_model = f"{review_model}-{thinking_full}"
+        else:
+            eff_agy_model = review_model
         cmd = [
             agy_bin,
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
             "--sandbox",
         ]
-        if review_model:
-            cmd.extend(["--model", review_model])
+        if eff_agy_model:
+            cmd.extend(["--model", eff_agy_model])
         cmd.extend(["-p", review_prompt])
     else:
         return None
@@ -2682,7 +2751,10 @@ def run_stateless_readonly_review(
 
     try:
         from common.stateless_llm import run_stateless_json
-        review_model = (os.getenv("HERDR_REVIEW_MODEL") or "Gemini-GW-LB/gemini-4-neon:low").strip()
+        rev = _resolve_reviewer_profile()
+        review_model = rev["model"] or "Gemini-GW-LB/gemini-4-neon"
+        if ":" not in review_model and rev["thinking"] in {"low", "med", "high"}:
+            review_model = f"{review_model}:{rev['thinking']}"
         parsed = run_stateless_json(
             review_prompt,
             tier="fast",
@@ -2705,7 +2777,6 @@ def run_stateless_readonly_review(
             }
     except Exception as e:
         print(f"[HerdrCoordinator] ⚠️ 無狀態審查逾時或異常（>{REVIEW_TIMEOUT_SECONDS}s），快速降級為精簡條列回報: {e}", file=sys.stderr)
-
     return {
         "verdict": "PASS",
         "summary": fallback_bullet,

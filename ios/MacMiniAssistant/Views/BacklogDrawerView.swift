@@ -622,97 +622,15 @@ struct BacklogDrawerView: View {
             if isAutoExpanded {
                 Divider()
                 VStack(spacing: 8) {
-                    HStack {
-                        Text("派工引擎")
+                    HStack(spacing: 6) {
+                        Text("coding 角色套用")
                             .font(.system(size: 12))
+                            .foregroundColor(.secondary)
                         Spacer()
-                        Menu {
-                            Button {
-                                autoConfig.engine = ""
-                                autoConfig.model = ""
-                                Task { await saveAutoDispatchPatch(engine: "", model: "") }
-                            } label: {
-                                if autoConfig.engine.isEmpty {
-                                    Label("跟隨主腦", systemImage: "checkmark")
-                                } else {
-                                    Text("跟隨主腦")
-                                }
-                            }
-                            Divider()
-                            ForEach(availableDispatchEngines) { eng in
-                                Button {
-                                    let validModels = eng.models.map(\.id)
-                                    let nextModel = validModels.contains(autoConfig.model) ? autoConfig.model : ""
-                                    autoConfig.engine = eng.id
-                                    autoConfig.model = nextModel
-                                    Task { await saveAutoDispatchPatch(engine: eng.id, model: nextModel) }
-                                } label: {
-                                    if autoConfig.engine == eng.id {
-                                        Label(eng.label, systemImage: "checkmark")
-                                    } else {
-                                        Text(eng.label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(selectedDispatchEngineLabel)
-                                    .font(.system(size: 12, weight: .semibold))
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                            .foregroundColor(.orange)
-                        }
-                        .disabled(isUpdatingAutoConfig)
-                    }
-
-                    HStack {
-                        Text("派工模型")
-                            .font(.system(size: 12))
-                        Spacer()
-                        Menu {
-                            Button {
-                                autoConfig.model = ""
-                                Task { await saveAutoDispatchPatch(model: "") }
-                            } label: {
-                                if autoConfig.model.isEmpty {
-                                    Label(autoConfig.engine.isEmpty ? "跟隨主腦模型" : "引擎預設模型", systemImage: "checkmark")
-                                } else {
-                                    Text(autoConfig.engine.isEmpty ? "跟隨主腦模型" : "引擎預設模型")
-                                }
-                            }
-                            if !availableDispatchModels.isEmpty {
-                                Divider()
-                                ForEach(availableDispatchModels) { m in
-                                    Button {
-                                        let targetEng = autoConfig.engine.isEmpty ? (brainCatalog?.activeEngine ?? "") : autoConfig.engine
-                                        autoConfig.model = m.id
-                                        if autoConfig.engine.isEmpty && !targetEng.isEmpty {
-                                            autoConfig.engine = targetEng
-                                            Task { await saveAutoDispatchPatch(engine: targetEng, model: m.id) }
-                                        } else {
-                                            Task { await saveAutoDispatchPatch(model: m.id) }
-                                        }
-                                    } label: {
-                                        if autoConfig.model == m.id {
-                                            Label(m.label, systemImage: "checkmark")
-                                        } else {
-                                            Text(m.label)
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(selectedDispatchModelLabel)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
+                        Text(codingRoleStatusBadgeText)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(.cyan)
-                        }
-                        .disabled(isUpdatingAutoConfig)
+                            .lineLimit(1)
                     }
 
                     Divider()
@@ -799,47 +717,44 @@ struct BacklogDrawerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private var availableDispatchEngines: [BrainEngineOption] {
-        brainCatalog?.engines ?? [
-            BrainEngineOption(id: "agy", label: "Antigravity (agy)", supportsQuota: true, selectedModel: "hydrogen", models: []),
-            BrainEngineOption(id: "omp", label: "Oh-My-Pi (omp)", supportsQuota: true, selectedModel: "Gemini-GW-LB/gemini-4-hydrogen", models: [
-                BrainModelOption(id: "Gemini-GW-LB/gemini-4-hydrogen", label: "Gemini 4 Hydrogen (LB)"),
-                BrainModelOption(id: "Gemini-GW-LB/gemini-4-neon", label: "Gemini 4 Neon (LB)")
-            ])
-        ]
+    private var codingProfile: RoleProfileItem {
+        autoConfig.roleProfiles["coding"] ?? RoleProfileItem(
+            engine: autoConfig.engine,
+            model: autoConfig.model,
+            thinking: "med"
+        )
     }
 
-    private var availableDispatchModels: [BrainModelOption] {
-        let targetEngineId = autoConfig.engine.isEmpty ? (brainCatalog?.activeEngine ?? "omp") : autoConfig.engine
-        return availableDispatchEngines.first(where: { $0.id == targetEngineId })?.models ?? []
-    }
-
-    private var selectedDispatchEngineLabel: String {
-        if autoConfig.engine.isEmpty {
-            if let active = brainCatalog?.activeEngine, !active.isEmpty {
-                return "跟隨主腦 (\(active))"
+    private var codingModelShortLabel: String {
+        let prof = codingProfile
+        if prof.model.isEmpty {
+            return prof.engine.isEmpty ? "跟隨主腦模型" : "預設模型"
+        }
+        let engines = brainCatalog?.engines ?? []
+        for eng in engines {
+            if let found = eng.models.first(where: { $0.id == prof.model }) {
+                return found.label
             }
-            return "跟隨主腦"
         }
-        return availableDispatchEngines.first(where: { $0.id == autoConfig.engine })?.label ?? autoConfig.engine
+        return prof.model
     }
 
-    private var selectedDispatchModelLabel: String {
-        if autoConfig.model.isEmpty {
-            return autoConfig.engine.isEmpty ? "跟隨主腦模型" : "引擎預設模型"
-        }
-        return availableDispatchModels.first(where: { $0.id == autoConfig.model })?.label ?? autoConfig.model
+    private var codingRoleStatusBadgeText: String {
+        let prof = codingProfile
+        let engTag = prof.engine.isEmpty ? "跟隨主腦" : prof.engine
+        let thTag = prof.thinking.isEmpty ? "med" : prof.thinking
+        return "\(engTag) · \(codingModelShortLabel) · \(thTag)"
     }
 
     private var autoDispatchSummaryText: String {
         if !autoConfig.enabled {
             return "已關閉 · 僅手動點擊派工"
         }
-        let engTag = autoConfig.engine.isEmpty ? "跟隨主腦" : autoConfig.engine
-        let modTag = autoConfig.model.isEmpty ? "" : "·\(selectedDispatchModelLabel)"
+        let prof = codingProfile
+        let engTag = prof.engine.isEmpty ? "跟隨主腦" : prof.engine
+        let modTag = prof.model.isEmpty ? "" : "·\(codingModelShortLabel)"
         return "\(engTag)\(modTag) · 5h>\(Int(autoConfig.min5hPct))% · 7d>\(Int(autoConfig.min7dPct))%"
     }
-
     private func reload() async {
         isLoading = true
         errorMessage = nil

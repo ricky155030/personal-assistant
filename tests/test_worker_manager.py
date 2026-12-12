@@ -1734,3 +1734,44 @@ def test_worker_cli_concise_default_and_full_flag(tmp_path, monkeypatch, capsys)
     worker_cli.main()
     list_full_out = json.loads(capsys.readouterr().out)
     assert list_full_out == raw_list_resp
+
+
+def test_worker_manager_resolves_role_profiles_and_backlog_alias(tmp_path: Path):
+    import backlog_store as store
+    import worker_manager as wm
+
+    db_file = tmp_path / "wm_roles.db"
+    store.update_auto_dispatch_config(
+        {
+            "role_profiles": {
+                "coding": {"engine": "agy", "model": "hydrogen", "thinking": "high"},
+                "research": {"engine": "omp", "model": "Gemini-GW-LB/gemini-4-neon", "thinking": "med"},
+            }
+        },
+        db_path=db_file,
+    )
+
+    # backlog 自動別名對應至 coding 設定
+    resolved_backlog = wm.resolve_worker_role_profile("backlog", db_path=db_file)
+    assert resolved_backlog == {
+        "role": "coding",
+        "engine": "agy",
+        "model": "hydrogen",
+        "thinking": "high",
+    }
+    assert wm.resolve_agy_acp_model("hydrogen", "high") == "gemini-4-hydrogen-high"
+
+    # 顯式覆蓋參數優先於 role_profiles
+    overridden = wm.resolve_worker_role_profile(
+        "coding",
+        explicit_engine="omp",
+        explicit_model="Gemini-GW-LB/gemini-4-neon",
+        explicit_thinking="low",
+        db_path=db_file,
+    )
+    assert overridden == {
+        "role": "coding",
+        "engine": "omp",
+        "model": "Gemini-GW-LB/gemini-4-neon",
+        "thinking": "low",
+    }

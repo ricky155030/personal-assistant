@@ -5,7 +5,7 @@ import time
 import asyncio
 import threading
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Dict
 import base64
 import hashlib
 import mimetypes
@@ -385,9 +385,9 @@ class WorkerSpawnRequest(BaseModel):
     no_review: bool = False
     use_worktree: bool = False
     model: str = ""
+    thinking: str = ""
     backlog_id: str = ""
     post_merge_cmd: str = ""
-
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
     dismiss: bool = False
@@ -1099,10 +1099,17 @@ class BacklogUpdateRequest(BaseModel):
     pinned: Optional[bool] = None
 
 
+class RoleProfilePatch(BaseModel):
+    engine: Optional[str] = None
+    model: Optional[str] = None
+    thinking: Optional[str] = None
+
+
 class AutoDispatchConfigPatchRequest(BaseModel):
     enabled: Optional[bool] = None
     engine: Optional[str] = None
     model: Optional[str] = None
+    role_profiles: Optional[Dict[str, RoleProfilePatch]] = None
     min_5h_pct: Optional[float] = None
     min_7d_pct: Optional[float] = None
     idle_minutes: Optional[int] = None
@@ -1112,7 +1119,6 @@ class AutoDispatchConfigPatchRequest(BaseModel):
     nightly_start_hour: Optional[int] = None
     nightly_end_hour: Optional[int] = None
     nightly_max_new_per_night: Optional[int] = None
-
 class BacklogPinRequest(BaseModel):
     pinned: Optional[bool] = None
 
@@ -3639,12 +3645,12 @@ def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify
         auto_review=not req.no_review,
         use_worktree=bool(req.use_worktree),
         model=(req.model or "").strip() or None,
+        thinking=(req.thinking or "").strip() or None,
         backlog_id=(req.backlog_id or "").strip() or None,
         post_merge_cmd=(req.post_merge_cmd or "").strip() or None,
     )
     if not sdata.get("success"):
         raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動 Worker 失敗"))
-
     with _PENDING_ACTIONS_LOCK:
         remaining = _load_pending_actions()
         history_out = _load_herdr_history()

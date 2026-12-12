@@ -5953,7 +5953,7 @@ private struct PendingActionsSheetView: View {
     @State private var selectableTextItem: SelectableTextItem? = nil
     @State private var isRefreshing: Bool = false
     @State private var copiedActionId: String? = nil
-
+    @State private var showRoleProfilesSheet: Bool = false
     var body: some View {
         NavigationStack {
             ZStack {
@@ -6045,11 +6045,21 @@ private struct PendingActionsSheetView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
+                    HStack(spacing: 12) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showRoleProfilesSheet = true
+                        } label: {
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.cyan)
+                        }
+                        .accessibilityLabel("角色模型與思考深度設定")
+                        Button("完成") { dismiss() }
+                    }
                 }
             }
             .task {
-                // 抽屜開啟期間每 3 秒自動同步即時進度
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     await onRefresh()
@@ -6067,6 +6077,11 @@ private struct PendingActionsSheetView: View {
             }
             .sheet(item: $selectableTextItem) { item in
                 SelectableTextSheetView(title: item.title, text: item.text)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: $showRoleProfilesSheet) {
+                RoleProfilesSettingsSheet()
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -6935,6 +6950,275 @@ private struct PendingActionsSheetView: View {
                     selectedTab = .active
                 }
             }
+        }
+    }
+}
+
+/// 統一派工角色模型與思考深度設定（coding / research / general / reviewer）
+private struct RoleProfilesSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var profiles: [String: RoleProfileItem] = RoleProfileItem.defaultProfiles
+    @State private var brainCatalog: BrainCatalogResponse? = nil
+    @State private var isLoading: Bool = true
+    @State private var isSaving: Bool = false
+    @State private var statusBanner: String? = nil
+
+    private let roleKeys: [String] = ["coding", "research", "general", "reviewer"]
+    private let thinkingOptions: [(id: String, label: String)] = [
+        ("low", "low"),
+        ("med", "med"),
+        ("high", "high"),
+    ]
+
+    private var availableEngines: [BrainEngineOption] {
+        brainCatalog?.engines ?? [
+            BrainEngineOption(id: "agy", label: "Antigravity (agy)", supportsQuota: true, selectedModel: "hydrogen", models: []),
+            BrainEngineOption(id: "omp", label: "Oh-My-Pi (omp)", supportsQuota: true, selectedModel: "Gemini-GW-LB/gemini-4-hydrogen", models: [
+                BrainModelOption(id: "Gemini-GW-LB/gemini-4-hydrogen", label: "Gemini 4 Hydrogen (LB)"),
+                BrainModelOption(id: "Gemini-GW-LB/gemini-4-neon", label: "Gemini 4 Neon (LB)")
+            ])
+        ]
+    }
+
+    private func models(for engineId: String) -> [BrainModelOption] {
+        let targetEngine = engineId.isEmpty ? (brainCatalog?.activeEngine ?? "omp") : engineId
+        return availableEngines.first(where: { $0.id == targetEngine })?.models ?? []
+    }
+
+    private func engineLabel(for engineId: String) -> String {
+        if engineId.isEmpty {
+            if let active = brainCatalog?.activeEngine, !active.isEmpty {
+                return "跟隨主腦 (\(active))"
+            }
+            return "跟隨主腦"
+        }
+        return availableEngines.first(where: { $0.id == engineId })?.label ?? engineId
+    }
+
+    private func modelLabel(for profile: RoleProfileItem) -> String {
+        if profile.model.isEmpty {
+            return profile.engine.isEmpty ? "跟隨主腦模型" : "引擎預設模型"
+        }
+        let list = models(for: profile.engine)
+        return list.first(where: { $0.id == profile.model })?.label ?? profile.model
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(red: 0.05, green: 0.07, blue: 0.14).ignoresSafeArea()
+
+                if isLoading {
+                    ProgressView("載入角色設定...")
+                        .tint(.cyan)
+                        .foregroundColor(.white)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            if let banner = statusBanner {
+                                Text(banner)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(.cyan)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.cyan.opacity(0.12)))
+                            }
+
+                            ForEach(roleKeys, id: \.self) { roleKey in
+                                roleCard(for: roleKey)
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .navigationTitle("角色模型設定")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                await loadData()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private func roleCard(for roleKey: String) -> some View {
+        let current = profiles[roleKey] ?? RoleProfileItem.defaultProfiles[roleKey] ?? RoleProfileItem()
+        let roleModels = models(for: current.engine)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(roleKey)
+                    .font(.system(size: 15, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                Spacer()
+                if isSaving {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                        .tint(.cyan)
+                }
+            }
+
+            Divider().background(Color.white.opacity(0.12))
+
+            HStack {
+                Text("引擎")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Menu {
+                    Button {
+                        updateRole(roleKey, engine: "", model: "", thinking: current.thinking)
+                    } label: {
+                        if current.engine.isEmpty {
+                            Label("跟隨主腦", systemImage: "checkmark")
+                        } else {
+                            Text("跟隨主腦")
+                        }
+                    }
+                    Divider()
+                    ForEach(availableEngines) { eng in
+                        Button {
+                            let validIds = eng.models.map(\.id)
+                            let nextModel = validIds.contains(current.model) ? current.model : ""
+                            updateRole(roleKey, engine: eng.id, model: nextModel, thinking: current.thinking)
+                        } label: {
+                            if current.engine == eng.id {
+                                Label(eng.label, systemImage: "checkmark")
+                            } else {
+                                Text(eng.label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(engineLabel(for: current.engine))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundColor(.orange)
+                }
+                .disabled(isSaving)
+            }
+
+            HStack {
+                Text("模型")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Menu {
+                    Button {
+                        updateRole(roleKey, engine: current.engine, model: "", thinking: current.thinking)
+                    } label: {
+                        let defaultLabel = current.engine.isEmpty ? "跟隨主腦模型" : "引擎預設模型"
+                        if current.model.isEmpty {
+                            Label(defaultLabel, systemImage: "checkmark")
+                        } else {
+                            Text(defaultLabel)
+                        }
+                    }
+                    if !roleModels.isEmpty {
+                        Divider()
+                        ForEach(roleModels) { m in
+                            Button {
+                                updateRole(roleKey, engine: current.engine, model: m.id, thinking: current.thinking)
+                            } label: {
+                                if current.model == m.id {
+                                    Label(m.label, systemImage: "checkmark")
+                                } else {
+                                    Text(m.label)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(modelLabel(for: current))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundColor(.cyan)
+                }
+                .disabled(isSaving)
+            }
+
+            HStack {
+                Text("思考深度")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer()
+                Menu {
+                    ForEach(thinkingOptions, id: \.id) { opt in
+                        Button {
+                            updateRole(roleKey, engine: current.engine, model: current.model, thinking: opt.id)
+                        } label: {
+                            if current.thinking == opt.id {
+                                Label(opt.label, systemImage: "checkmark")
+                            } else {
+                                Text(opt.label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(current.thinking.isEmpty ? "med" : current.thinking)
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundColor(.green)
+                }
+                .disabled(isSaving)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.11, green: 0.14, blue: 0.22))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                )
+        )
+    }
+
+    private func loadData() async {
+        isLoading = true
+        async let cfgTask = MacMiniAPIClient.shared.fetchAutoDispatchConfig()
+        async let catTask = MacMiniAPIClient.shared.fetchBrainOptions()
+        let (cfg, cat) = await (cfgTask, catTask)
+        if let cfg {
+            profiles = cfg.roleProfiles
+        }
+        if let cat {
+            brainCatalog = cat
+        }
+        isLoading = false
+    }
+
+    private func updateRole(_ roleKey: String, engine: String, model: String, thinking: String) {
+        var next = profiles
+        next[roleKey] = RoleProfileItem(engine: engine, model: model, thinking: thinking)
+        profiles = next
+        statusBanner = nil
+        Task {
+            isSaving = true
+            if let updated = await MacMiniAPIClient.shared.updateAutoDispatchConfig(roleProfiles: next) {
+                profiles = updated.roleProfiles
+                statusBanner = "已同步更新 \(roleKey) 角色設定"
+            } else {
+                statusBanner = "儲存失敗，請確認 Mac mini 連線"
+            }
+            isSaving = false
         }
     }
 }

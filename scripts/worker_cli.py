@@ -123,9 +123,11 @@ def main() -> None:
     p_spawn = sub.add_parser("spawn", help="啟動無頭長駐 Worker 執行任務")
     p_spawn.add_argument("--cwd", default=str(BASE_DIR), help="目標專案目錄")
     p_spawn.add_argument("--prompt", "-p", required=True, help="任務指令")
-    p_spawn.add_argument("--role", default="general", choices=["research", "coding", "backlog", "general"], help="Worker 角色")
+    p_spawn.add_argument("--role", default="general", choices=["coding", "research", "general", "reviewer", "backlog"], help="Worker 角色（預設讀取對應 role_profiles；backlog 自動對應 coding）")
     p_spawn.add_argument("--origin", default="main_brain", help="任務來源")
-    p_spawn.add_argument("--engine", default="auto", choices=["auto", "agy", "omp"], help="引擎（預設跟隨主大腦）")
+    p_spawn.add_argument("--engine", default="auto", choices=["auto", "agy", "omp"], help="覆蓋引擎（預設讀取角色設定）")
+    p_spawn.add_argument("--model", default="", help="覆蓋模型（預設讀取角色設定）")
+    p_spawn.add_argument("--thinking", default="", choices=["", "low", "med", "high"], help="覆蓋思考深度（預設讀取角色設定）")
     p_spawn.add_argument("--name", default="", help="顯示名稱")
     p_spawn.add_argument("--task-title", default="", help="任務標題")
     p_spawn.add_argument("--criteria", default="", help="驗收標準")
@@ -134,7 +136,6 @@ def main() -> None:
     p_spawn.add_argument("--backlog-id", default="", help="關聯 Backlog 提案 ID（驗收合流後自動結案）")
     p_spawn.add_argument("--post-merge-cmd", default="", help="Worktree 合流且品管通過後於目標專案目錄背景執行的交付指令")
     p_spawn.add_argument("--full", action="store_true", help="輸出後端完整原始 JSON 回應（含 actions 與 history）")
-
     p_list = sub.add_parser("list", help="列出所有活躍與待命 Workers")
     p_list.add_argument("--full", action="store_true", help="輸出後端完整原始 JSON 回應")
 
@@ -154,6 +155,8 @@ def main() -> None:
                 "worker_role": args.role,
                 "origin": args.origin,
                 "engine": None if args.engine == "auto" else args.engine,
+                "model": args.model,
+                "thinking": args.thinking,
                 "name": args.name,
                 "task_title": args.task_title,
                 "criteria": args.criteria,

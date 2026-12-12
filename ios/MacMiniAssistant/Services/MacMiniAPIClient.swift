@@ -1532,6 +1532,7 @@ public final class MacMiniAPIClient {
         enabled: Bool? = nil,
         engine: String? = nil,
         model: String? = nil,
+        roleProfiles: [String: RoleProfileItem]? = nil,
         min5hPct: Double? = nil,
         min7dPct: Double? = nil,
         idleMinutes: Int? = nil,
@@ -1549,6 +1550,17 @@ public final class MacMiniAPIClient {
         if let enabled { payload["enabled"] = enabled }
         if let engine { payload["engine"] = engine }
         if let model { payload["model"] = model }
+        if let roleProfiles {
+            var encodedProfiles: [String: [String: String]] = [:]
+            for (roleKey, item) in roleProfiles {
+                encodedProfiles[roleKey] = [
+                    "engine": item.engine,
+                    "model": item.model,
+                    "thinking": item.thinking
+                ]
+            }
+            payload["role_profiles"] = encodedProfiles
+        }
         if let min5hPct { payload["min_5h_pct"] = min5hPct }
         if let min7dPct { payload["min_7d_pct"] = min7dPct }
         if let idleMinutes { payload["idle_minutes"] = idleMinutes }
