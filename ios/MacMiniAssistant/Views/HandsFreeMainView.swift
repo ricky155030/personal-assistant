@@ -6614,7 +6614,7 @@ private struct PendingActionsSheetView: View {
                 let resultBody = isPlaceholderQuestion ? "" : rawResultBody
                 let isSectionCompleted = !item.isWorking && (item.isCompleted || isHistoryTab)
 
-                if !resultBody.isEmpty || canOpenTerminal {
+                if !resultBody.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(item.isWorking ? "📡 即時動態" : (isSectionCompleted ? "✅ 結果" : "💬 回覆與動態"))
@@ -6625,32 +6625,9 @@ private struct PendingActionsSheetView: View {
                                         : (isSectionCompleted ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.99, green: 0.83, blue: 0.30))
                                 )
                             Spacer()
-                            if canOpenTerminal {
-                                Button(action: {
-                                    selectedActionForTerminal = item
-                                }) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "terminal.fill")
-                                            .font(.system(size: 10.5))
-                                        Text("終端機實況")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                                    .foregroundColor(.cyan)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.14)))
-                                }
-                                .buttonStyle(.plain)
-                            }
                         }
 
-                        if !resultBody.isEmpty {
-                            MarkdownMessageView(content: resultBody)
-                        } else if canOpenTerminal {
-                            Text("點擊右上角「終端機實況」可大視窗唯讀監看終端輸出與工具軌跡")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.white.opacity(0.55))
-                        }
+                        MarkdownMessageView(content: resultBody)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -6843,7 +6820,7 @@ private struct PendingActionsSheetView: View {
                 }
             }
 
-            // 9. 卡片底部操作列（帶入討論 + 執行中「中止」＋ 結案關窗 / 結案歸檔 / 歸檔 / 刪除）
+            // 9. 卡片底部操作列（討論 + 終端機 + 執行中「中止」＋ 結案關窗 / 結案歸檔 / 歸檔 / 刪除）
             let isCompletedPrimary = item.isCompleted && !isHistoryTab
             let archiveTitle = isHistoryTab
                 ? "刪除紀錄"
@@ -6855,7 +6832,7 @@ private struct PendingActionsSheetView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "bubble.left.and.text.bubble.right")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("帶入討論")
+                        Text("討論")
                             .font(.system(size: 13, weight: .bold))
                     }
                     .foregroundColor(.orange)
@@ -6872,6 +6849,32 @@ private struct PendingActionsSheetView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isBusy)
+
+                if !isHistoryTab && canOpenTerminal {
+                    Button(action: {
+                        selectedActionForTerminal = item
+                    }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "terminal.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("終端機")
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundColor(.cyan)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.cyan.opacity(0.15))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(Color.cyan.opacity(0.42), lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
 
                 if item.isWorking && !isHistoryTab {
                     Button(action: {
