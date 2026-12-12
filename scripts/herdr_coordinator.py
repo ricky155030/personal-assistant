@@ -2676,7 +2676,7 @@ def run_stateless_readonly_review(
             review_prompt,
             tier="fast",
             expect="object",
-            model_override=review_model,
+            model=review_model,
             timeout=int(REVIEW_TIMEOUT_SECONDS),
         )
         if isinstance(parsed, dict):

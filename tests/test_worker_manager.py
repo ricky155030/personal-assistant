@@ -1248,9 +1248,14 @@ def test_readonly_review_default_lightweight_model_and_env_override(tmp_path, mo
     assert len(captured_cmds) == 1
     assert "--model=Gemini-GW-LB/gemini-4-neon:low" in captured_cmds[0]
 
-    # Gateway fallback 路徑未設定 HERDR_REVIEW_MODEL 時亦預設傳入 Gemini-GW-LB/gemini-4-neon:low
+    # Gateway fallback 路徑未設定 HERDR_REVIEW_MODEL 時亦預設傳入 Gemini-GW-LB/gemini-4-neon:low（使用 autospec 驗證參數簽名）
     gateway_calls = []
-    with patch("common.stateless_llm.run_stateless_json", side_effect=lambda prompt, **kw: gateway_calls.append(kw) or {"verdict": "PASS", "summary": "OK", "feedback": ""}):
+
+    def _fake_run_stateless_json(prompt, *, images=None, tier="fast", expect="object", timeout=60, engine=None, model=None):
+        gateway_calls.append({"tier": tier, "expect": expect, "timeout": timeout, "engine": engine, "model": model})
+        return {"verdict": "PASS", "summary": "OK", "feedback": ""}
+
+    with patch("common.stateless_llm.run_stateless_json", autospec=True, side_effect=_fake_run_stateless_json):
         res_gw = hc.run_stateless_readonly_review(
             task_prompt="檢查差異",
             criteria_block="符合規格",
@@ -1258,8 +1263,9 @@ def test_readonly_review_default_lightweight_model_and_env_override(tmp_path, mo
             use_cli=False,
         )
     assert res_gw["verdict"] == "PASS"
+    assert res_gw["reviewed_by"] == "stateless_gateway_fallback"
     assert len(gateway_calls) == 1
-    assert gateway_calls[0]["model_override"] == "Gemini-GW-LB/gemini-4-neon:low"
+    assert gateway_calls[0]["model"] == "Gemini-GW-LB/gemini-4-neon:low"
 
     # 設定 HERDR_REVIEW_MODEL 時允許覆寫
     monkeypatch.setenv("HERDR_REVIEW_MODEL", "Gemini-GW-LB/gemini-4-hydrogen:med")
