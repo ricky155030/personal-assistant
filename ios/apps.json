@@ -13,12 +13,21 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.21.0",
+          "buildVersion": "342",
+          "date": "2026-12-12T14:12:20Z",
+          "localizedDescription": "新增派工抽屜引擎與模型設定，自動派工依選定引擎/模型檢查對應額度",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.21.0/MacMiniAssistant.ipa",
+          "size": 4717221,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.20.3",
-          "buildVersion": "340",
-          "date": "2026-12-12T14:05:06Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "buildVersion": "341",
+          "date": "2026-12-12T14:09:45Z",
+          "localizedDescription": "verify backlog drawer engine/model picker",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.20.3/MacMiniAssistant.ipa",
-          "size": 4673755,
+          "size": 4717222,
           "minOSVersion": "17.0"
         },
         {
@@ -91,15 +100,6 @@
           "localizedDescription": "瀏覽器互動視窗預設唯讀旁觀並精簡為原生標題列",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.4/MacMiniAssistant.ipa",
           "size": 4555044,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.16.3",
-          "buildVersion": "330",
-          "date": "2026-12-11T01:24:26Z",
-          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.3/MacMiniAssistant.ipa",
-          "size": 4559754,
           "minOSVersion": "17.0"
         }
       ]
