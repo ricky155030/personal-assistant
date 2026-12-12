@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from datetime import datetime, timezone, timedelta
 from typing import Generator, List, Optional, Tuple
 
 from brain_engine import BaseBrainEngine, clean_query_for_history
@@ -1417,6 +1418,51 @@ class OmpBrainEngine(BaseBrainEngine):
             return json.dumps(content, ensure_ascii=False)
         return ""
 
+    @staticmethod
+    def _parse_event_timestamp(raw_ts) -> Optional[datetime]:
+        if raw_ts is None:
+            return None
+        if isinstance(raw_ts, (int, float)):
+            val = float(raw_ts)
+            if val > 1e12:
+                val /= 1000.0
+            try:
+                return datetime.fromtimestamp(val, tz=timezone.utc)
+            except Exception:
+                return None
+        s = str(raw_ts).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except Exception:
+            return None
+
+    @staticmethod
+    def _format_taipei_time(dt: Optional[datetime]) -> Optional[str]:
+        if dt is None:
+            return None
+        taipei_tz = timezone(timedelta(hours=8))
+        return dt.astimezone(taipei_tz).strftime("%H:%M:%S")
+
+    @staticmethod
+    def _format_duration_text(seconds: Optional[float]) -> Optional[str]:
+        if seconds is None:
+            return None
+        sec = max(0.0, float(seconds))
+        if sec < 1.0:
+            return f"{int(round(sec * 1000))}ms"
+        if sec < 60.0:
+            return f"{sec:.1f}s"
+        mins = int(sec // 60)
+        rem = sec - mins * 60
+        return f"{mins}m{int(round(rem)):02d}s"
+
     def get_context_breakdown(self, item_id: Optional[str] = None, max_items: int = 80) -> dict:
         status = self.get_status()
         session_id = status.get("session_id") or ""
@@ -1449,6 +1495,9 @@ class OmpBrainEngine(BaseBrainEngine):
                 "preview": agents_text[:140].replace("\n", " "),
                 "tokens": ag_tok,
                 "char_count": len(agents_text),
+                "timestamp_taipei": None,
+                "duration_seconds": None,
+                "duration_text": "常駐",
             })
 
         # 基準系統與工具 Schema 估算（ACP 內建系統提示與工具宣告）
@@ -1465,6 +1514,9 @@ class OmpBrainEngine(BaseBrainEngine):
             "preview": "OMP ACP 內建系統提示詞、工具協議與執行環境設定",
             "tokens": base_sys_tok,
             "char_count": len(base_sys_text),
+            "timestamp_taipei": None,
+            "duration_seconds": None,
+            "duration_text": "常駐",
         })
 
         base_tools_tok = 4800
@@ -1479,10 +1531,18 @@ class OmpBrainEngine(BaseBrainEngine):
             "preview": "read / bash / edit / grep / glob / eval / web_search 等工具宣告",
             "tokens": base_tools_tok,
             "char_count": 18000,
+            "timestamp_taipei": None,
+            "duration_seconds": None,
+            "duration_text": "常駐",
         })
 
         jsonl_path = self._find_session_jsonl(session_id)
         turn_idx = 0
+        last_event_dt: Optional[datetime] = None
+        last_user_dt: Optional[datetime] = None
+        last_tool_call_dt: Optional[datetime] = None
+        tool_call_ts_by_id: dict = {}
+
         if jsonl_path and jsonl_path.exists():
             try:
                 with open(jsonl_path, "r", encoding="utf-8") as fh:
@@ -1496,15 +1556,26 @@ class OmpBrainEngine(BaseBrainEngine):
                             continue
                         etype = str(entry.get("type") or "")
                         eid = str(entry.get("id") or f"line-{line_no}")
+                        msg_obj = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+                        ev_dt = self._parse_event_timestamp(entry.get("timestamp") or msg_obj.get("timestamp"))
+                        ts_taipei = self._format_taipei_time(ev_dt)
+
                         if etype == "custom":
                             ctype = str(entry.get("customType") or "custom")
-                            if ctype in ("date-cwd-reminder", "system-prompt-digest"):
+                            if ctype == "tool_execution_start":
+                                cdata = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+                                tc_ref = str(cdata.get("toolCallId") or "")
+                                start_dt = self._parse_event_timestamp(cdata.get("startedAt")) or ev_dt
+                                if tc_ref and start_dt is not None:
+                                    tool_call_ts_by_id[tc_ref] = start_dt
+                            elif ctype in ("date-cwd-reminder", "system-prompt-digest"):
                                 raw_data = entry.get("data")
                                 txt = json.dumps(raw_data, ensure_ascii=False) if not isinstance(raw_data, str) else raw_data
                                 tok = self._estimate_tokens(txt)
                                 layer_tokens["system"] += tok
                                 layer_counts["system"] += 1
                                 full_texts[eid] = txt
+                                dur_sec = round(max(0.0, (ev_dt - last_event_dt).total_seconds()), 3) if (ev_dt and last_event_dt) else None
                                 items.append({
                                     "id": eid,
                                     "layer": "system",
@@ -1513,15 +1584,21 @@ class OmpBrainEngine(BaseBrainEngine):
                                     "preview": txt[:140].replace("\n", " "),
                                     "tokens": tok,
                                     "char_count": len(txt),
+                                    "timestamp_taipei": ts_taipei,
+                                    "duration_seconds": dur_sec,
+                                    "duration_text": self._format_duration_text(dur_sec) or "常駐",
                                 })
                         elif etype == "message":
-                            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+                            msg = msg_obj if msg_obj else entry
                             role = str(msg.get("role") or "unknown")
                             content = msg.get("content")
                             if role == "toolResult":
                                 txt = self._extract_entry_text(content)
                                 tok = self._estimate_tokens(txt)
                                 tname = str(msg.get("toolName") or "toolResult")
+                                tc_ref = str(msg.get("toolCallId") or entry.get("toolCallId") or "")
+                                ref_start = tool_call_ts_by_id.get(tc_ref) or last_tool_call_dt or last_event_dt
+                                dur_sec = round(max(0.0, (ev_dt - ref_start).total_seconds()), 3) if (ev_dt and ref_start) else None
                                 layer_tokens["tool_outputs"] += tok
                                 layer_counts["tool_outputs"] += 1
                                 full_texts[eid] = txt
@@ -1533,6 +1610,9 @@ class OmpBrainEngine(BaseBrainEngine):
                                     "preview": txt[:140].replace("\n", " "),
                                     "tokens": tok,
                                     "char_count": len(txt),
+                                    "timestamp_taipei": ts_taipei,
+                                    "duration_seconds": dur_sec,
+                                    "duration_text": self._format_duration_text(dur_sec),
                                 })
                             elif role in ("user", "assistant", "developer"):
                                 turn_idx += 1
@@ -1544,12 +1624,21 @@ class OmpBrainEngine(BaseBrainEngine):
                                             tname = str(blk.get("name") or blk.get("toolName") or "tool")
                                             args_s = json.dumps(blk.get("arguments") or {}, ensure_ascii=False)
                                             tool_call_parts.append(f"[{tname}] {args_s}")
+                                            blk_tc_id = str(blk.get("id") or "")
+                                            if blk_tc_id and ev_dt is not None and blk_tc_id not in tool_call_ts_by_id:
+                                                tool_call_ts_by_id[blk_tc_id] = ev_dt
                                         else:
                                             t_piece = self._extract_entry_text([blk] if isinstance(blk, dict) else blk)
                                             if t_piece:
                                                 text_parts.append(t_piece)
                                 else:
                                     text_parts.append(self._extract_entry_text(content))
+
+                                if role == "assistant":
+                                    ref_dt = last_user_dt or last_event_dt
+                                else:
+                                    ref_dt = last_event_dt
+                                dur_sec = round(max(0.0, (ev_dt - ref_dt).total_seconds()), 3) if (ev_dt and ref_dt) else None
 
                                 msg_txt = "\n".join(p for p in text_parts if p).strip()
                                 if msg_txt:
@@ -1567,11 +1656,15 @@ class OmpBrainEngine(BaseBrainEngine):
                                         "preview": msg_txt[:140].replace("\n", " "),
                                         "tokens": tok,
                                         "char_count": len(msg_txt),
+                                        "timestamp_taipei": ts_taipei,
+                                        "duration_seconds": dur_sec,
+                                        "duration_text": self._format_duration_text(dur_sec),
                                     })
                                 if tool_call_parts:
                                     tc_txt = "\n".join(tool_call_parts)
                                     tc_tok = self._estimate_tokens(tc_txt)
                                     tc_id = f"{eid}-tc"
+                                    tc_dur = dur_sec if not msg_txt else (0.0 if ev_dt is not None else None)
                                     layer_tokens["tool_outputs"] += tc_tok
                                     layer_counts["tool_outputs"] += 1
                                     full_texts[tc_id] = tc_txt
@@ -1583,7 +1676,17 @@ class OmpBrainEngine(BaseBrainEngine):
                                         "preview": tc_txt[:140].replace("\n", " "),
                                         "tokens": tc_tok,
                                         "char_count": len(tc_txt),
+                                        "timestamp_taipei": ts_taipei,
+                                        "duration_seconds": tc_dur,
+                                        "duration_text": self._format_duration_text(tc_dur),
                                     })
+                                    if ev_dt is not None:
+                                        last_tool_call_dt = ev_dt
+                                if role == "user" and ev_dt is not None:
+                                    last_user_dt = ev_dt
+
+                        if ev_dt is not None:
+                            last_event_dt = ev_dt
             except Exception as ex:
                 print(f"[OmpBrainEngine] ⚠️ 解析 Session JSONL 失敗: {ex}")
 
@@ -1602,6 +1705,12 @@ class OmpBrainEngine(BaseBrainEngine):
             total_tokens = reported_total
         else:
             total_tokens = estimated_sum
+
+        for it in items:
+            item_tok = int(it.get("tokens") or 0)
+            item_pct = round((item_tok / total_tokens * 100.0), 1) if total_tokens > 0 else 0.0
+            it["percent"] = item_pct
+            it["is_heavy"] = bool(item_pct > 10.0 or item_tok > 15000)
 
         layers_list = []
         for key, label, desc in layers_meta:

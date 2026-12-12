@@ -7408,23 +7408,52 @@ private struct SubagentLogViewerSheet: View {
     }
 }
 
-// MARK: - 大腦 Context 分層明細抽屜 (分層佔比 + 單則按需展開原文)
+// MARK: - 大腦 Context 分層明細抽屜 (分層佔比 + 雙模式排序 + 單則按需展開原文)
 struct BrainContextDetailSheetView: View {
+    enum SortOrder: String, CaseIterable {
+        case chronological = "chronological"
+        case tokenDesc = "token_desc"
+
+        var title: String {
+            switch self {
+            case .chronological: return "時間順序（預設）"
+            case .tokenDesc: return "Token 佔用降序"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .chronological: return "clock"
+            case .tokenDesc: return "arrow.down.wide.short"
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var snapshot: BrainContextSnapshot? = nil
     @State private var isLoading: Bool = true
     @State private var errorMessage: String? = nil
     @State private var selectedLayerFilter: String = "all"
+    @State private var sortOrder: SortOrder = .chronological
     @State private var expandedItemId: String? = nil
     @State private var loadingItemId: String? = nil
     @State private var itemDetailsCache: [String: BrainContextSelectedItem] = [:]
+    @State private var copiedItemId: String? = nil
 
     private var filteredItems: [BrainContextItem] {
         let all = snapshot?.items ?? []
-        if selectedLayerFilter == "all" {
-            return all
+        let filtered = selectedLayerFilter == "all" ? all : all.filter { $0.layer == selectedLayerFilter }
+        switch sortOrder {
+        case .chronological:
+            return filtered
+        case .tokenDesc:
+            return filtered.sorted { lhs, rhs in
+                if lhs.tokens != rhs.tokens {
+                    return lhs.tokens > rhs.tokens
+                }
+                return false
+            }
         }
-        return all.filter { $0.layer == selectedLayerFilter }
     }
 
     private func layerColor(_ key: String) -> Color {
@@ -7434,6 +7463,35 @@ struct BrainContextDetailSheetView: View {
         case "messages": return .cyan
         case "tool_outputs": return .orange
         default: return .gray
+        }
+    }
+
+    private func computedPercent(_ item: BrainContextItem) -> Double {
+        if let p = item.percent {
+            return p
+        }
+        let total = snapshot?.totalTokens ?? 0
+        guard total > 0 else { return 0 }
+        return (Double(item.tokens) / Double(total)) * 100.0
+    }
+
+    private func isHeavyItem(_ item: BrainContextItem) -> Bool {
+        if let heavy = item.isHeavy {
+            return heavy
+        }
+        return computedPercent(item) > 10.0 || item.tokens > 15_000
+    }
+
+    private func copyFullText(for itemId: String, text: String) {
+        UIPasteboard.general.string = text
+        copiedItemId = itemId
+        Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            await MainActor.run {
+                if copiedItemId == itemId {
+                    copiedItemId = nil
+                }
+            }
         }
     }
 
@@ -7543,6 +7601,31 @@ struct BrainContextDetailSheetView: View {
                                 }
                             }
 
+                            // 2.5 雙模式排序切換膠囊
+                            HStack(spacing: 8) {
+                                ForEach(SortOrder.allCases, id: \.self) { mode in
+                                    let active = sortOrder == mode
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            sortOrder = mode
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: mode.icon)
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                            Text(mode.title)
+                                                .font(.caption2.weight(.semibold))
+                                        }
+                                        .foregroundColor(active ? .black : .white.opacity(0.85))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5.5)
+                                        .background(Capsule().fill(active ? Color.orange : Color.white.opacity(0.08)))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
+                            }
+
                             // 3. 條目精簡清單（點擊按需向後端請求原文片段）
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("上下文條目清單（點擊單則按需展開原文）")
@@ -7607,6 +7690,9 @@ struct BrainContextDetailSheetView: View {
         let isExpanded = expandedItemId == item.id
         let detail = itemDetailsCache[item.id]
         let isFetching = loadingItemId == item.id
+        let pct = computedPercent(item)
+        let heavy = isHeavyItem(item)
+        let isCopied = copiedItemId == item.id
 
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -7618,20 +7704,50 @@ struct BrainContextDetailSheetView: View {
                         .frame(width: 7, height: 7)
                         .padding(.top, 5)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
                             Text(item.title)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
-                            Spacer()
-                            Text("~\(item.tokens.formatted()) tok")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(layerColor(item.layer))
+                            Spacer(minLength: 4)
+                            Text("~\(item.tokens.formatted()) tok · \(String(format: "%.1f%%", pct))")
+                                .font(.system(size: 11, weight: heavy ? .bold : .regular, design: .monospaced))
+                                .foregroundColor(heavy ? Color(red: 1.0, green: 0.42, blue: 0.28) : layerColor(item.layer))
                             Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(.secondary)
                         }
+
+                        HStack(spacing: 6) {
+                            if let ts = item.timestampTaipei, !ts.isEmpty {
+                                Label(ts, systemImage: "clock")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            if let dur = item.durationText, !dur.isEmpty {
+                                Text(dur)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundColor(dur == "常駐" ? .secondary : .cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.white.opacity(0.07)))
+                            }
+                            if heavy {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "flame.fill")
+                                        .font(.system(size: 9))
+                                    Text("高佔用")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(LinearGradient(colors: [.orange, .red], startPoint: .leading, endPoint: .trailing)))
+                            }
+                            Spacer()
+                        }
+
                         if !isExpanded {
                             Text(item.preview)
                                 .font(.caption2)
@@ -7655,7 +7771,29 @@ struct BrainContextDetailSheetView: View {
                     }
                     .padding(.vertical, 4)
                 } else if let detail {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("原文明細（\(detail.charCount.formatted()) 字元）")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button {
+                                copyFullText(for: item.id, text: detail.content)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(isCopied ? "已複製" : "複製")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundColor(isCopied ? .green : .cyan)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(Color.white.opacity(0.09)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         ScrollView {
                             Text(detail.content)
                                 .font(.system(size: 11.5, design: .monospaced))
@@ -7674,15 +7812,35 @@ struct BrainContextDetailSheetView: View {
                         }
                     }
                 } else {
-                    Text(item.preview)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Spacer()
+                            Button {
+                                copyFullText(for: item.id, text: item.preview)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(isCopied ? "已複製" : "複製")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundColor(isCopied ? .green : .cyan)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(Color.white.opacity(0.09)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text(item.preview)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
         }
         .padding(11)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.04)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.07), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(heavy ? Color.orange.opacity(0.07) : Color.white.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(heavy ? Color.orange.opacity(0.35) : Color.white.opacity(0.07), lineWidth: 1))
     }
 
     private func loadOverview() async {

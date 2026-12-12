@@ -1773,6 +1773,11 @@ public struct BrainContextItem: Codable, Identifiable, Equatable, Sendable {
     public let preview: String
     public let tokens: Int
     public let charCount: Int
+    public let timestampTaipei: String?
+    public let durationSeconds: Double?
+    public let durationText: String?
+    public let percent: Double?
+    public let isHeavy: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1782,6 +1787,11 @@ public struct BrainContextItem: Codable, Identifiable, Equatable, Sendable {
         case preview
         case tokens
         case charCount = "char_count"
+        case timestampTaipei = "timestamp_taipei"
+        case durationSeconds = "duration_seconds"
+        case durationText = "duration_text"
+        case percent
+        case isHeavy = "is_heavy"
     }
 }
 
