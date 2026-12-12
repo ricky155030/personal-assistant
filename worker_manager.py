@@ -542,6 +542,8 @@ class ResidentAcpWorker:
                     cmd.extend(["--thinking", omp_th])
                 cmd.append("acp")
                 env = _build_omp_env(Path(self.cwd), self.worker_id)
+
+            log_dir = settings.DATA_DIR / "worker_logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             stderr_path = log_dir / f"{self.worker_id}.stderr.log"
             self.stderr_file = open(stderr_path, "a", encoding="utf-8")

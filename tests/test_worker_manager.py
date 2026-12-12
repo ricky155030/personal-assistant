@@ -1775,3 +1775,56 @@ def test_worker_manager_resolves_role_profiles_and_backlog_alias(tmp_path: Path)
         "model": "Gemini-GW-LB/gemini-4-neon",
         "thinking": "low",
     }
+
+
+def test_resident_acp_worker_start_creates_worker_logs_dir(tmp_path: Path, monkeypatch):
+    import worker_manager as wm
+
+    monkeypatch.setattr(wm.settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(wm, "_resolve_agy_bin", lambda: "/usr/bin/agy")
+
+    class _FakeProc:
+        def __init__(self, *args, **kwargs):
+            import io
+
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(wm.subprocess, "Popen", _FakeProc)
+
+    worker = wm.ResidentAcpWorker(
+        worker_id="test-start-logdir",
+        name="Test Start LogDir",
+        cwd=str(tmp_path),
+        engine="agy",
+    )
+    sent_methods = []
+
+    def _fake_send(payload):
+        sent_methods.append(payload.get("method"))
+
+    def _fake_wait(req_id, timeout=30.0):
+        method = sent_methods[-1] if sent_methods else ""
+        if method == "session/new":
+            return {"id": req_id, "result": {"sessionId": "sess-logdir-ok"}}
+        return {"id": req_id, "result": {}}
+
+    monkeypatch.setattr(worker, "_send_rpc", _fake_send)
+    monkeypatch.setattr(worker, "_wait_for_rpc_response", _fake_wait)
+
+    try:
+        sid = worker.start()
+        assert sid == "sess-logdir-ok"
+        assert (tmp_path / "worker_logs" / "test-start-logdir.stderr.log").exists()
+    finally:
+        worker.close(reason="test_done")
