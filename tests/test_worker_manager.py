@@ -1559,3 +1559,178 @@ def test_post_merge_delivery_explicit_cmd_and_project_aware_reload(tmp_path, mon
     tid_ios = spawned_calls[0]["task_id"]
     assert f"ios_package:{tid_ios}" in w_ios.artifacts
     assert tid_ios in w_ios.summary
+
+
+def test_worker_cli_concise_default_and_full_flag(tmp_path, monkeypatch, capsys):
+    """驗證 worker_cli.py spawn/close/list 預設輸出精簡欄位並剝除 actions/history/task_prompt/terminal_tail，--full 則完整保留"""
+    from scripts import worker_cli
+
+    # 1. spawn 預設精簡輸出：保留指定欄位並從 actions 提取 worktree_branch / model_name，剝除 actions 與 history
+    raw_spawn_resp = {
+        "status": "ok",
+        "worker_id": "backlog-abc123",
+        "agent": "backlog-abc123",
+        "backlog_id": "8e53790f67ec",
+        "post_merge_cmd": "./scripts/idle_safe_reload.py",
+        "pane_id": "",
+        "cwd": str(tmp_path),
+        "actions": [
+            {
+                "id": "act_1",
+                "agent": "backlog-abc123",
+                "worktree_branch": "wt/backlog-abc123",
+                "model_name": "Gemini-GW-LB/gemini-4-hydrogen:high",
+                "task_prompt": "超長任務提示詞",
+                "terminal_tail": "大量終端輸出",
+            },
+            {
+                "id": "act_other",
+                "agent": "other-worker",
+                "worktree_branch": "wt/other",
+            },
+        ],
+        "count": 2,
+        "attention_count": 1,
+        "working_count": 2,
+        "history": [{"id": "hist_1", "summary": "舊歷史紀錄"}],
+    }
+    monkeypatch.setattr(worker_cli, "_api_request", lambda method, path, payload=None: raw_spawn_resp)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["worker_cli.py", "spawn", "--cwd", str(tmp_path), "--prompt", "測試精簡輸出"],
+    )
+    worker_cli.main()
+    spawn_out = json.loads(capsys.readouterr().out)
+    assert spawn_out == {
+        "status": "ok",
+        "worker_id": "backlog-abc123",
+        "agent": "backlog-abc123",
+        "backlog_id": "8e53790f67ec",
+        "cwd": str(tmp_path),
+        "post_merge_cmd": "./scripts/idle_safe_reload.py",
+        "worktree_branch": "wt/backlog-abc123",
+        "model_name": "Gemini-GW-LB/gemini-4-hydrogen:high",
+        "attention_count": 1,
+        "working_count": 2,
+    }
+    assert "actions" not in spawn_out
+    assert "history" not in spawn_out
+
+    # spawn --full 完整保留原始回應
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["worker_cli.py", "spawn", "--cwd", str(tmp_path), "--prompt", "測試完整輸出", "--full"],
+    )
+    worker_cli.main()
+    spawn_full_out = json.loads(capsys.readouterr().out)
+    assert spawn_full_out == raw_spawn_resp
+
+    # 2. close 預設精簡輸出與 --full 完整輸出
+    raw_close_resp = {
+        "status": "ok",
+        "closed": True,
+        "worker_id": "backlog-abc123",
+        "close_reason": "manual_close",
+        "actions": [{"id": "act_2", "agent": "other-worker"}],
+        "count": 1,
+        "attention_count": 0,
+        "working_count": 1,
+        "history": [{"id": "hist_archived", "agent": "backlog-abc123"}],
+    }
+    monkeypatch.setattr(worker_cli, "_api_request", lambda method, path, payload=None: raw_close_resp)
+    monkeypatch.setattr(sys, "argv", ["worker_cli.py", "close", "--id", "backlog-abc123"])
+    worker_cli.main()
+    close_out = json.loads(capsys.readouterr().out)
+    assert close_out == {
+        "status": "ok",
+        "closed": True,
+        "worker_id": "backlog-abc123",
+        "attention_count": 0,
+        "working_count": 1,
+    }
+    assert "actions" not in close_out
+    assert "history" not in close_out
+
+    monkeypatch.setattr(sys, "argv", ["worker_cli.py", "close", "--id", "backlog-abc123", "--full"])
+    worker_cli.main()
+    close_full_out = json.loads(capsys.readouterr().out)
+    assert close_full_out == raw_close_resp
+
+    # 3. list 預設僅列 working/idle/needs_attention 短摘要並截斷 live_preview <= 160 字
+    long_preview = "進度說明：" + ("A" * 220)
+    raw_list_resp = {
+        "workers": [
+            {
+                "id": "w-working",
+                "status": "working",
+                "backlog_id": "blk-1",
+                "task_title": "實作精簡輸出",
+                "elapsed_seconds": 42,
+                "live_preview": long_preview,
+                "task_prompt": "完整提示詞內容",
+                "terminal_tail": "終端尾端日誌",
+                "history": [{"id": "h-1"}],
+            },
+            {
+                "id": "w-idle",
+                "status": "idle",
+                "backlog_id": "",
+                "name": "待命研究員",
+                "elapsed_seconds": 120,
+                "live_preview": "✅ 已通知主大腦統整結果",
+                "task_prompt": "研究提示詞",
+                "terminal_tail": "研究日誌",
+            },
+            {
+                "id": "w-attn",
+                "status": "needs_attention",
+                "backlog_id": "blk-2",
+                "task_title": "合流衝突需介入",
+                "elapsed_seconds": 300,
+                "live_preview": "⚠️ 分支合流衝突",
+            },
+            {
+                "id": "w-closed",
+                "status": "closed",
+                "backlog_id": "blk-old",
+                "task_title": "已關閉任務",
+                "elapsed_seconds": 999,
+                "live_preview": "已歸檔",
+            },
+            {
+                "id": "w-completed",
+                "status": "completed",
+                "backlog_id": "blk-done",
+                "task_title": "已完成任務",
+                "elapsed_seconds": 500,
+                "live_preview": "完成",
+            },
+        ],
+        "agents": [],
+        "count": 5,
+    }
+    monkeypatch.setattr(worker_cli, "_api_request", lambda method, path, payload=None: raw_list_resp)
+    monkeypatch.setattr(sys, "argv", ["worker_cli.py", "list"])
+    worker_cli.main()
+    list_out = json.loads(capsys.readouterr().out)
+    assert list_out["count"] == 3
+    assert [w["worker_id"] for w in list_out["workers"]] == ["w-working", "w-idle", "w-attn"]
+    first = list_out["workers"][0]
+    assert set(first.keys()) == {
+        "worker_id",
+        "status",
+        "backlog_id",
+        "task_title",
+        "elapsed_seconds",
+        "live_preview",
+    }
+    assert len(first["live_preview"]) <= 160
+    assert first["live_preview"].endswith("…")
+    assert list_out["workers"][1]["task_title"] == "待命研究員"
+
+    monkeypatch.setattr(sys, "argv", ["worker_cli.py", "list", "--full"])
+    worker_cli.main()
+    list_full_out = json.loads(capsys.readouterr().out)
+    assert list_full_out == raw_list_resp
