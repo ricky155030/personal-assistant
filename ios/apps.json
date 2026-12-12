@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.20.2",
+          "buildVersion": "338",
+          "date": "2026-12-12T09:33:01Z",
+          "localizedDescription": "--local-only\\",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.20.2/MacMiniAssistant.ipa",
+          "size": 4657036,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.20.1",
           "buildVersion": "337",
           "date": "2026-12-12T09:17:37Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.2/MacMiniAssistant.ipa",
           "size": 4559754,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.16.1",
-          "buildVersion": "327",
-          "date": "2026-12-10T23:46:40Z",
-          "localizedDescription": "重新設計 Workers 卡片標籤防換行排版並移除終端機實況冗餘 tool use 膠囊列",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.16.1/MacMiniAssistant.ipa",
-          "size": 4559756,
           "minOSVersion": "17.0"
         }
       ]
