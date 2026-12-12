@@ -67,13 +67,15 @@ def test_sync_commits_inside_private_memory_repo(tmp_path):
 
 
 def test_distill_daily_conversations_extracts_and_deduplicates(tmp_path):
+    import backlog_store
+
     mem_dir = tmp_path / "memory"
     mem_md = tmp_path / "MEMORY.md"
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     history_path = data_dir / "history.jsonl"
     demands_path = data_dir / "demands.jsonl"
-
+    isolated_backlog_db = data_dir / "backlog.db"
     now = datetime.now()
     old = now - timedelta(hours=30)
     records = [
@@ -97,13 +99,14 @@ def test_distill_daily_conversations_extracts_and_deduplicates(tmp_path):
     with patch.object(memory_scheduler.settings, "HISTORY_LOG_PATH", history_path), \
          patch.object(memory_scheduler.settings, "DATA_DIR", data_dir), \
          patch.object(memory_scheduler.settings, "DEMANDS_LOG_PATH", demands_path), \
+         patch.object(backlog_store, "DEFAULT_BACKLOG_DB_PATH", isolated_backlog_db), \
          patch.object(memory_scheduler, "memory_manager", mm), \
          patch.object(memory_scheduler, "extract_memories_with_llm", return_value=fake_extracted) as mock_llm, \
+         patch.object(memory_scheduler, "extract_backlog_candidates_with_llm", return_value=[]), \
          patch.object(memory_scheduler, "send_telegram_sync") as mock_tg, \
          patch.object(memory_scheduler, "_send_app_notification", return_value=True) as mock_app:
         res1 = memory_scheduler.distill_daily_conversations(hours=24, notify=True)
         res2 = memory_scheduler.distill_daily_conversations(hours=24, notify=True)
-
     assert res1["status"] == "distilled"
     assert res1["count"] == 3
     assert len(mock_llm.call_args_list[0].args[0]) == 1
@@ -117,13 +120,15 @@ def test_distill_daily_conversations_extracts_and_deduplicates(tmp_path):
 
 
 def test_distill_and_sync_memory_commits_before_unified_notify(tmp_path):
+    import backlog_store
+
     mem_dir = tmp_path / "memory"
     mem_md = tmp_path / "MEMORY.md"
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     history_path = data_dir / "history.jsonl"
     demands_path = data_dir / "demands.jsonl"
-
+    isolated_backlog_db = data_dir / "backlog.db"
     mm = MemoryManager(memory_dir=mem_dir, memory_md_path=mem_md)
     _init_git_repo(mem_dir)
     subprocess.run(["git", "add", "-A"], cwd=mem_dir, check=True, capture_output=True)
@@ -146,8 +151,10 @@ def test_distill_and_sync_memory_commits_before_unified_notify(tmp_path):
          patch.object(memory_scheduler.settings, "HISTORY_LOG_PATH", history_path), \
          patch.object(memory_scheduler.settings, "DATA_DIR", data_dir), \
          patch.object(memory_scheduler.settings, "DEMANDS_LOG_PATH", demands_path), \
+         patch.object(backlog_store, "DEFAULT_BACKLOG_DB_PATH", isolated_backlog_db), \
          patch.object(memory_scheduler, "memory_manager", mm), \
          patch.object(memory_scheduler, "extract_memories_with_llm", return_value=fake_extracted), \
+         patch.object(memory_scheduler, "extract_backlog_candidates_with_llm", return_value=[]), \
          patch.object(
              memory_scheduler,
              "audit_diff_with_llm",
