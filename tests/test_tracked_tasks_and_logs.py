@@ -556,6 +556,8 @@ def test_background_task_citation_injection_and_chat_endpoint(tmp_path: Path):
         main.personal_agent, "stream", side_effect=fake_stream
     ), patch.object(
         main, "send_formatted_telegram_reply"
+    ), patch.object(
+        main, "_notify_app_unread_reply", return_value=False
     ):
         raw_prompt = "[引用任務 #task_20261211_140000] 幫我確認略過的那筆原因"
         enriched = main._inject_background_task_citations(raw_prompt)
