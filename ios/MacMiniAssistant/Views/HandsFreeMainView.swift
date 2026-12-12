@@ -2179,23 +2179,23 @@ struct HandsFreeMainView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if !coordinator.activeBrowserSessions.isEmpty {
-                            let browserCount = coordinator.activeBrowserSessions.count
-                            Button(action: {
-                                haptic.impactOccurred()
-                                isInputFocused = false
-                                showBrowserOverviewSheet = true
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "safari.fill")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(.cyan)
-                                    Text("瀏覽器")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(.primary)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.9)
-                                        .fixedSize(horizontal: true, vertical: false)
+                        let browserCount = coordinator.activeBrowserSessions.count
+                        Button(action: {
+                            haptic.impactOccurred()
+                            isInputFocused = false
+                            showBrowserOverviewSheet = true
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "safari.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.cyan)
+                                Text("瀏覽器")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.9)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if browserCount > 0 {
                                     Text("\(browserCount)")
                                         .font(.system(size: 10, weight: .bold, design: .rounded))
                                         .foregroundColor(.cyan)
@@ -2209,13 +2209,12 @@ struct HandsFreeMainView: View {
                                         .monospacedDigit()
                                         .fixedSize(horizontal: true, vertical: false)
                                 }
-                                .padding(.horizontal, 9)
-                                .frame(minHeight: 34)
-                                .liquidGlass(in: Capsule())
                             }
-                            .buttonStyle(.plain)
-                            .transition(.scale(scale: 0.88).combined(with: .opacity))
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 34)
+                            .liquidGlass(in: Capsule())
                         }
+                        .buttonStyle(.plain)
 
                         if !coordinator.conversationQueue.isEmpty {
                             let queueCount = coordinator.conversationQueue.totalCount
