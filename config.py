@@ -64,6 +64,12 @@ class Settings(BaseModel):
     STATELESS_MODEL_FAST: str = os.getenv("STATELESS_MODEL_FAST", "gemini-4-hydrogen-low")
     STATELESS_MODEL_SMART: str = os.getenv("STATELESS_MODEL_SMART", "gemini-4-hydrogen-low")
     STATELESS_THINKING: str = os.getenv("STATELESS_THINKING", "low")
+
+    # 無頭長駐 Worker 依角色分流預設模型與思考等級 (coding / backlog / research / general)
+    WORKER_MODEL_CODING: str = os.getenv("WORKER_MODEL_CODING", "Gemini-GW-LB/gemini-4-hydrogen:med")
+    WORKER_MODEL_BACKLOG: str = os.getenv("WORKER_MODEL_BACKLOG", "Gemini-GW-LB/gemini-4-hydrogen:med")
+    WORKER_MODEL_RESEARCH: str = os.getenv("WORKER_MODEL_RESEARCH", "Gemini-GW-LB/gemini-4-neon:med")
+    WORKER_MODEL_GENERAL: str = os.getenv("WORKER_MODEL_GENERAL", "Gemini-GW-LB/gemini-4-neon:low")
     # Telegram Bot 設定
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")

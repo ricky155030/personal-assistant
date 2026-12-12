@@ -2534,8 +2534,7 @@ def _invoke_readonly_cli_review(
         omp_bin, claude_bin, agy_bin, thinking = "omp", "claude", "agy", "low"
 
     engine = (os.getenv("HERDR_REVIEW_ENGINE") or default_engine).strip().lower()
-    model_override = (os.getenv("HERDR_REVIEW_MODEL") or "").strip()
-
+    review_model = (os.getenv("HERDR_REVIEW_MODEL") or "Gemini-GW-LB/gemini-4-neon:low").strip()
     if engine == "omp":
         cmd = [
             omp_bin,
@@ -2548,8 +2547,8 @@ def _invoke_readonly_cli_review(
             "-p",
             review_prompt,
         ]
-        if model_override:
-            cmd.insert(1, f"--model={model_override}")
+        if review_model:
+            cmd.insert(1, f"--model={review_model}")
     elif engine == "claude":
         cmd = [
             claude_bin,
@@ -2560,8 +2559,8 @@ def _invoke_readonly_cli_review(
             "--allowedTools",
             "Read,Grep,Glob",
         ]
-        if model_override:
-            cmd.extend(["--model", model_override])
+        if review_model:
+            cmd.extend(["--model", review_model])
         cmd.append(review_prompt)
     elif engine == "agy":
         cmd = [
@@ -2569,14 +2568,12 @@ def _invoke_readonly_cli_review(
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
             "--sandbox",
-            "-p",
-            review_prompt,
         ]
-        if model_override:
-            cmd.extend(["--model", model_override])
+        if review_model:
+            cmd.extend(["--model", review_model])
+        cmd.extend(["-p", review_prompt])
     else:
         return None
-
     try:
         proc = subprocess.run(
             cmd,
@@ -2674,7 +2671,14 @@ def run_stateless_readonly_review(
 
     try:
         from common.stateless_llm import run_stateless_json
-        parsed = run_stateless_json(review_prompt, tier="fast", expect="object", timeout=int(REVIEW_TIMEOUT_SECONDS))
+        review_model = (os.getenv("HERDR_REVIEW_MODEL") or "Gemini-GW-LB/gemini-4-neon:low").strip()
+        parsed = run_stateless_json(
+            review_prompt,
+            tier="fast",
+            expect="object",
+            model_override=review_model,
+            timeout=int(REVIEW_TIMEOUT_SECONDS),
+        )
         if isinstance(parsed, dict):
             verdict = str(parsed.get("verdict", "PASS")).strip().upper()
             if verdict not in {"PASS", "REJECT"}:

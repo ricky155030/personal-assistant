@@ -160,6 +160,36 @@ def _resolve_omp_bin() -> Optional[str]:
     return None
 
 
+_ROLE_MODEL_SETTINGS_ATTRS: Dict[str, str] = {
+    "coding": "WORKER_MODEL_CODING",
+    "backlog": "WORKER_MODEL_BACKLOG",
+    "research": "WORKER_MODEL_RESEARCH",
+    "general": "WORKER_MODEL_GENERAL",
+}
+
+_ROLE_MODEL_FALLBACKS: Dict[str, str] = {
+    "coding": "Gemini-GW-LB/gemini-4-hydrogen:med",
+    "backlog": "Gemini-GW-LB/gemini-4-hydrogen:med",
+    "research": "Gemini-GW-LB/gemini-4-neon:med",
+    "general": "Gemini-GW-LB/gemini-4-neon:low",
+}
+
+
+def resolve_worker_role_model(worker_role: str, explicit_model: Optional[str] = None) -> str:
+    """Resolve model for a worker: explicit model wins; otherwise map worker_role to settings/env defaults."""
+    cleaned_explicit = (explicit_model or "").strip()
+    if cleaned_explicit:
+        return cleaned_explicit
+    norm_role = (worker_role or "general").strip().lower()
+    env_key = _ROLE_MODEL_SETTINGS_ATTRS.get(norm_role, "WORKER_MODEL_GENERAL")
+    env_val = (os.getenv(env_key) or "").strip()
+    if env_val:
+        return env_val
+    cfg_val = str(getattr(settings, env_key, "") or "").strip()
+    if cfg_val:
+        return cfg_val
+    return _ROLE_MODEL_FALLBACKS.get(norm_role, _ROLE_MODEL_FALLBACKS["general"])
+
 def _build_omp_env(cwd: Path, worker_id: str) -> Dict[str, str]:
     try:
         from omp_singleton import _build_omp_subprocess_env
@@ -821,9 +851,10 @@ class WorkerManager:
             return {"success": False, "error": f"cwd_not_found: {orig_cwd_path}"}
 
         resolved_engine = resolve_worker_kind(engine)
-        slug = (label or f"{worker_role}-{uuid.uuid4().hex[:6]}").strip()
+        norm_role = (worker_role or "general").strip().lower() or "general"
+        resolved_model = resolve_worker_role_model(norm_role, explicit_model=model)
+        slug = (label or f"{norm_role}-{uuid.uuid4().hex[:6]}").strip()
         worker_id = "".join(c if c.isalnum() or c in "-_" else "-" for c in slug).strip("-") or f"worker-{uuid.uuid4().hex[:6]}"
-
         eff_cwd = str(orig_cwd_path)
         worktree_branch = ""
         repo_cwd = ""
@@ -852,7 +883,7 @@ class WorkerManager:
             worktree_branch=worktree_branch,
             backlog_id=clean_backlog_id,
             engine=resolved_engine,
-            worker_role=worker_role,
+            worker_role=norm_role,
             origin=origin,
             name=display_name,
             task_title=canonical_title,
@@ -861,7 +892,7 @@ class WorkerManager:
             criteria=criteria,
             max_retries=max_retries,
             auto_review=auto_review,
-            model=model,
+            model=resolved_model,
             idle_timeout_seconds=idle_timeout_seconds or self._idle_timeout_seconds,
         )
         with self._lock:
@@ -887,7 +918,8 @@ class WorkerManager:
             "worker_id": worker_id,
             "agent": worker_id,
             "engine": resolved_engine,
-            "worker_role": worker_role,
+            "worker_role": norm_role,
+            "model": resolved_model,
             "origin": origin,
             "cwd": eff_cwd,
             "worktree_branch": worktree_branch,

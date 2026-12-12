@@ -1160,3 +1160,117 @@ def test_resident_worker_tool_call_in_place_merge_and_error_summary(tmp_path, mo
     assert lines[1].endswith("）")
     summary_part = lines[1].split("（", 1)[1][:-1]
     assert 0 < len(summary_part) <= 60
+
+
+def test_spawn_worker_role_default_models_and_override_priority(tmp_path, monkeypatch):
+    """驗證四大 worker_role 預設模型與思考等級分流、環境變數覆寫，以及顯式 model 最高優先權"""
+    import main as app_main
+    from worker_manager import WorkerManager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    for key in ("WORKER_MODEL_CODING", "WORKER_MODEL_BACKLOG", "WORKER_MODEL_RESEARCH", "WORKER_MODEL_GENERAL"):
+        monkeypatch.delenv(key, raising=False)
+
+    wm = WorkerManager(idle_timeout_seconds=60)
+    expected_defaults = {
+        "coding": "Gemini-GW-LB/gemini-4-hydrogen:med",
+        "backlog": "Gemini-GW-LB/gemini-4-hydrogen:med",
+        "research": "Gemini-GW-LB/gemini-4-neon:med",
+        "general": "Gemini-GW-LB/gemini-4-neon:low",
+    }
+
+    with patch.object(wm, "_run_worker_lifecycle"), \
+         patch("scripts.herdr_coordinator.refine_task_requirement_for_action_queue", return_value={"task_title": "角色模型測試", "task_summary": "測試"}):
+        for role, expected_model in expected_defaults.items():
+            res = wm.spawn_worker(
+                cwd=str(tmp_path),
+                prompt=f"執行 {role} 任務",
+                worker_role=role,
+                engine="omp",
+            )
+            assert res["success"] is True
+            assert res["model"] == expected_model
+            worker = wm.get_worker(res["worker_id"])
+            assert worker is not None
+            assert worker.model == expected_model
+
+        # 環境變數覆寫角色預設模型
+        monkeypatch.setenv("WORKER_MODEL_RESEARCH", "Gemini-GW-LB/custom-research:low")
+        res_env = wm.spawn_worker(
+            cwd=str(tmp_path),
+            prompt="環境變數覆寫測試",
+            worker_role="research",
+            engine="omp",
+        )
+        assert res_env["model"] == "Gemini-GW-LB/custom-research:low"
+        assert wm.get_worker(res_env["worker_id"]).model == "Gemini-GW-LB/custom-research:low"
+
+        # 顯式傳入 model 擁有最高優先權（高於環境變數與角色預設）
+        res_explicit = wm.spawn_worker(
+            cwd=str(tmp_path),
+            prompt="顯式模型優先權測試",
+            worker_role="general",
+            engine="omp",
+            model="Gemini-GW-LB/gemini-4-hydrogen:high",
+        )
+        assert res_explicit["model"] == "Gemini-GW-LB/gemini-4-hydrogen:high"
+        assert wm.get_worker(res_explicit["worker_id"]).model == "Gemini-GW-LB/gemini-4-hydrogen:high"
+
+
+def test_readonly_review_default_lightweight_model_and_env_override(tmp_path, monkeypatch):
+    """驗證品管審查在未設定 HERDR_REVIEW_MODEL 時預設使用 Gemini-GW-LB/gemini-4-neon:low，且支援環境變數覆寫"""
+    from scripts import herdr_coordinator as hc
+
+    monkeypatch.delenv("HERDR_REVIEW_MODEL", raising=False)
+    monkeypatch.setenv("HERDR_REVIEW_ENGINE", "omp")
+
+    captured_cmds = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = '{"verdict": "PASS", "summary": "OK", "feedback": ""}'
+        stderr = ""
+
+    def _fake_subproc_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    with patch.object(hc.subprocess, "run", side_effect=_fake_subproc_run):
+        res_default = hc.review_worker_output(
+            task_prompt="實作功能",
+            criteria="通過測試",
+            turn_data={"latest_reply": "已完成實作，0 failed", "tool_calls": ["edit"]},
+            git_evidence="diff --git a/foo.py b/foo.py",
+            cwd=str(tmp_path),
+            verify_commands=[],
+        )
+    assert res_default["verdict"] == "PASS"
+    assert len(captured_cmds) == 1
+    assert "--model=Gemini-GW-LB/gemini-4-neon:low" in captured_cmds[0]
+
+    # Gateway fallback 路徑未設定 HERDR_REVIEW_MODEL 時亦預設傳入 Gemini-GW-LB/gemini-4-neon:low
+    gateway_calls = []
+    with patch("common.stateless_llm.run_stateless_json", side_effect=lambda prompt, **kw: gateway_calls.append(kw) or {"verdict": "PASS", "summary": "OK", "feedback": ""}):
+        res_gw = hc.run_stateless_readonly_review(
+            task_prompt="檢查差異",
+            criteria_block="符合規格",
+            git_evidence="diff --git a/foo.py b/foo.py",
+            use_cli=False,
+        )
+    assert res_gw["verdict"] == "PASS"
+    assert len(gateway_calls) == 1
+    assert gateway_calls[0]["model_override"] == "Gemini-GW-LB/gemini-4-neon:low"
+
+    # 設定 HERDR_REVIEW_MODEL 時允許覆寫
+    monkeypatch.setenv("HERDR_REVIEW_MODEL", "Gemini-GW-LB/gemini-4-hydrogen:med")
+    captured_cmds.clear()
+    with patch.object(hc.subprocess, "run", side_effect=_fake_subproc_run):
+        hc.review_worker_output(
+            task_prompt="實作功能",
+            criteria="通過測試",
+            turn_data={"latest_reply": "已完成實作，0 failed", "tool_calls": ["edit"]},
+            git_evidence="diff --git a/foo.py b/foo.py",
+            cwd=str(tmp_path),
+            verify_commands=[],
+        )
+    assert "--model=Gemini-GW-LB/gemini-4-hydrogen:med" in captured_cmds[0]
