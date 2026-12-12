@@ -676,12 +676,10 @@ def test_omp_nvidia_glm_models_discovered_from_models_db(tmp_path, monkeypatch):
     models = omp_singleton._load_curated_omp_models()
     assert [m["id"] for m in models] == [
         "Gemini-GW-LB/gemini-4-hydrogen",
-        "nvidia/z-ai/glm-5.3",
         "nvidia/z-ai/glm-5.3-flash",
     ]
     assert [m["label"] for m in models] == [
         "Gemini 4 Hydrogen (LB)",
-        "GLM-5.3 (NVIDIA)",
         "GLM-5.3-Flash (NVIDIA)",
     ]
 

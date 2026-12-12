@@ -101,7 +101,7 @@ DEFAULT_OMP_MODELS: List[dict] = [
 ]
 
 OMP_ALLOWED_MODEL_IDS = frozenset({"gemini-4-hydrogen", "gemini-4-neon"})
-OMP_ALLOWED_NVIDIA_MODEL_IDS = ("z-ai/glm-5.3", "z-ai/glm-5.3-flash")
+OMP_ALLOWED_NVIDIA_MODEL_IDS = ("z-ai/glm-5.3-flash",)
 
 
 def _parse_omp_models_yml_fallback(text: str) -> dict:

@@ -551,7 +551,7 @@ def test_auto_dispatch_engine_model_and_gateway_quota(tmp_path):
     r5h_g, r7d_g, src_g = disp.resolve_quota_for_target(qs, "agy", "hydrogen")
     assert (r5h_g, r7d_g, src_g) == (95.0, 12.0, "agy:gemini")
 
-    r5h_nv, r7d_nv, src_nv = disp.resolve_quota_for_target(qs, "omp", "nvidia/z-ai/glm-5.3")
+    r5h_nv, r7d_nv, src_nv = disp.resolve_quota_for_target(qs, "omp", "nvidia/z-ai/glm-5.3-flash")
     assert (r5h_nv, r7d_nv, src_nv) == (100.0, 100.0, "omp:nvidia")
 
     # Follow main brain prefs when engine/model are empty
