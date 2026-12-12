@@ -55,6 +55,7 @@ def main() -> None:
     p_spawn.add_argument("--worktree", action="store_true", help="啟用 Git Worktree 隔離")
     p_spawn.add_argument("--no-review", action="store_true", help="略過自動品管審查")
     p_spawn.add_argument("--backlog-id", default="", help="關聯 Backlog 提案 ID（驗收合流後自動結案）")
+    p_spawn.add_argument("--post-merge-cmd", default="", help="Worktree 合流且品管通過後於目標專案目錄背景執行的交付指令")
 
     sub.add_parser("list", help="列出所有活躍與待命 Workers")
 
@@ -80,6 +81,7 @@ def main() -> None:
                 "use_worktree": bool(args.worktree),
                 "no_review": bool(args.no_review),
                 "backlog_id": args.backlog_id,
+                "post_merge_cmd": args.post_merge_cmd,
             })
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.cmd == "list":

@@ -272,6 +272,7 @@ class WorkerSpawnRequest(BaseModel):
     use_worktree: bool = False
     model: str = ""
     backlog_id: str = ""
+    post_merge_cmd: str = ""
 
 class PendingActionResolveRequest(BaseModel):
     answer: str = ""
@@ -3517,6 +3518,7 @@ class HerdrSpawnDispatchRequest(BaseModel):
     max_retries: int = 3
     no_review: bool = False
     backlog_id: str = ""
+    post_merge_cmd: str = ""
 
 
 def _get_herdr_workspace_root() -> Path:
@@ -3589,6 +3591,7 @@ def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify
         use_worktree=bool(req.use_worktree),
         model=(req.model or "").strip() or None,
         backlog_id=(req.backlog_id or "").strip() or None,
+        post_merge_cmd=(req.post_merge_cmd or "").strip() or None,
     )
     if not sdata.get("success"):
         raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動 Worker 失敗"))
@@ -3602,6 +3605,7 @@ def spawn_worker_api(req: WorkerSpawnRequest, _authorized: bool = Depends(verify
         "worker_id": sdata.get("worker_id", ""),
         "agent": sdata.get("agent", ""),
         "backlog_id": sdata.get("backlog_id", ""),
+        "post_merge_cmd": sdata.get("post_merge_cmd", ""),
         "pane_id": "",
         "cwd": str(cwd_path.resolve()),
         "actions": remaining,
@@ -3668,6 +3672,7 @@ def spawn_herdr_dispatch_api(req: HerdrSpawnDispatchRequest, _authorized: bool =
         max_retries=max(0, int(req.max_retries)),
         auto_review=not req.no_review,
         backlog_id=(req.backlog_id or "").strip() or None,
+        post_merge_cmd=(req.post_merge_cmd or "").strip() or None,
     )
     if not sdata.get("success"):
         raise HTTPException(status_code=502, detail=str(sdata.get("error") or "啟動新 Worker 失敗"))

@@ -17,6 +17,7 @@ import queue
 import re
 import shlex
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -47,6 +48,18 @@ def _has_ios_code_changes(changed_files: List[str]) -> bool:
         if not basename or basename in _IOS_RELEASE_ONLY_FILENAMES:
             continue
         if basename.endswith(".md"):
+            continue
+        return True
+    return False
+
+
+def _has_runtime_py_changes(changed_files: List[str]) -> bool:
+    """Return True if changed_files includes runtime .py files outside tests/."""
+    for raw_path in changed_files or []:
+        norm = str(raw_path or "").strip().replace("\\", "/").lstrip("./")
+        if not norm.endswith(".py"):
+            continue
+        if norm.startswith("tests/") or "/tests/" in norm:
             continue
         return True
     return False
@@ -300,6 +313,7 @@ class ResidentAcpWorker:
         repo_cwd: str = "",
         orig_cwd: str = "",
         backlog_id: Optional[str] = None,
+        post_merge_cmd: Optional[str] = None,
     ) -> None:
         self.worker_id = worker_id
         self.cwd = str(Path(cwd).expanduser().resolve())
@@ -307,6 +321,7 @@ class ResidentAcpWorker:
         self.repo_cwd = repo_cwd
         self.worktree_branch = worktree_branch
         self.backlog_id: str = (backlog_id or "").strip()
+        self.post_merge_cmd: str = (post_merge_cmd or "").strip()
         self._backlog_closed: bool = False
         self.engine = engine if engine in ("agy", "omp") else "omp"
         self.worker_role = (worker_role or "general").strip().lower()
@@ -735,6 +750,7 @@ class ResidentAcpWorker:
             "origin": self.origin,
             "worktree_branch": self.worktree_branch,
             "backlog_id": self.backlog_id,
+            "post_merge_cmd": self.post_merge_cmd,
             "session_id": self.session_id,
             "session_alive": self.session_alive,
             "status": self.status,
@@ -837,8 +853,8 @@ class WorkerManager:
         batch_id: Optional[str] = None,
         batch_total: Optional[int] = None,
         backlog_id: Optional[str] = None,
+        post_merge_cmd: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Spawn a headless resident ACP worker and start executing the task asynchronously."""
         self.ensure_reaper_started()
         from scripts.herdr_coordinator import (
             create_task_worktree,
@@ -875,6 +891,7 @@ class WorkerManager:
         display_name = name or f"{orig_cwd_path.name} · {canonical_title[:24]}"
 
         clean_backlog_id = (backlog_id or "").strip()
+        clean_post_merge_cmd = (post_merge_cmd or "").strip()
         worker = ResidentAcpWorker(
             worker_id=worker_id,
             cwd=eff_cwd,
@@ -882,11 +899,12 @@ class WorkerManager:
             repo_cwd=repo_cwd,
             worktree_branch=worktree_branch,
             backlog_id=clean_backlog_id,
+            post_merge_cmd=clean_post_merge_cmd,
             engine=resolved_engine,
             worker_role=norm_role,
             origin=origin,
-            name=display_name,
             task_title=canonical_title,
+            name=display_name,
             task_summary=req_meta["task_summary"],
             task_prompt=prompt,
             criteria=criteria,
@@ -924,6 +942,7 @@ class WorkerManager:
             "cwd": eff_cwd,
             "worktree_branch": worktree_branch,
             "backlog_id": clean_backlog_id,
+            "post_merge_cmd": clean_post_merge_cmd,
             "task_title": canonical_title,
             "spawned": True,
         }
@@ -983,56 +1002,114 @@ class WorkerManager:
         worker: ResidentAcpWorker,
         merge_res: Dict[str, Any],
     ) -> str:
-        """After a verified worktree merge, schedule detached iOS packaging when ios/ code changed."""
+        """Backward-compatible alias that schedules iOS packaging when ios/ code changed."""
+        return self._run_post_merge_delivery(worker, merge_res, allow_reload=False)
+
+    def _run_post_merge_delivery(
+        self,
+        worker: ResidentAcpWorker,
+        merge_res: Dict[str, Any],
+        *,
+        allow_reload: bool = True,
+    ) -> str:
+        """After a verified worktree merge, schedule explicit or project-aware detached delivery tasks."""
         repo_cwd = str(worker.repo_cwd or "").strip()
         if not repo_cwd:
             return ""
         try:
             repo_path = Path(repo_cwd).expanduser().resolve()
-            pkg_script = repo_path / "package_ios.sh"
-            if not pkg_script.is_file() or not os.access(pkg_script, os.X_OK):
-                return ""
-
-            changed_files = _collect_merged_changed_files(str(repo_path), merge_res)
-            if not _has_ios_code_changes(changed_files):
-                return ""
-
-            bump_mode = _determine_ios_bump_mode(str(repo_path), merge_res)
-            changelog = " ".join((worker.task_title or worker.name or "iOS 自動打包更新").split()).strip()[:120]
-            if not changelog:
-                changelog = "iOS 自動打包更新"
-
-            pkg_cmd = f"./package_ios.sh --bump {bump_mode} {shlex.quote(changelog)}"
-            task_name = f"iOS 正式打包 ({bump_mode}): {changelog[:40]}"
-
             from task_manager import TaskManager
 
             tm = TaskManager()
-            spawn_res = tm.spawn_cmd(
-                name=task_name,
-                cmd=pkg_cmd,
-                cwd=str(repo_path),
-                ttl_minutes=30,
-                notify="ios",
-                sync_memory=True,
-            )
-            if isinstance(spawn_res, dict) and spawn_res.get("success"):
-                task_id = str(spawn_res.get("task_id") or "").strip()
-                if task_id:
-                    worker.artifacts.append(f"ios_package:{task_id}")
-                    note = f"📦 已自動排程 iOS 正式打包（--bump {bump_mode}，task_id={task_id}）"
-                else:
-                    note = f"📦 已自動排程 iOS 正式打包（--bump {bump_mode}）"
-                worker._append_log(note)
-                return note
+            explicit_cmd = str(worker.post_merge_cmd or "").strip()
+            if explicit_cmd:
+                title_label = " ".join((worker.task_title or worker.name or repo_path.name).split()).strip()[:48]
+                spawn_res = tm.spawn_cmd(
+                    name=f"合流後交付 ({repo_path.name}): {title_label}",
+                    cmd=explicit_cmd,
+                    cwd=str(repo_path),
+                    ttl_minutes=30,
+                    notify="ios",
+                    sync_memory=True,
+                )
+                if isinstance(spawn_res, dict) and spawn_res.get("success"):
+                    task_id = str(spawn_res.get("task_id") or "").strip()
+                    if task_id:
+                        worker.artifacts.append(f"post_merge:{task_id}")
+                        note = f"🚀 已排程合流後自訂交付指令（`{explicit_cmd}`，task_id={task_id}）"
+                    else:
+                        note = f"🚀 已排程合流後自訂交付指令（`{explicit_cmd}`）"
+                    worker._append_log(note)
+                    return note
+                err = (spawn_res.get("error") if isinstance(spawn_res, dict) else str(spawn_res)) or "spawn_cmd_failed"
+                worker._append_log(f"⚠️ 排程合流後自訂交付指令失敗：{err}")
+                return ""
 
-            err = (spawn_res.get("error") if isinstance(spawn_res, dict) else str(spawn_res)) or "spawn_cmd_failed"
-            worker._append_log(f"⚠️ 自動排程 iOS 正式打包失敗：{err}")
-            return ""
+            changed_files = _collect_merged_changed_files(str(repo_path), merge_res)
+            notes: List[str] = []
+
+            if allow_reload and _has_runtime_py_changes(changed_files):
+                reload_script = repo_path / "scripts" / "idle_safe_reload.py"
+                if reload_script.is_file():
+                    reload_cmd = f"{shlex.quote(sys.executable)} scripts/idle_safe_reload.py --quiet 5 --interval 2"
+                    reload_res = tm.spawn_cmd(
+                        name=f"安全重載 ({repo_path.name})",
+                        cmd=reload_cmd,
+                        cwd=str(repo_path),
+                        ttl_minutes=15,
+                        notify="none",
+                        sync_memory=False,
+                    )
+                    if isinstance(reload_res, dict) and reload_res.get("success"):
+                        task_id = str(reload_res.get("task_id") or "").strip()
+                        if task_id:
+                            worker.artifacts.append(f"idle_safe_reload:{task_id}")
+                            note = f"🔄 已自動排程背景安全重載（task_id={task_id}）"
+                        else:
+                            note = "🔄 已自動排程背景安全重載"
+                        worker._append_log(note)
+                        notes.append(note)
+                    else:
+                        err = (reload_res.get("error") if isinstance(reload_res, dict) else str(reload_res)) or "spawn_cmd_failed"
+                        worker._append_log(f"⚠️ 自動排程背景安全重載失敗：{err}")
+
+            pkg_script = repo_path / "package_ios.sh"
+            if pkg_script.is_file() and os.access(pkg_script, os.X_OK) and _has_ios_code_changes(changed_files):
+                try:
+                    bump_mode = _determine_ios_bump_mode(str(repo_path), merge_res)
+                    changelog = " ".join((worker.task_title or worker.name or "iOS 自動打包更新").split()).strip()[:120]
+                    if not changelog:
+                        changelog = "iOS 自動打包更新"
+
+                    pkg_cmd = f"./package_ios.sh --bump {bump_mode} {shlex.quote(changelog)}"
+                    task_name = f"iOS 正式打包 ({bump_mode}): {changelog[:40]}"
+                    spawn_res = tm.spawn_cmd(
+                        name=task_name,
+                        cmd=pkg_cmd,
+                        cwd=str(repo_path),
+                        ttl_minutes=30,
+                        notify="ios",
+                        sync_memory=True,
+                    )
+                    if isinstance(spawn_res, dict) and spawn_res.get("success"):
+                        task_id = str(spawn_res.get("task_id") or "").strip()
+                        if task_id:
+                            worker.artifacts.append(f"ios_package:{task_id}")
+                            note = f"📦 已自動排程 iOS 正式打包（--bump {bump_mode}，task_id={task_id}）"
+                        else:
+                            note = f"📦 已自動排程 iOS 正式打包（--bump {bump_mode}）"
+                        worker._append_log(note)
+                        notes.append(note)
+                    else:
+                        err = (spawn_res.get("error") if isinstance(spawn_res, dict) else str(spawn_res)) or "spawn_cmd_failed"
+                        worker._append_log(f"⚠️ 自動排程 iOS 正式打包失敗：{err}")
+                except Exception as pkg_exc:
+                    worker._append_log(f"⚠️ 自動排程 iOS 正式打包異常：{pkg_exc}")
+
+            return "\n".join(notes)
         except Exception as exc:
-            worker._append_log(f"⚠️ 自動排程 iOS 正式打包異常：{exc}")
+            worker._append_log(f"⚠️ 合流後交付排程異常：{exc}")
             return ""
-
     def _report_worker_error(
         self,
         worker: ResidentAcpWorker,
@@ -1228,7 +1305,7 @@ class WorkerManager:
                     qa_passed = (verdict == "PASS")
 
                 # Merge worktree if isolated
-                ios_pkg_note = ""
+                post_merge_note = ""
                 if worker.worktree_branch and worker.repo_cwd:
                     merge_res = merge_and_cleanup_worktree(
                         worktree_cwd=worker.cwd,
@@ -1252,12 +1329,12 @@ class WorkerManager:
                     if merge_res.get("head_commit"):
                         worker.artifacts.append(f"commit:{str(merge_res['head_commit'])[:10]}")
                     if qa_passed:
-                        ios_pkg_note = self._maybe_schedule_ios_package(worker, merge_res)
+                        post_merge_note = self._run_post_merge_delivery(worker, merge_res)
 
                 # Task completed! Auto-close linked Backlog item if QA passed & merged (or non-worktree completed)
                 summary = (reply or "").strip()[:2000] or "任務已完成"
-                if ios_pkg_note and ios_pkg_note not in summary:
-                    summary = f"{summary}\n\n{ios_pkg_note}"
+                if post_merge_note and post_merge_note not in summary:
+                    summary = f"{summary}\n\n{post_merge_note}"
                 if worker.backlog_id and qa_passed and not worker._backlog_closed:
                     try:
                         import backlog_store

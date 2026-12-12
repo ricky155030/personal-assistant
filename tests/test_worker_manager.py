@@ -1280,3 +1280,182 @@ def test_readonly_review_default_lightweight_model_and_env_override(tmp_path, mo
             verify_commands=[],
         )
     assert "--model=Gemini-GW-LB/gemini-4-hydrogen:med" in captured_cmds[0]
+
+
+def test_post_merge_delivery_explicit_cmd_and_project_aware_reload(tmp_path, monkeypatch):
+    """驗證合流後交付機制：顯式 post_merge_cmd 優先、非 tests/ .py 異動且具 idle_safe_reload.py 自動排程重載，以及僅改 tests/ 或無重載腳本專案不誤觸"""
+    import sys
+    import main as app_main
+    from scripts import worker_cli
+    from task_manager import TaskManager
+    from worker_manager import ResidentAcpWorker, WorkerManager, worker_manager
+
+    monkeypatch.setattr(app_main.settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(app_main.settings, "API_KEY", "")
+
+    # 1. CLI --post-merge-cmd 與 /api/workers/spawn 透傳驗證
+    sent_requests = []
+
+    def _fake_api_request(method, path, payload=None):
+        sent_requests.append((method, path, payload))
+        return {"status": "ok", "worker_id": "w-cli-pm"} 
+
+    monkeypatch.setattr(worker_cli, "_api_request", _fake_api_request)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "worker_cli.py",
+            "spawn",
+            "--cwd",
+            str(tmp_path),
+            "--prompt",
+            "執行任務",
+            "--role",
+            "backlog",
+            "--post-merge-cmd",
+            "./service.sh restart",
+        ],
+    )
+    worker_cli.main()
+    assert sent_requests[0][2]["post_merge_cmd"] == "./service.sh restart"
+
+    with worker_manager._lock:
+        worker_manager._workers.clear()
+
+    def _fake_lifecycle(worker, initial_prompt, batch_id=None, batch_total=None):
+        worker.session_id = "sess-pm-api"
+        worker.session_alive = True
+        worker.mark_idle()
+
+    client = TestClient(app_main.app)
+    with patch.object(worker_manager, "_run_worker_lifecycle", side_effect=_fake_lifecycle), \
+         patch("scripts.herdr_coordinator.refine_task_requirement_for_action_queue", return_value={"task_title": "測試透傳", "task_summary": "測試"}):
+        resp = client.post("/api/workers/spawn", json={
+            "cwd": str(tmp_path),
+            "prompt": "測試透傳",
+            "worker_role": "coding",
+            "post_merge_cmd": "./custom_deploy.sh",
+        })
+        assert resp.status_code == 200
+        assert resp.json()["post_merge_cmd"] == "./custom_deploy.sh"
+        wid = resp.json()["worker_id"]
+        w_obj = worker_manager.get_worker(wid)
+        assert w_obj is not None
+        assert w_obj.post_merge_cmd == "./custom_deploy.sh"
+        assert w_obj.to_dict()["post_merge_cmd"] == "./custom_deploy.sh"
+        client.post(f"/api/workers/{wid}/close")
+
+    # 建立具備 scripts/idle_safe_reload.py 與可執行 package_ios.sh 的目標專案目錄
+    proj_with_reload = tmp_path / "proj-assistant"
+    (proj_with_reload / "scripts").mkdir(parents=True)
+    (proj_with_reload / "scripts" / "idle_safe_reload.py").write_text("# reload\n", encoding="utf-8")
+    pkg_sh = proj_with_reload / "package_ios.sh"
+    pkg_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pkg_sh.chmod(0o755)
+
+    spawned_calls = []
+    seq = [0]
+
+    def _fake_spawn_cmd(self, name, cmd, cwd=None, ttl_minutes=120, notify="ios", sync_memory=True, on_success_cmd=None, on_fail_cmd=None):
+        seq[0] += 1
+        tid = f"task_pm_{seq[0]}"
+        spawned_calls.append({
+            "task_id": tid,
+            "name": name,
+            "cmd": cmd,
+            "cwd": cwd,
+            "ttl_minutes": ttl_minutes,
+            "notify": notify,
+            "sync_memory": sync_memory,
+        })
+        return {"success": True, "task_id": tid, "pid": 99999}
+
+    monkeypatch.setattr(TaskManager, "spawn_cmd", _fake_spawn_cmd)
+    wm = WorkerManager(idle_timeout_seconds=60)
+
+    def _run_merge_case(repo_dir: Path, changed_files: list[str], post_merge_cmd: str = "") -> ResidentAcpWorker:
+        spawned_calls.clear()
+        w = ResidentAcpWorker(
+            worker_id=f"w-{repo_dir.name}-{seq[0]}",
+            cwd=str(tmp_path / "wt"),
+            orig_cwd=str(repo_dir),
+            repo_cwd=str(repo_dir),
+            worktree_branch="feat/test",
+            engine="omp",
+            worker_role="backlog",
+            name="測試交付",
+            task_title="feat(worker): test delivery",
+            task_prompt="實作功能",
+            criteria="通過測試",
+            auto_review=True,
+            post_merge_cmd=post_merge_cmd,
+        )
+        with patch.object(w, "start", return_value="sess-1"), \
+             patch.object(w, "run_prompt", return_value={"reply": "完成實作", "tool_calls": ["edit"]}), \
+             patch("scripts.herdr_coordinator.collect_workspace_evidence", return_value="diff"), \
+             patch("scripts.herdr_coordinator.review_worker_output", return_value={"verdict": "PASS", "feedback": "", "summary": "OK"}), \
+             patch("scripts.herdr_coordinator.merge_and_cleanup_worktree", return_value={
+                 "success": True,
+                 "head_commit": "1234567890ab",
+                 "changed_files": changed_files,
+                 "commit_message": "feat(worker): test delivery",
+             }), \
+             patch("scripts.herdr_coordinator.trigger_brain_completion_report", return_value=True):
+            wm._run_worker_lifecycle(w, "實作功能")
+        return w
+
+    # 2. 顯式 post_merge_cmd 優先執行（覆寫自動偵測的 reload 與 ios 打包）
+    w_explicit = _run_merge_case(
+        proj_with_reload,
+        changed_files=["worker_manager.py", "ios/App.swift"],
+        post_merge_cmd="./service.sh restart",
+    )
+    assert len(spawned_calls) == 1
+    assert spawned_calls[0]["cmd"] == "./service.sh restart"
+    assert spawned_calls[0]["cwd"] == str(proj_with_reload.resolve())
+    tid_explicit = spawned_calls[0]["task_id"]
+    assert f"post_merge:{tid_explicit}" in w_explicit.artifacts
+    assert tid_explicit in w_explicit.summary
+    assert "./service.sh restart" in w_explicit.summary
+
+    # 3. 未指定 post_merge_cmd，修改非 tests/ .py 且具 idle_safe_reload.py 時自動排程背景安全重載
+    w_reload = _run_merge_case(
+        proj_with_reload,
+        changed_files=["worker_manager.py", "tests/test_worker_manager.py"],
+    )
+    assert len(spawned_calls) == 1
+    assert "scripts/idle_safe_reload.py --quiet 5 --interval 2" in spawned_calls[0]["cmd"]
+    assert spawned_calls[0]["cwd"] == str(proj_with_reload.resolve())
+    tid_reload = spawned_calls[0]["task_id"]
+    assert f"idle_safe_reload:{tid_reload}" in w_reload.artifacts
+    assert tid_reload in w_reload.summary
+
+    # 4. 僅改動 tests/*.py 時不誤觸安全重載
+    w_tests_only = _run_merge_case(
+        proj_with_reload,
+        changed_files=["tests/test_worker_manager.py", "sub/tests/test_extra.py"],
+    )
+    assert spawned_calls == []
+    assert not any(a.startswith("idle_safe_reload:") for a in w_tests_only.artifacts)
+
+    # 5. 其他無 scripts/idle_safe_reload.py 的專案即使改動 .py 也不誤觸重載
+    proj_other = tmp_path / "other-project"
+    proj_other.mkdir(parents=True)
+    w_other_proj = _run_merge_case(
+        proj_other,
+        changed_files=["app.py"],
+    )
+    assert spawned_calls == []
+    assert not any(a.startswith("idle_safe_reload:") for a in w_other_proj.artifacts)
+
+    # 6. iOS 程式碼異動維持自動排程 package_ios.sh
+    w_ios = _run_merge_case(
+        proj_with_reload,
+        changed_files=["ios/MacMiniAssistant/ContentView.swift"],
+    )
+    assert len(spawned_calls) == 1
+    assert "./package_ios.sh --bump minor" in spawned_calls[0]["cmd"]
+    tid_ios = spawned_calls[0]["task_id"]
+    assert f"ios_package:{tid_ios}" in w_ios.artifacts
+    assert tid_ios in w_ios.summary
