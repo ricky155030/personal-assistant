@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import json
-import mimetypes
 import os
 import queue
 import re
@@ -289,6 +288,8 @@ class OmpResidentWorker:
         self.stderr_file = None
         self.stdout_queue: queue.Queue = queue.Queue()
         self.reader_thread: Optional[threading.Thread] = None
+        self._last_failed_fingerprint: Optional[str] = None
+        self._last_failed_media_paths: List[str] = []
 
     def _next_rpc_id(self) -> int:
         with self._rpc_id_lock:
@@ -893,28 +894,71 @@ class OmpResidentWorker:
                 self.last_active_time = time.time()
 
     @staticmethod
-    def _build_prompt_blocks(query: str, media: Optional[List[dict]] = None) -> List[dict]:
-        blocks: List[dict] = []
+    def _compute_media_hashes(media: Optional[List[dict]] = None) -> List[str]:
+        hashes: List[str] = []
+        if not media:
+            return hashes
+        for item in media:
+            if not isinstance(item, dict):
+                continue
+            preset = str(item.get("sha256") or "").strip()
+            if preset:
+                hashes.append(preset)
+                continue
+            uri = str(item.get("uri") or "").strip()
+            if uri:
+                p = Path(uri.replace("file://", ""))
+                if p.exists():
+                    try:
+                        hashes.append(hashlib.sha256(p.read_bytes()).hexdigest()[:16])
+                        continue
+                    except Exception:
+                        pass
+                hashes.append(str(p))
+                continue
+            b64_data = str(item.get("data_base64") or item.get("data") or "").strip()
+            if b64_data:
+                hashes.append(hashlib.sha256(b64_data.encode("utf-8")).hexdigest()[:16])
+        return hashes
+
+    @staticmethod
+    def _normalize_retry_query(query: str) -> str:
+        lines = []
+        for line in (query or "").splitlines():
+            s = line.strip()
+            if not s or s.startswith("🖼️ 圖片："):
+                continue
+            lines.append(s)
+        return "\n".join(lines).strip()
+
+    @classmethod
+    def _build_request_fingerprint(cls, query: str, media: Optional[List[dict]] = None) -> str:
+        norm_q = cls._normalize_retry_query(query)
+        media_hashes = cls._compute_media_hashes(media)
+        payload = json.dumps({"q": norm_q, "media": media_hashes}, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _dedupe_retry_image_prompt(query: str, media: Optional[List[dict]] = None, is_retry_match: bool = False) -> str:
+        text = query or "你好"
+        if not is_retry_match:
+            return text
+        reused_paths: List[str] = []
         if media:
             for item in media:
-                mime_type = item.get("mime_type") or item.get("mimeType") or "image/jpeg"
-                b64_data = item.get("data")
-                uri = item.get("uri") or ""
-                if not b64_data and uri:
-                    try:
-                        file_path = Path(uri.replace("file://", ""))
-                        if file_path.exists():
-                            guessed, _ = mimetypes.guess_type(str(file_path))
-                            if guessed:
-                                mime_type = guessed
-                            b64_data = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                    except Exception as ex:
-                        print(f"[OmpResident] ⚠️ 讀取圖片轉 Base64 失敗 ({uri}): {ex}")
-                if b64_data:
-                    blocks.append({"type": "image", "mimeType": mime_type, "data": b64_data})
-        blocks.append({"type": "text", "text": query or "你好"})
-        return blocks
+                if isinstance(item, dict) and item.get("uri"):
+                    reused_paths.append(str(Path(str(item["uri"]).replace("file://", "")).resolve()))
+        kept_lines = [line for line in text.splitlines() if not line.strip().startswith("🖼️ 圖片：")]
+        base_text = "\n".join(kept_lines).strip() or "你好"
+        if reused_paths:
+            joined = "、".join(reused_paths)
+            return f"{base_text}\n\n（重試沿用前次圖片路徑，略過重複注入：{joined}）"
+        return base_text
 
+    @staticmethod
+    def _build_prompt_blocks(query: str, media: Optional[List[dict]] = None) -> List[dict]:
+        # 圖片改以內容雜湊本機路徑參考傳遞，由大腦按需以 read 工具讀取，不再塞入 Base64 image block
+        return [{"type": "text", "text": query or "你好"}]
     def send_query_stream(
         self,
         query: str,
@@ -944,7 +988,9 @@ class OmpResidentWorker:
             self._active_turn_id = req_id
             self._cancel_requested = False
             # omp acp 啟動時已自動由 cwd 載入專案 AGENTS.md 至系統 <repo-rules>，不再重複注入 [USER] 訊息
-            prompt_text = query
+            req_fingerprint = self._build_request_fingerprint(query, media)
+            is_retry_match = bool(self._last_failed_fingerprint and self._last_failed_fingerprint == req_fingerprint)
+            prompt_text = self._dedupe_retry_image_prompt(query, media=media, is_retry_match=is_retry_match)
             self._send_rpc(
                 {
                     "jsonrpc": "2.0",
@@ -966,6 +1012,7 @@ class OmpResidentWorker:
         timed_out = False
         timeout_reason = ""
         timed_out_by_idle = False
+        turn_succeeded = False
         tool_calls_count = 0
         tool_labels_by_id: dict[str, str] = {}
         idle_limit = float(OMP_STREAM_IDLE_TIMEOUT_SEC)
@@ -1131,6 +1178,13 @@ class OmpResidentWorker:
             with self.lock:
                 self._active_turn_id = None
                 self.last_active_time = time.time()
+                if not turn_succeeded:
+                    self._last_failed_fingerprint = req_fingerprint
+                    self._last_failed_media_paths = [
+                        str(Path(str(m.get("uri")).replace("file://", "")).resolve())
+                        for m in (media or [])
+                        if isinstance(m, dict) and m.get("uri")
+                    ]
         total_latency = time.perf_counter() - start_t
         ttft = (first_token_t - start_t) if first_token_t else total_latency
         full_thought = _merge_thought_and_narration(thought_parts, pre_tool_narration_parts)
@@ -1169,6 +1223,24 @@ class OmpResidentWorker:
             if timed_out_by_idle:
                 self.restart(force_new_session=False)
         clean_reply = _finalize_reply_and_metadata("".join(stage_reply_parts).strip(), metadata)
+        failed_turn = bool(
+            timed_out
+            or was_cancelled
+            or not clean_reply
+            or any(tag in clean_reply for tag in ("502", "Bad Gateway", "upstream_error", "OMP ACP prompt 錯誤"))
+        )
+        with self.lock:
+            if failed_turn:
+                self._last_failed_fingerprint = req_fingerprint
+                self._last_failed_media_paths = [
+                    str(Path(str(m.get("uri")).replace("file://", "")).resolve())
+                    for m in (media or [])
+                    if isinstance(m, dict) and m.get("uri")
+                ]
+            else:
+                turn_succeeded = True
+                self._last_failed_fingerprint = None
+                self._last_failed_media_paths = []
         quick_replies = _quick_replies_for(
             clean_reply,
             user_query=query,
@@ -1862,10 +1934,13 @@ class OmpBrainEngine(BaseBrainEngine):
 
         effective_prompt = query
         if media:
-            paths = [str(m.get("uri")) for m in media if m.get("uri")]
-            if paths:
-                effective_prompt = f"{query}\n\n（附加檔案路徑：\n" + "\n".join(paths) + "）"
-        cmd.append(effective_prompt)
+            missing_paths = [
+                str(m.get("uri"))
+                for m in media
+                if m.get("uri") and str(m.get("uri")) not in (query or "")
+            ]
+            if missing_paths:
+                effective_prompt = f"{query}\n\n（附加檔案路徑：\n" + "\n".join(missing_paths) + "）"
 
         start_t = time.perf_counter()
         first_token_t: Optional[float] = None

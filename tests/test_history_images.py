@@ -93,3 +93,106 @@ def test_get_history_image_endpoint_security_and_serving(tmp_path):
 
         missing_resp = client.get("/api/history/images/missing.jpg")
         assert missing_resp.status_code == 404
+
+
+def test_prepare_media_and_image_contexts_sha256_dedupe_and_path_injection(tmp_path):
+    import base64
+    img_bytes = b"\x89PNG\r\n\x1a\nfake-image-payload-for-sha256-dedupe"
+    b64_str = base64.b64encode(img_bytes).decode("ascii")
+    payload = main.ChatRequest(
+        query="幫我看這兩張圖",
+        media=[
+            {"mime_type": "image/png", "data_base64": b64_str},
+            {"mime_type": "image/png", "data_base64": b64_str},
+        ],
+        image_base64=b64_str,
+    )
+    media_1, ctx_1 = main._prepare_media_and_image_contexts(payload, upload_dir=tmp_path)
+    assert len(media_1) == 1
+    assert len(ctx_1) == 1
+    saved_path = tmp_path / f"img_{media_1[0]['sha256']}.png"
+    assert saved_path.exists()
+    assert media_1[0]["uri"] == str(saved_path.resolve())
+    assert f"🖼️ 圖片：{saved_path.name}（本機路徑：{saved_path.resolve()}）" == ctx_1[0]
+
+    # 第二次上傳相同二進位內容應複用同一實體檔案而不重複寫入
+    mtime_before = saved_path.stat().st_mtime_ns
+    media_2, ctx_2 = main._prepare_media_and_image_contexts(
+        main.ChatRequest(query="再看一次", image_base64=b64_str),
+        upload_dir=tmp_path,
+    )
+    assert len(media_2) == 1
+    assert media_2[0]["uri"] == str(saved_path.resolve())
+    assert saved_path.stat().st_mtime_ns == mtime_before
+    assert ctx_2 == ctx_1
+
+    # 歷史查詢清理應將圖片路徑提示精簡為 🖼️ <檔名>
+    raw_q = f"幫我看這兩張圖\n\n{ctx_1[0]}"
+    assert main._clean_history_query(raw_q) == f"幫我看這兩張圖\n\n🖼️ {saved_path.name}"
+
+
+def test_omp_build_prompt_blocks_omits_base64_and_retry_dedupes_same_fingerprint(tmp_path):
+    from omp_singleton import OmpResidentWorker
+
+    img_file = tmp_path / "img_deadbeefcafebabe.jpg"
+    img_file.write_bytes(b"fake-jpeg-bytes")
+    media = [{"mime_type": "image/jpeg", "uri": str(img_file), "sha256": "deadbeefcafebabe"}]
+    query_with_path = f"請分析這張圖\n\n🖼️ 圖片：{img_file.name}（本機路徑：{img_file.resolve()}）"
+
+    # 1. _build_prompt_blocks 僅輸出純文字區塊，絕不夾帶 Base64 image block
+    blocks = OmpResidentWorker._build_prompt_blocks(query_with_path, media=media)
+    assert blocks == [{"type": "text", "text": query_with_path}]
+    assert all(b.get("type") != "image" for b in blocks)
+
+    # 2. 模擬首輪失敗（502 / 空回覆）後緊接著送入相同圖文指紋，應標註沿用前次圖片路徑不重複注入
+    worker = OmpResidentWorker("Gemini-GW-1/gemini-4-hydrogen")
+    worker._is_ready = True
+    worker.session_id = "sess-retry-dedupe"
+    worker._save_session_state = lambda: None
+    sent_payloads = []
+
+    class DummyProc:
+        def poll(self):
+            return None
+
+    worker.proc = DummyProc()
+    rpc_seq = iter([101, 102, 103])
+    worker._next_rpc_id = lambda: next(rpc_seq)
+
+    def fake_send_rpc(payload):
+        sent_payloads.append(payload)
+        rid = payload["id"]
+        if rid == 101:
+            worker.stdout_queue.put({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "sess-retry-dedupe", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "HTTP 502 Bad Gateway"}}},
+            })
+            worker.stdout_queue.put({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        else:
+            worker.stdout_queue.put({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "sess-retry-dedupe", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "分析完成"}}},
+            })
+            worker.stdout_queue.put({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+
+    worker._send_rpc = fake_send_rpc
+
+    # 第 1 次送出（失敗）
+    list(worker.send_query_stream(query_with_path, media=media))
+    first_prompt = sent_payloads[0]["params"]["prompt"]
+    assert len(first_prompt) == 1 and first_prompt[0]["type"] == "text"
+    assert "🖼️ 圖片：img_deadbeefcafebabe.jpg" in first_prompt[0]["text"]
+
+    # 第 2 次重試相同圖文（去重標註複用路徑）
+    list(worker.send_query_stream(query_with_path, media=media))
+    second_prompt = sent_payloads[1]["params"]["prompt"]
+    assert len(second_prompt) == 1 and second_prompt[0]["type"] == "text"
+    assert "重試沿用前次圖片路徑，略過重複注入" in second_prompt[0]["text"]
+    assert "🖼️ 圖片：" not in second_prompt[0]["text"]
+
+    # 第 3 次在成功後再次送出相同圖文（已清除失敗指紋，恢復正常注入）
+    list(worker.send_query_stream(query_with_path, media=media))
+    third_prompt = sent_payloads[2]["params"]["prompt"]
+    assert "🖼️ 圖片：img_deadbeefcafebabe.jpg" in third_prompt[0]["text"]

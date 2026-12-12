@@ -6,6 +6,10 @@ import asyncio
 import threading
 from datetime import datetime
 from typing import Optional, List
+import base64
+import hashlib
+import mimetypes
+from pathlib import Path
 from fastapi import FastAPI, Header, HTTPException, Depends, status, File, Form, UploadFile
 from fastapi.responses import StreamingResponse, Response, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -199,6 +203,116 @@ class ChatResponse(BaseModel):
     latency_seconds: Optional[float] = None
     task_id: Optional[str] = None # async 模式回傳，供 GET /api/chat/result/{task_id} 輪詢
 
+
+_IMAGE_EXT_BY_MIME = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+}
+
+
+def _detect_image_mime_from_bytes(raw_bytes: bytes, fallback_mime: Optional[str] = None) -> str:
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    norm = (fallback_mime or "").strip().lower().split(";", 1)[0]
+    return norm or "image/jpeg"
+
+
+def _infer_image_extension(mime_type: Optional[str] = None, fallback_path: Optional[Path] = None) -> str:
+    norm_mime = (mime_type or "").strip().lower().split(";", 1)[0]
+    if norm_mime in _IMAGE_EXT_BY_MIME:
+        return _IMAGE_EXT_BY_MIME[norm_mime]
+    if fallback_path is not None and fallback_path.suffix:
+        return fallback_path.suffix.lower()
+    guessed = mimetypes.guess_extension(norm_mime) if norm_mime else None
+    if guessed == ".jpe":
+        return ".jpg"
+    return guessed or ".jpg"
+
+
+def _store_hashed_image_bytes(raw_bytes: bytes, upload_dir: Path, mime_type: str = "image/jpeg") -> Path:
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(upload_dir.glob(f"img_{digest}.*"))
+    if existing:
+        return existing[0].resolve()
+    detected_mime = _detect_image_mime_from_bytes(raw_bytes, fallback_mime=mime_type)
+    ext = _infer_image_extension(mime_type=detected_mime)
+    target = upload_dir / f"img_{digest}{ext}"
+    if not target.exists():
+        target.write_bytes(raw_bytes)
+    return target.resolve()
+
+def _prepare_media_and_image_contexts(payload: ChatRequest, upload_dir: Optional[Path] = None) -> tuple[List[dict], List[str]]:
+    target_dir = upload_dir or (settings.BASE_DIR / "data" / "ios_uploads")
+    effective_media: List[dict] = []
+    image_contexts: List[str] = []
+    seen_paths: set[str] = set()
+
+    def _register_path(img_path: Path, mime_hint: Optional[str] = None, digest_hint: Optional[str] = None) -> None:
+        resolved = img_path.resolve()
+        resolved_str = str(resolved)
+        if resolved_str in seen_paths:
+            return
+        seen_paths.add(resolved_str)
+        guessed_mime, _ = mimetypes.guess_type(resolved_str)
+        mime_type = (mime_hint or guessed_mime or "image/jpeg").strip() or "image/jpeg"
+        entry: dict = {"mime_type": mime_type, "uri": resolved_str}
+        if digest_hint:
+            entry["sha256"] = digest_hint
+        effective_media.append(entry)
+        image_contexts.append(f"🖼️ 圖片：{resolved.name}（本機路徑：{resolved_str}）")
+
+    def _register_bytes(raw_bytes: bytes, mime_hint: Optional[str] = None) -> None:
+        mime_type = _detect_image_mime_from_bytes(raw_bytes, fallback_mime=mime_hint)
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        saved = _store_hashed_image_bytes(raw_bytes, target_dir, mime_type=mime_type)
+        _register_path(saved, mime_hint=mime_type, digest_hint=digest)
+    for item in (payload.media or []):
+        if not isinstance(item, dict):
+            continue
+        item_mime = item.get("mime_type") or item.get("mimeType")
+        if item.get("uri"):
+            raw_uri = str(item["uri"]).strip()
+            p = Path(raw_uri.replace("file://", ""))
+            if p.exists():
+                _register_path(p, mime_hint=item_mime, digest_hint=item.get("sha256"))
+        elif item.get("data_base64") or item.get("data"):
+            b64_raw = str(item.get("data_base64") or item.get("data") or "").strip()
+            if b64_raw:
+                try:
+                    _register_bytes(base64.b64decode(b64_raw), mime_hint=item_mime)
+                except Exception as ex:
+                    print(f"[media] Failed to decode media base64: {ex}")
+
+    if payload.image_base64:
+        try:
+            _register_bytes(base64.b64decode(payload.image_base64), mime_hint="image/jpeg")
+        except Exception as ex:
+            print(f"[media] Failed to decode image_base64: {ex}")
+
+    if payload.image_path:
+        img_p = Path(payload.image_path)
+        if img_p.exists():
+            _register_path(img_p)
+
+    if payload.image_paths:
+        for p in payload.image_paths:
+            img_p = Path(p)
+            if img_p.exists():
+                _register_path(img_p)
+
+    return effective_media, image_contexts
 
 class AppStateRequest(BaseModel):
     active: bool = True
@@ -1156,34 +1270,11 @@ def chat(
     mode: Optional[str] = None, 
     _authorized: bool = Depends(verify_token)
 ):
-    import time
-    import mimetypes
-    from pathlib import Path
     start_ts = time.perf_counter()
     received_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
-    # 解析多模態 media 圖片
-    effective_media: List[dict] = list(payload.media or [])
-    if payload.image_path:
-        img_p = Path(payload.image_path).resolve()
-        if img_p.exists():
-            mime_type, _ = mimetypes.guess_type(str(img_p))
-            if not mime_type:
-                mime_type = "image/jpeg"
-            effective_media.append({
-                "mime_type": mime_type,
-                "uri": str(img_p)
-            })
-    if payload.image_paths:
-        for p in payload.image_paths:
-            img_p = Path(p).resolve()
-            if img_p.exists():
-                mime_type, _ = mimetypes.guess_type(str(img_p))
-                effective_media.append({
-                    "mime_type": mime_type or "image/jpeg",
-                    "uri": str(img_p)
-                })
-
+    # 解析多模態 media 圖片（內容 SHA-256 雜湊去重與本機路徑參考）
+    effective_media, image_contexts = _prepare_media_and_image_contexts(payload)
     # 如果使用者有傳入 query 則進行處理；若只有圖片則預設提示
     user_query = payload.query.strip()
     if not user_query:
@@ -1198,6 +1289,9 @@ def chat(
                 finished_at=received_at,
                 latency_seconds=0.0
             )
+    if image_contexts:
+        user_query = f"{user_query}\n\n" + "\n\n".join(image_contexts)
+
     user_query = _inject_herdr_action_citations(user_query)
     user_query = _inject_background_task_citations(user_query)
     client_source = payload.client or "apple-watch"
@@ -1469,11 +1563,6 @@ async def voice_chat_stream(
     同時推流文字增量 (text_delta)、工具進度 (status) 與純口語切句 (tts_sentence)。
     支援中途透過 /api/voice-chat/cancel 或斷開連線觸發 ACP 原生 `session/cancel`。
     """
-    import time
-    import threading
-    import mimetypes
-    from pathlib import Path
-
     start_ts = time.perf_counter()
     user_query = payload.query.strip()
     client_source = payload.client or "ios-voice"
@@ -1490,57 +1579,9 @@ async def voice_chat_stream(
     with _VOICE_CANCEL_LOCK:
         _ACTIVE_VOICE_CANCEL_EVENTS.add(cancel_event)
 
-    # 解析多模態 media 圖片
-    import base64
     import uuid
-    effective_media: List[dict] = []
     upload_dir = settings.BASE_DIR / "data" / "ios_uploads"
-    for item in (payload.media or []):
-        if "uri" in item:
-            effective_media.append(item)
-        elif "data_base64" in item:
-            try:
-                upload_dir.mkdir(parents=True, exist_ok=True)
-                raw_bytes = base64.b64decode(item["data_base64"])
-                saved_file = upload_dir / f"ios_{int(time.time())}_{uuid.uuid4().hex[:6]}.jpg"
-                saved_file.write_bytes(raw_bytes)
-                effective_media.append({
-                    "mime_type": item.get("mime_type", "image/jpeg"),
-                    "uri": str(saved_file.resolve())
-                })
-            except Exception as ex:
-                print(f"[voice_chat_stream] Failed to decode media base64: {ex}")
-
-    if payload.image_base64:
-        try:
-            upload_dir.mkdir(parents=True, exist_ok=True)
-            raw_bytes = base64.b64decode(payload.image_base64)
-            saved_file = upload_dir / f"ios_{int(time.time())}_{uuid.uuid4().hex[:6]}.jpg"
-            saved_file.write_bytes(raw_bytes)
-            effective_media.append({
-                "mime_type": "image/jpeg",
-                "uri": str(saved_file.resolve())
-            })
-        except Exception as ex:
-            print(f"[voice_chat_stream] Failed to decode image_base64: {ex}")
-
-    if payload.image_path:
-        img_p = Path(payload.image_path).resolve()
-        if img_p.exists():
-            mime_type, _ = mimetypes.guess_type(str(img_p))
-            effective_media.append({
-                "mime_type": mime_type or "image/jpeg",
-                "uri": str(img_p)
-            })
-    if payload.image_paths:
-        for p in payload.image_paths:
-            img_p = Path(p).resolve()
-            if img_p.exists():
-                mime_type, _ = mimetypes.guess_type(str(img_p))
-                effective_media.append({
-                    "mime_type": mime_type or "image/jpeg",
-                    "uri": str(img_p)
-                })
+    effective_media, image_contexts = _prepare_media_and_image_contexts(payload, upload_dir=upload_dir)
 
     file_contexts: List[str] = []
     if payload.files:
@@ -1616,6 +1657,9 @@ async def voice_chat_stream(
 
     if file_contexts:
         user_query = f"{user_query}\n\n" + "\n\n".join(file_contexts)
+    if image_contexts:
+        user_query = f"{user_query}\n\n" + "\n\n".join(image_contexts)
+
 
     if user_query:
         user_query = _inject_herdr_action_citations(user_query)
@@ -2034,29 +2078,29 @@ def _clean_history_query(raw_query: str) -> str:
         if q.startswith("【指定派工專案：") and "】" in q:
             q = q.split("】", 1)[1].lstrip()
 
-    # 若包含由上傳檔案展開的「📎 檔案：<檔名>（本機路徑：...）」與全文預覽，僅保留精簡的「📎 <檔名>」標籤
-    file_marker = "📎 檔案："
-    if file_marker in q:
-        idx = q.find(f"\n\n{file_marker}")
+    # 若包含由上傳檔案或圖片展開的「📎 檔案：...」或「🖼️ 圖片：...」，僅保留精簡標籤
+    for marker_prefix, short_icon in (("📎 檔案：", "📎"), ("🖼️ 圖片：", "🖼️")):
+        if marker_prefix not in q:
+            continue
+        idx = q.find(f"\n\n{marker_prefix}")
         if idx != -1:
             user_part = q[:idx].strip()
-            file_part = q[idx + 2:]
-        elif q.startswith(file_marker):
+            tagged_part = q[idx + 2:]
+        elif q.startswith(marker_prefix):
             user_part = ""
-            file_part = q
+            tagged_part = q
         else:
             user_part = q
-            file_part = ""
+            tagged_part = ""
 
-        if file_part:
-            filenames = re.findall(r"📎 檔案：([^\n（(]+)", file_part)
-            cleaned_tags = [f"📎 {name.strip()}" for name in filenames if name.strip()]
+        if tagged_part:
+            names = re.findall(rf"{re.escape(marker_prefix)}([^\n（(]+)", tagged_part)
+            cleaned_tags = [f"{short_icon} {name.strip()}" for name in names if name.strip()]
             if cleaned_tags:
                 tags_block = "\n".join(cleaned_tags)
                 q = f"{user_part}\n\n{tags_block}".strip() if user_part else tags_block
             else:
                 q = user_part
-
     for marker in ("\n\n【系統自動補齊派工任務完整脈絡】", "\n\n【系統自動補齊背景任務完整脈絡】"):
         if marker in q:
             q = q.split(marker, 1)[0].strip()
@@ -3232,8 +3276,6 @@ def get_brain_context_breakdown(
     eng = brain_router.get_engine()
     safe_limit = max(10, min(200, int(max_items or 80)))
     return eng.get_context_breakdown(item_id=item_id, max_items=safe_limit)
-
-from pathlib import Path
 
 VOICE_VOCABULARY_PATH = Path(__file__).resolve().parent / "data" / "voice_vocabulary.json"
 DEFAULT_VOICE_VOCABULARY: List[str] = [

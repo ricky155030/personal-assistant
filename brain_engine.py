@@ -37,8 +37,25 @@ def clean_query_for_history(raw_query: str) -> str:
         q = "\n\n".join(parts).strip()
         if q.startswith("【指定派工專案：") and "】" in q:
             q = q.split("】", 1)[1].lstrip()
+    img_marker = "🖼️ 圖片："
+    if img_marker in q:
+        idx = q.find(f"\n\n{img_marker}")
+        if idx != -1:
+            user_part = q[:idx].strip()
+            img_part = q[idx + 2:]
+        elif q.startswith(img_marker):
+            user_part = ""
+            img_part = q
+        else:
+            user_part = q
+            img_part = ""
+        if img_part:
+            names = [line.strip()[len(img_marker):].split("（", 1)[0].split("(", 1)[0].strip() for line in img_part.splitlines() if line.strip().startswith(img_marker)]
+            cleaned_tags = [f"🖼️ {n}" for n in names if n]
+            if cleaned_tags:
+                tags_block = "\n".join(cleaned_tags)
+                q = f"{user_part}\n\n{tags_block}".strip() if user_part else tags_block
     return q
-
 
 class BaseBrainEngine(ABC):
     """Unified interface for resident or subprocess AI brain engines (agy, omp, claude, etc.)."""
