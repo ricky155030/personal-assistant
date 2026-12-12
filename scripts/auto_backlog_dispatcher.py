@@ -559,18 +559,113 @@ def reconcile_active_auto_dispatch(
     return {"state": "lost_failed", "item_id": active_item_id, "item": failed_item}
 
 
-def _spawn_dispatch_for_item(item: Dict[str, Any], cwd: Path) -> Dict[str, Any]:
+def _read_brain_prefs() -> Dict[str, Any]:
+    prefs_path = settings.DATA_DIR / "brain_prefs.json"
+    if not prefs_path.exists():
+        return {}
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_target_engine_and_model(cfg: Dict[str, Any]) -> tuple[str, str]:
+    """依自動派工設定解析目標引擎與模型；未指定時跟隨主大腦偏好。"""
+    prefs = _read_brain_prefs()
+    raw_engine = str(cfg.get("engine") or "").strip().lower()
+    if raw_engine not in {"omp", "agy"}:
+        brain_eng = str(prefs.get("active_engine") or "").strip().lower()
+        eff_engine = brain_eng if brain_eng in {"omp", "agy"} else "omp"
+    else:
+        eff_engine = raw_engine
+
+    raw_model = str(cfg.get("model") or "").strip()
+    if raw_model:
+        eff_model = raw_model
+    else:
+        active_models = prefs.get("active_models") if isinstance(prefs.get("active_models"), dict) else {}
+        eff_model = str(active_models.get(eff_engine) or "").strip()
+    return eff_engine, eff_model
+
+
+def resolve_quota_for_target(
+    qs: QuotaService,
+    engine: str,
+    model: str,
+) -> tuple[float, float, str]:
+    """依目標引擎與模型查詢對應的 5h 與 7d 剩餘額度百分比，回傳 (rem_5h, rem_7d, source)。"""
+    summary = qs.get_quota_summary(force_refresh=False)
+    eff_engine = (engine or "omp").strip().lower()
+    eff_model = (model or "").strip()
+
+    if eff_engine == "omp":
+        gateways = summary.get("gateways")
+        if not isinstance(gateways, list) or not gateways:
+            try:
+                gateways = qs.fetch_gateway_quotas()
+            except Exception:
+                gateways = []
+        if isinstance(gateways, list) and gateways:
+            provider_id = eff_model.split("/", 1)[0].strip().lower() if "/" in eff_model else ""
+            matched_gw = None
+            if provider_id:
+                matched_gw = next(
+                    (g for g in gateways if str(g.get("id") or "").strip().lower() == provider_id),
+                    None,
+                )
+            if matched_gw is None:
+                matched_gw = next(
+                    (g for g in gateways if g.get("online") and g.get("has_usage")),
+                    gateways[0],
+                )
+            if matched_gw and matched_gw.get("online") and matched_gw.get("has_usage"):
+                r5h = matched_gw.get("rolling_5h_remaining_pct")
+                r7d = matched_gw.get("weekly_remaining_pct")
+                if r5h is not None and r7d is not None:
+                    return float(r5h), float(r7d), f"gateway:{matched_gw.get('id')}"
+            return 0.0, 0.0, f"gateway_unavailable:{provider_id or 'omp'}"
+
+    if eff_engine == "agy":
+        m_lower = eff_model.lower()
+        if m_lower in {"claude", "sonnet", "opus"} or m_lower.startswith("claude-"):
+            tp = summary.get("third_party") or {}
+            rem_5h = float((tp.get("rolling_5h") or {}).get("remaining_pct", 0.0))
+            rem_7d = float((tp.get("weekly_7d") or {}).get("remaining_pct", 0.0))
+            return rem_5h, rem_7d, "agy:third_party"
+        if m_lower.startswith("argon"):
+            argon = summary.get("argon") or {}
+            if argon:
+                rem_5h = float(argon.get("remaining_pct", 0.0))
+                rem_7d = float(argon.get("weekly_remaining_pct", rem_5h))
+                return rem_5h, rem_7d, "agy:argon"
+
+    g_info = summary.get("gemini", {})
+    rem_5h = float((g_info.get("rolling_5h") or {}).get("remaining_pct", 0.0))
+    rem_7d = float((g_info.get("weekly_7d") or {}).get("remaining_pct", 0.0))
+    return rem_5h, rem_7d, "agy:gemini"
+
+
+def _spawn_dispatch_for_item(
+    item: Dict[str, Any],
+    cwd: Path,
+    engine: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch
 
     prompt = build_dispatch_prompt(item, include_context=True)
     project_name = (item.get("project") or "general").strip() or "general"
     canonical_title = (item.get("title") or "Backlog 任務").strip()
     criteria_text = (item.get("context") or "").strip() or None
+    eff_kind = (engine or "").strip().lower() or "omp"
+    eff_model = (model or "").strip() or None
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
         label=f"auto-{item['id'][:6]}",
-        kind="omp",
+        kind=eff_kind,
+        model=eff_model,
         name=f"自動派工 · {project_name} · {canonical_title[:28]}",
         task_title=canonical_title,
         criteria=criteria_text,
@@ -598,16 +693,21 @@ def _spawn_nightly_draft_agent(
     cwd: Path,
     item_id: str = "",
     item_title: str = "",
+    engine: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
     from scripts.herdr_coordinator import spawn_and_dispatch
 
     tag_suffix = item_id[:6] if item_id else track.replace("_", "-")
     name, task_title = _format_nightly_draft_labels(track, item_title=item_title)
+    eff_kind = (engine or "").strip().lower() or "omp"
+    eff_model = (model or "").strip() or None
     return spawn_and_dispatch(
         cwd=str(cwd),
         prompt=prompt,
         label=f"draft-{tag_suffix}",
-        kind="omp",
+        kind=eff_kind,
+        model=eff_model,
         name=name,
         task_title=task_title,
         auto_review=False,
@@ -627,17 +727,15 @@ def _run_nightly_draft_cycle(
         return {"triggered": False, "reason": "no_ready_items_and_nightly_draft_disabled", "reconciled": reconciled}
 
     qs = quota_service or QuotaService()
-    summary = qs.get_quota_summary(force_refresh=False)
-    g_info = summary.get("gemini", {})
-    rem_5h = float((g_info.get("rolling_5h") or {}).get("remaining_pct", 0.0))
-    rem_7d = float((g_info.get("weekly_7d") or {}).get("remaining_pct", 0.0))
+    eff_engine, eff_model = resolve_target_engine_and_model(cfg)
+    rem_5h, rem_7d, quota_source = resolve_quota_for_target(qs, eff_engine, eff_model)
     min_5h = float(cfg.get("min_5h_pct", 50.0))
     min_7d = float(cfg.get("min_7d_pct", 50.0))
     if rem_5h <= min_5h or rem_7d <= min_7d:
         return {
             "triggered": False,
             "reason": f"nightly_quota_below_threshold:5h={rem_5h}%<={min_5h}%,7d={rem_7d}%<={min_7d}%",
-            "quota": {"5h": rem_5h, "7d": rem_7d},
+            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model},
             "reconciled": reconciled,
         }
 
@@ -712,6 +810,8 @@ def _run_nightly_draft_cycle(
                 cwd,
                 item_id=target_item_id,
                 item_title=target_item_title,
+                engine=eff_engine,
+                model=eff_model,
             )
     except Exception as ex:
         disp_res = {"success": False, "error": str(ex)}
@@ -793,10 +893,8 @@ def run_auto_dispatch_cycle(
             reconciled=reconciled,
         )
     qs = quota_service or QuotaService()
-    summary = qs.get_quota_summary(force_refresh=False)
-    g_info = summary.get("gemini", {})
-    rem_5h = float((g_info.get("rolling_5h") or {}).get("remaining_pct", 0.0))
-    rem_7d = float((g_info.get("weekly_7d") or {}).get("remaining_pct", 0.0))
+    eff_engine, eff_model = resolve_target_engine_and_model(cfg)
+    rem_5h, rem_7d, quota_source = resolve_quota_for_target(qs, eff_engine, eff_model)
     min_5h = float(cfg.get("min_5h_pct", 50.0))
     min_7d = float(cfg.get("min_7d_pct", 50.0))
 
@@ -804,7 +902,7 @@ def run_auto_dispatch_cycle(
         return {
             "triggered": False,
             "reason": f"quota_below_threshold:5h={rem_5h}%<={min_5h}%,7d={rem_7d}%<={min_7d}%",
-            "quota": {"5h": rem_5h, "7d": rem_7d},
+            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model},
             "reconciled": reconciled,
         }
 
@@ -814,7 +912,7 @@ def run_auto_dispatch_cycle(
             "triggered": False,
             "reason": timing.get("reason", "timing_not_ready"),
             "timing": timing,
-            "quota": {"5h": rem_5h, "7d": rem_7d},
+            "quota": {"5h": rem_5h, "7d": rem_7d, "source": quota_source, "engine": eff_engine, "model": eff_model},
             "reconciled": reconciled,
         }
 
@@ -830,9 +928,11 @@ def run_auto_dispatch_cycle(
             "reconciled": reconciled,
         }
 
-    dispatch_call = dispatcher_fn or _spawn_dispatch_for_item
     try:
-        dispatch_res = dispatch_call(candidate, cwd)
+        if dispatcher_fn is not None:
+            dispatch_res = dispatcher_fn(candidate, cwd)
+        else:
+            dispatch_res = _spawn_dispatch_for_item(candidate, cwd, engine=eff_engine, model=eff_model)
     except Exception as ex:
         dispatch_res = {"success": False, "error": str(ex)}
 

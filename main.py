@@ -1101,6 +1101,8 @@ class BacklogUpdateRequest(BaseModel):
 
 class AutoDispatchConfigPatchRequest(BaseModel):
     enabled: Optional[bool] = None
+    engine: Optional[str] = None
+    model: Optional[str] = None
     min_5h_pct: Optional[float] = None
     min_7d_pct: Optional[float] = None
     idle_minutes: Optional[int] = None

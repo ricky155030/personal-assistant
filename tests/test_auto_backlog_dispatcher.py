@@ -510,3 +510,53 @@ def test_auto_dispatch_keeps_ready_while_running_and_completes_on_success(tmp_pa
         assert after["dispatch_task_id"] == ""
         assert store.count_backlog_by_stage(db_path=db_file)["ready"] == 0
         assert store.count_backlog_by_stage(db_path=db_file)["closed"] == 1
+
+
+def test_auto_dispatch_engine_model_and_gateway_quota(tmp_path):
+    db_file = tmp_path / "backlog.db"
+    cfg = store.update_auto_dispatch_config(
+        {"enabled": True, "engine": "OMP", "model": "Gemini-GW-LB/gemini-4-hydrogen", "min_5h_pct": 50.0, "min_7d_pct": 35.0},
+        db_path=db_file,
+    )
+    assert cfg["engine"] == "omp"
+    assert cfg["model"] == "Gemini-GW-LB/gemini-4-hydrogen"
+
+    # Invalid engine falls back to default ("")
+    cfg_invalid = store.update_auto_dispatch_config({"engine": "unknown_engine"}, db_path=db_file)
+    assert cfg_invalid["engine"] == ""
+
+    class GatewayAwareQuota:
+        def get_quota_summary(self, force_refresh=False):
+            return {
+                "gemini": {"rolling_5h": {"remaining_pct": 95.0}, "weekly_7d": {"remaining_pct": 12.0}},
+                "third_party": {"rolling_5h": {"remaining_pct": 88.0}, "weekly_7d": {"remaining_pct": 77.0}},
+                "gateways": [
+                    {
+                        "id": "Gemini-GW-LB",
+                        "online": True,
+                        "has_usage": True,
+                        "rolling_5h_remaining_pct": 70.0,
+                        "weekly_remaining_pct": 41.0,
+                    }
+                ],
+            }
+
+    qs = GatewayAwareQuota()
+    r5h, r7d, src = disp.resolve_quota_for_target(qs, "omp", "Gemini-GW-LB/gemini-4-hydrogen")
+    assert (r5h, r7d, src) == (70.0, 41.0, "gateway:Gemini-GW-LB")
+
+    r5h_c, r7d_c, src_c = disp.resolve_quota_for_target(qs, "agy", "claude")
+    assert (r5h_c, r7d_c, src_c) == (88.0, 77.0, "agy:third_party")
+
+    r5h_g, r7d_g, src_g = disp.resolve_quota_for_target(qs, "agy", "hydrogen")
+    assert (r5h_g, r7d_g, src_g) == (95.0, 12.0, "agy:gemini")
+
+    # Follow main brain prefs when engine/model are empty
+    (tmp_path / "brain_prefs.json").write_text(
+        json.dumps({"active_engine": "agy", "active_models": {"agy": "claude", "omp": "Gemini-GW-LB/gemini-4-neon"}}),
+        encoding="utf-8",
+    )
+    with patch.object(disp.settings, "DATA_DIR", tmp_path):
+        eff_eng, eff_mod = disp.resolve_target_engine_and_model({"engine": "", "model": ""})
+        assert (eff_eng, eff_mod) == ("agy", "claude")
+

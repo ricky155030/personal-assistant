@@ -232,6 +232,32 @@ class QuotaService:
             "gateways": self.fetch_gateway_quotas(),
         }
 
+    def _fallback_gw_endpoints(self) -> List[Dict[str, str]]:
+        env_path = os.getenv("OMP_MODELS_YML", "").strip()
+        path = Path(env_path) if env_path else (Path.home() / ".omp" / "agent" / "models.yml")
+        if not path.exists():
+            return []
+        try:
+            import yaml  # type: ignore
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            return []
+        providers = data.get("providers") if isinstance(data, dict) else None
+        if not isinstance(providers, dict):
+            return []
+        endpoints: List[Dict[str, str]] = []
+        for pname, pcfg in sorted(providers.items(), key=lambda kv: str(kv[0]).lower()):
+            name = str(pname or "").strip()
+            if not name.lower().startswith("gemini-gw-") or not isinstance(pcfg, dict):
+                continue
+            base_url = str(pcfg.get("baseUrl") or "").strip().rstrip("/")
+            if not base_url:
+                continue
+            status_url = f"{base_url}/status" if base_url.endswith("/v1") else f"{base_url}/v1/status"
+            short_label = name[7:] if name.lower().startswith("gemini-") else name
+            endpoints.append({"id": name, "label": short_label, "status_url": status_url})
+        return endpoints
+
     def fetch_gateway_quotas(
         self,
         endpoints: Optional[List[Dict[str, str]]] = None,
@@ -243,7 +269,7 @@ class QuotaService:
                 from omp_singleton import get_gemini_gw_endpoints
                 endpoints = get_gemini_gw_endpoints()
             except Exception:
-                endpoints = []
+                endpoints = self._fallback_gw_endpoints()
         if not endpoints:
             return []
 

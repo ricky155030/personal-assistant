@@ -22,6 +22,8 @@ _LOCK = threading.Lock()
 
 DEFAULT_AUTO_DISPATCH_CONFIG: Dict[str, Any] = {
     "enabled": False,
+    "engine": "",
+    "model": "",
     "min_5h_pct": 50.0,
     "min_7d_pct": 50.0,
     "idle_minutes": 30,
@@ -527,6 +529,7 @@ def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         except (TypeError, ValueError):
             pass
     for str_key in (
+        "model",
         "last_auto_finish_at",
         "last_user_chat_at",
         "active_item_id",
@@ -541,6 +544,10 @@ def _coerce_auto_dispatch_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     ):
         if str_key in raw and raw[str_key] is not None:
             cfg[str_key] = str(raw[str_key]).strip()
+    if "engine" in raw and raw["engine"] is not None:
+        eng = str(raw["engine"]).strip().lower()
+        if eng in {"", "omp", "agy"}:
+            cfg["engine"] = eng
     return cfg
 
 

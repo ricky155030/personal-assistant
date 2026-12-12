@@ -1530,6 +1530,8 @@ public final class MacMiniAPIClient {
 
     public func updateAutoDispatchConfig(
         enabled: Bool? = nil,
+        engine: String? = nil,
+        model: String? = nil,
         min5hPct: Double? = nil,
         min7dPct: Double? = nil,
         idleMinutes: Int? = nil,
@@ -1545,6 +1547,8 @@ public final class MacMiniAPIClient {
         request.setValue(apiKey, forHTTPHeaderField: "X-Agent-Key")
         var payload: [String: Any] = [:]
         if let enabled { payload["enabled"] = enabled }
+        if let engine { payload["engine"] = engine }
+        if let model { payload["model"] = model }
         if let min5hPct { payload["min_5h_pct"] = min5hPct }
         if let min7dPct { payload["min_7d_pct"] = min7dPct }
         if let idleMinutes { payload["idle_minutes"] = idleMinutes }

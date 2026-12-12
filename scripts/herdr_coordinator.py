@@ -847,7 +847,18 @@ def spawn_herdr_agent(
             extra_args.extend(["--thinking", eff_thinking])
     elif kind == "agy":
         if model:
-            extra_args.extend(["--model", model.strip()])
+            agy_family_defaults = {
+                "hydrogen": "gemini-4-hydrogen-medium",
+                "neon": "gemini-4-neon-medium",
+                "argon": "gemini-4-argon-medium",
+                "flash": "gemini-3.8-flash-medium",
+                "claude": "claude-sonnet-5-5-medium",
+                "sonnet": "claude-sonnet-5-5-medium",
+                "opus": "claude-opus-5-5-medium",
+            }
+            m_clean = model.strip()
+            eff_agy_model = agy_family_defaults.get(m_clean.lower(), m_clean)
+            extra_args.extend(["--model", eff_agy_model])
         extra_args.append("--dangerously-skip-permissions")
     if extra_args:
         start_cmd.append("--")

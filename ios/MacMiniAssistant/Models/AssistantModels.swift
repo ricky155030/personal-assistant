@@ -1536,6 +1536,8 @@ public struct BacklogItem: Codable, Identifiable, Equatable, Sendable {
 
 public struct AutoDispatchConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
+    public var engine: String
+    public var model: String
     public var min5hPct: Double
     public var min7dPct: Double
     public var idleMinutes: Int
@@ -1549,6 +1551,8 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
 
     public init(
         enabled: Bool = false,
+        engine: String = "",
+        model: String = "",
         min5hPct: Double = 50.0,
         min7dPct: Double = 50.0,
         idleMinutes: Int = 30,
@@ -1561,6 +1565,8 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
         lastDispatchedAt: String = ""
     ) {
         self.enabled = enabled
+        self.engine = engine
+        self.model = model
         self.min5hPct = min5hPct
         self.min7dPct = min7dPct
         self.idleMinutes = idleMinutes
@@ -1575,6 +1581,8 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case enabled
+        case engine
+        case model
         case min5hPct = "min_5h_pct"
         case min7dPct = "min_7d_pct"
         case idleMinutes = "idle_minutes"
@@ -1590,6 +1598,8 @@ public struct AutoDispatchConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        self.engine = (try? c.decodeIfPresent(String.self, forKey: .engine)) ?? ""
+        self.model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? ""
         self.min5hPct = (try? c.decodeIfPresent(Double.self, forKey: .min5hPct)) ?? 50.0
         self.min7dPct = (try? c.decodeIfPresent(Double.self, forKey: .min7dPct)) ?? 50.0
         self.idleMinutes = (try? c.decodeIfPresent(Int.self, forKey: .idleMinutes)) ?? 30
