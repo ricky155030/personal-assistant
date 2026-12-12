@@ -13,6 +13,15 @@
       "tintColor": "007AFF",
       "versions": [
         {
+          "version": "1.22.0",
+          "buildVersion": "344",
+          "date": "2026-12-12T15:12:29Z",
+          "localizedDescription": "iOS 隨身語音對話與口語 Vibe Coding 隨身助理更新",
+          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.22.0/MacMiniAssistant.ipa",
+          "size": 4754297,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.21.1",
           "buildVersion": "343",
           "date": "2026-12-12T14:33:00Z",
@@ -91,15 +100,6 @@
           "localizedDescription": "iOS 背景任務面板支援 7 天已完成紀錄、分類白名單與一鍵帶入任務 ID 追問",
           "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.18.0/MacMiniAssistant.ipa",
           "size": 4613531,
-          "minOSVersion": "17.0"
-        },
-        {
-          "version": "1.17.0",
-          "buildVersion": "332",
-          "date": "2026-12-11T05:47:24Z",
-          "localizedDescription": "瀏覽器接手視窗顯示畫面最後更新時間並優化點擊延遲",
-          "downloadURL": "https://github.com/ricky155030/personal-assistant/releases/download/v1.17.0/MacMiniAssistant.ipa",
-          "size": 4569017,
           "minOSVersion": "17.0"
         }
       ]
