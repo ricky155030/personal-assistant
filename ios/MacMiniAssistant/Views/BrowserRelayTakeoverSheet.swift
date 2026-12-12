@@ -10,6 +10,8 @@ struct BrowserRelayTakeoverSheetView: View {
     @State private var activeSessionId: String = ""
     @State private var currentFrame: BrowserScreencastFrame? = nil
     @State private var lastFrameUpdatedAt: Date? = nil
+    @State private var lastFrameHash: String? = nil
+    @State private var lastFrameBackendTimestamp: Double? = nil
     @State private var takeoverState: BrowserTakeoverState? = nil
     @State private var interactiveContainerSize: CGSize = .zero
     @State private var isLoadingFrame: Bool = true
@@ -607,6 +609,8 @@ struct BrowserRelayTakeoverSheetView: View {
         }()
         if let sid = resolvedSid, sid != effectiveSessionId {
             activeSessionId = sid
+            lastFrameHash = nil
+            lastFrameBackendTimestamp = nil
             if !isEditingAddress, let u = url, !u.isEmpty {
                 addressInput = u
             }
@@ -633,7 +637,28 @@ struct BrowserRelayTakeoverSheetView: View {
                 title: frame.title
             )
             if frame.ok, let b64 = frame.frame_b64, !b64.isEmpty {
-                lastFrameUpdatedAt = Date()
+                let incomingHash = frame.frame_hash
+                let incomingTs = frame.frame_updated_at
+                let hashChanged: Bool = {
+                    guard let h = incomingHash, !h.isEmpty else { return false }
+                    return h != lastFrameHash
+                }()
+                let tsChanged: Bool = {
+                    guard let ts = incomingTs, ts > 0 else { return false }
+                    guard let prevTs = lastFrameBackendTimestamp else { return true }
+                    return abs(ts - prevTs) > 0.0001
+                }()
+                let hasMetadata = (incomingHash != nil && !(incomingHash?.isEmpty ?? true)) || (incomingTs != nil && (incomingTs ?? 0) > 0)
+                if !hasMetadata || hashChanged || tsChanged || lastFrameUpdatedAt == nil {
+                    if let h = incomingHash, !h.isEmpty { lastFrameHash = h }
+                    if let ts = incomingTs, ts > 0 {
+                        lastFrameBackendTimestamp = ts
+                        let backendDate = Date(timeIntervalSince1970: ts)
+                        lastFrameUpdatedAt = backendDate > Date() ? Date() : backendDate
+                    } else {
+                        lastFrameUpdatedAt = Date()
+                    }
+                }
             }
             if !isEditingAddress && !frame.url.isEmpty {
                 addressInput = frame.url

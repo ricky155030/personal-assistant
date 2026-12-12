@@ -308,6 +308,8 @@ public struct BrowserScreencastFrame: Codable, Equatable {
     public var format: String?
     public var quality: Int?
     public var frame_b64: String?
+    public var frame_updated_at: Double?
+    public var frame_hash: String?
     public var thumbnail_path: String?
     public var takeover: BrowserTakeoverState?
 }

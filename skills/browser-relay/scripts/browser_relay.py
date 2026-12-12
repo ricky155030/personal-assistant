@@ -20,6 +20,7 @@ import re
 import json
 import time
 import shutil
+import hashlib
 import base64
 import tempfile
 import argparse
@@ -628,6 +629,7 @@ class ChromeAssistantClient:
                     self._stream_cache[key].pop("viewport_width", None)
                     self._stream_cache[key].pop("viewport_height", None)
                     self._stream_cache[key]["updated_at"] = 0.0
+                    self._stream_cache[key]["frame_updated_at"] = 0.0
             return True
         except Exception:
             return False
@@ -666,6 +668,7 @@ class ChromeAssistantClient:
                             old_worker["stop_event"].set()
                         if key in self._stream_cache:
                             self._stream_cache[key]["updated_at"] = 0.0
+                            self._stream_cache[key]["frame_updated_at"] = 0.0
             except Exception:
                 tid = None
         state = {
@@ -863,12 +866,21 @@ class ChromeAssistantClient:
                 return (vw, vh)
             return None
 
-    def _update_stream_cache(self, target_id: str, payload: Dict[str, Any]) -> None:
+    def _update_stream_cache(
+        self,
+        target_id: str,
+        payload: Dict[str, Any],
+        *,
+        frame_updated: bool = False,
+    ) -> None:
         key = self._stream_key(target_id)
+        now = time.time()
         with self._stream_lock:
             cur = dict(self._stream_cache.get(key) or {})
             cur.update(payload)
-            cur["updated_at"] = time.time()
+            cur["updated_at"] = now
+            if frame_updated:
+                cur["frame_updated_at"] = payload.get("frame_updated_at", now)
             self._stream_cache[key] = cur
 
     def _ensure_screencast_worker(
@@ -986,15 +998,17 @@ class ChromeAssistantClient:
                                     except Exception:
                                         pass
                                     b64_out = base64.b64encode(jpeg_bytes).decode("ascii")
+                                    frame_hash = hashlib.sha256(jpeg_bytes).hexdigest()[:16]
                                     meta_info = params.get("metadata") or {}
                                     cache_patch: Dict[str, Any] = {
                                         "frame_b64": b64_out,
+                                        "frame_hash": frame_hash,
                                         "thumbnail_path": str(out_p),
                                     }
                                     if meta_info.get("deviceWidth") and meta_info.get("deviceHeight"):
                                         cache_patch["viewport_width"] = max(1, int(meta_info["deviceWidth"]))
                                         cache_patch["viewport_height"] = max(1, int(meta_info["deviceHeight"]))
-                                    self._update_stream_cache(target_id, cache_patch)
+                                    self._update_stream_cache(target_id, cache_patch, frame_updated=True)
                 finally:
                     try:
                         session.send("Page.stopScreencast", timeout=2.0)
@@ -1097,10 +1111,15 @@ class ChromeAssistantClient:
         key = self._stream_key(tid)
         self._ensure_screencast_worker(tid, quality=quality, max_width=max_width, max_height=max_height)
 
+        now = time.time()
         with self._stream_lock:
             cached = dict(self._stream_cache.get(key) or {})
 
-        if cached.get("frame_b64") and (time.time() - float(cached.get("updated_at", 0))) <= 5.0:
+        frame_ts = float(cached.get("frame_updated_at", 0) or 0)
+        if cached.get("frame_b64") and frame_ts > 0 and (now - frame_ts) <= 2.5:
+            frame_hash = cached.get("frame_hash") or hashlib.sha256(
+                base64.b64decode(cached["frame_b64"])
+            ).hexdigest()[:16]
             return {
                 "ok": True,
                 "port": self.port,
@@ -1114,10 +1133,19 @@ class ChromeAssistantClient:
                 "format": "jpeg",
                 "quality": 60,
                 "frame_b64": cached["frame_b64"],
+                "frame_updated_at": frame_ts,
+                "frame_hash": frame_hash,
                 "thumbnail_path": cached.get("thumbnail_path"),
                 "takeover": takeover_st,
             }
 
+        # 超過 2.5 秒未收到新畫格（或尚無畫格快取）：先重啟 Screencast worker 並主動截圖補幀
+        if frame_ts > 0 and (now - frame_ts) > 2.5:
+            with self._stream_lock:
+                old_worker = self._stream_workers.pop(key, None)
+                if old_worker and old_worker.get("stop_event"):
+                    old_worker["stop_event"].set()
+            self._ensure_screencast_worker(tid, quality=quality, max_width=max_width, max_height=max_height)
         with self.connect_target(tid, timeout=15.0) as session:
             metrics = session.evaluate(
                 """() => ({
@@ -1145,18 +1173,24 @@ class ChromeAssistantClient:
         vh = max(1, int(metrics.get("viewport_height") or 900))
         cur_url = metrics.get("url") or target.get("url", "")
         cur_title = metrics.get("title") or target.get("title", "")
+        frame_hash = hashlib.sha256(jpeg_bytes).hexdigest()[:16] if jpeg_bytes else None
+        frame_ts = time.time() if b64_out else None
         if b64_out:
             self._update_stream_cache(
                 tid,
                 {
                     "frame_b64": b64_out,
+                    "frame_hash": frame_hash,
                     "viewport_width": vw,
                     "viewport_height": vh,
                     "url": cur_url,
                     "title": cur_title,
                     "thumbnail_path": str(out_p),
                 },
+                frame_updated=True,
             )
+            with self._stream_lock:
+                frame_ts = float((self._stream_cache.get(key) or {}).get("frame_updated_at", frame_ts))
 
         return {
             "ok": True,
@@ -1171,6 +1205,8 @@ class ChromeAssistantClient:
             "format": "jpeg",
             "quality": 60,
             "frame_b64": b64_out,
+            "frame_updated_at": frame_ts,
+            "frame_hash": frame_hash,
             "thumbnail_path": str(out_p) if jpeg_bytes else None,
             "takeover": takeover_st,
         }
@@ -1414,9 +1450,9 @@ class ChromeAssistantClient:
         with self._stream_lock:
             if self._stream_key(tid) in self._stream_cache:
                 self._stream_cache[self._stream_key(tid)]["updated_at"] = 0.0
+                self._stream_cache[self._stream_key(tid)]["frame_updated_at"] = 0.0
                 self._stream_cache[self._stream_key(tid)]["url"] = cur_url
                 self._stream_cache[self._stream_key(tid)]["title"] = cur_title
-
         return {
             "ok": True,
             "action": op,

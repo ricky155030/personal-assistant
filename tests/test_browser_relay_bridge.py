@@ -112,6 +112,7 @@ def test_screencast_cache_and_navigation_url_normalization(tmp_path):
             "url": "https://example.com",
             "title": "Example",
         },
+        frame_updated=True,
     )
     with patch.object(client, "ensure_chrome"), \
          patch.object(client, "_pick_target", return_value={"id": "tab_cached", "url": "https://example.com", "title": "Example"}), \
@@ -121,7 +122,8 @@ def test_screencast_cache_and_navigation_url_normalization(tmp_path):
         assert frame["frame_b64"] == "ZmFrZV9qcGVn"
         assert frame["viewport_width"] == 1280
         assert frame["viewport_height"] == 800
-
+        assert frame["frame_updated_at"] > 0
+        assert len(frame["frame_hash"]) == 16
     assert browser_relay.ChromeAssistantClient.normalize_navigation_url("") == "https://www.google.com"
     assert browser_relay.ChromeAssistantClient.normalize_navigation_url("example.com") == "https://example.com"
     assert browser_relay.ChromeAssistantClient.normalize_navigation_url("新竹 美食 推薦") == (
@@ -741,3 +743,116 @@ def test_inject_click_adopts_target_blank_popup_and_preserves_on_resume(tmp_path
 
     with client._stream_lock:
         client._stream_cache.pop("9223:tab_orig", None)
+
+
+def test_screencast_frame_timestamp_separation_and_stale_fallback(tmp_path):
+    import base64
+    import threading
+    import time
+
+    client = browser_relay.ChromeAssistantClient(port=9223, profile_dir=str(tmp_path / "prof_stale"))
+    tid = "tab_stale_1"
+    key = client._stream_key(tid)
+
+    # 1. 寫入初始畫格，記錄 frame_updated_at 與 frame_hash
+    client._update_stream_cache(
+        tid,
+        {
+            "frame_b64": "ZmFrZV9qcGVn",
+            "frame_hash": "1111222233334444",
+            "viewport_width": 1280,
+            "viewport_height": 800,
+            "url": "https://example.com/1",
+            "title": "Page 1",
+        },
+        frame_updated=True,
+    )
+    with client._stream_lock:
+        initial_frame_ts = client._stream_cache[key]["frame_updated_at"]
+
+    # 2. 背景中繼資料刷新（frame_updated=False）不應改動 frame_updated_at 或 frame_hash
+    time.sleep(0.02)
+    client._update_stream_cache(
+        tid,
+        {
+            "url": "https://example.com/2",
+            "title": "Page 2",
+            "viewport_width": 1280,
+            "viewport_height": 800,
+        },
+        frame_updated=False,
+    )
+    with client._stream_lock:
+        assert client._stream_cache[key]["frame_updated_at"] == initial_frame_ts
+        assert client._stream_cache[key]["frame_hash"] == "1111222233334444"
+        assert client._stream_cache[key]["updated_at"] > initial_frame_ts
+
+    # 3. 模擬距上次實際畫格更新超過 2.5 秒：應自動重啟 Screencast worker 並觸發 Page.captureScreenshot 補幀
+    stale_ts = time.time() - 3.0
+    with client._stream_lock:
+        client._stream_cache[key]["frame_updated_at"] = stale_ts
+        old_stop = threading.Event()
+        client._stream_workers[key] = {"stop_event": old_stop, "last_poll": time.time(), "thread": None}
+
+    class FakeSnapSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def evaluate(self, expr, await_promise=False, timeout=3.0):
+            return {"viewport_width": 1280, "viewport_height": 800, "url": "https://example.com/2", "title": "Page 2"}
+
+        def send(self, method, params=None, timeout=8.0):
+            assert method == "Page.captureScreenshot"
+            return {"data": base64.b64encode(b"fresh_screenshot_bytes").decode("ascii")}
+
+    try:
+        with patch.object(client, "ensure_chrome"), \
+             patch.object(client, "_pick_target", return_value={"id": tid, "url": "https://example.com/2", "title": "Page 2"}), \
+             patch.object(client, "_ensure_screencast_worker") as mock_ensure_worker, \
+             patch.object(client, "connect_target", return_value=FakeSnapSession()), \
+             patch.object(client, "_encode_jpeg_60", side_effect=lambda raw, **kw: raw):
+            res = client.capture_screencast_frame(tab=tid)
+
+        assert old_stop.is_set() is True
+        assert mock_ensure_worker.call_count == 2
+        assert res["ok"] is True
+        assert res["frame_b64"] == base64.b64encode(b"fresh_screenshot_bytes").decode("ascii")
+        assert res["frame_updated_at"] > stale_ts + 2.5
+        assert res["frame_hash"] != "1111222233334444"
+        assert len(res["frame_hash"]) == 16
+    finally:
+        with client._stream_lock:
+            client._stream_workers.pop(key, None)
+            client._stream_cache.pop(key, None)
+
+    # 4. 驗證 FastAPI /api/browser/screencast/frame 端點回傳 frame_updated_at 與 frame_hash
+    api_client = TestClient(main.app)
+    with patch("main.settings.API_KEY", ""), \
+         patch("main._get_browser_relay_client", return_value=client), \
+         patch.object(client, "ensure_chrome"), \
+         patch.object(client, "_pick_target", return_value={"id": tid, "url": "https://example.com/2", "title": "Page 2"}), \
+         patch.object(client, "_ensure_screencast_worker"):
+        client._update_stream_cache(
+            tid,
+            {
+                "frame_b64": "ZmFrZV9qcGVn",
+                "frame_hash": "abcdef0123456789",
+                "viewport_width": 1280,
+                "viewport_height": 800,
+                "url": "https://example.com/2",
+                "title": "Page 2",
+            },
+            frame_updated=True,
+        )
+        try:
+            resp = api_client.get("/api/browser/screencast/frame", params={"session_id": f"9223:{tid}"})
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["frame_updated_at"] > 0
+            assert body["frame_hash"] == "abcdef0123456789"
+        finally:
+            with client._stream_lock:
+                client._stream_cache.pop(key, None)
