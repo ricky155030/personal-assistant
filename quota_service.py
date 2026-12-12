@@ -238,13 +238,36 @@ class QuotaService:
         if not path.exists():
             return []
         try:
-            import yaml  # type: ignore
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            text = path.read_text(encoding="utf-8")
         except Exception:
             return []
-        providers = data.get("providers") if isinstance(data, dict) else None
-        if not isinstance(providers, dict):
-            return []
+        providers: Dict[str, Dict[str, Any]] = {}
+        try:
+            import yaml  # type: ignore
+            data = yaml.safe_load(text) or {}
+            raw_p = data.get("providers") if isinstance(data, dict) else None
+            if isinstance(raw_p, dict):
+                providers = raw_p
+        except Exception:
+            in_providers = False
+            cur_provider: Optional[str] = None
+            for raw_line in text.splitlines():
+                if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+                    continue
+                indent = len(raw_line) - len(raw_line.lstrip(" "))
+                stripped = raw_line.strip()
+                if indent == 0:
+                    in_providers = stripped == "providers:"
+                    cur_provider = None
+                    continue
+                if not in_providers:
+                    continue
+                if indent == 2 and stripped.endswith(":"):
+                    cur_provider = stripped[:-1].strip().strip("\"'")
+                    providers.setdefault(cur_provider, {})
+                elif cur_provider and indent == 4 and ":" in stripped and not stripped.startswith("- "):
+                    k, v = stripped.split(":", 1)
+                    providers[cur_provider][k.strip()] = v.strip().strip("\"'")
         endpoints: List[Dict[str, str]] = []
         for pname, pcfg in sorted(providers.items(), key=lambda kv: str(kv[0]).lower()):
             name = str(pname or "").strip()
